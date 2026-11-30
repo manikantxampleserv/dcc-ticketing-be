@@ -85,6 +85,7 @@ exports.SLAcontroller = {
                 });
                 if (!slaConfig) {
                     res.error("SLA configuration not found", 404);
+                    return;
                 }
                 res.success("SLA configuration fetched successfully", serializeSlaConfig(slaConfig, true, true), 200);
             }

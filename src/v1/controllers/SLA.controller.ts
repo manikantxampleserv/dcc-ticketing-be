@@ -115,6 +115,7 @@ export const SLAcontroller = {
 
       if (!slaConfig) {
         res.error("SLA configuration not found", 404);
+        return;
       }
 
       res.success(

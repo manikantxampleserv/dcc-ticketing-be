@@ -303,6 +303,8 @@ model tickets {
   @@index([status])
   @@index([status, priority])
   @@index([ticket_number])
+  @@index([email_thread_id])
+  @@index([original_email_message_id])
 }
 
 model ticket_comments {
@@ -326,6 +328,7 @@ model ticket_comments {
   @@index([ticket_id])
   @@index([created_at])
   @@index([comment_type])
+  @@index([email_message_id])
 }
 
 model cc_of_ticket {
@@ -504,6 +507,8 @@ model email_configurations {
   created_at         DateTime? @default(now())
   updated_at         DateTime? @default(now())
   log_inst           Int?
+  last_uid           Int?      @default(0)
+  uid_validity       BigInt?   @default(0)
 }
 
 model email_queue {

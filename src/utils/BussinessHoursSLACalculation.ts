@@ -39,6 +39,14 @@ export class BusinessHoursSLACalculator {
     const businessStart = this.parseTime(config.business_start_time);
     const businessEnd = this.parseTime(config.business_end_time);
 
+    if (
+      businessEnd.hours < businessStart.hours ||
+      (businessEnd.hours === businessStart.hours &&
+        businessEnd.minutes <= businessStart.minutes)
+    ) {
+      return new Date(startDate.getTime() + hoursToAdd * 60 * 60 * 1000);
+    }
+
     console.log(
       `🕐 Calculating ${hoursToAdd}h from ${startDate} with business hours ${config.business_start_time}-${config.business_end_time}`
     );
@@ -157,7 +165,7 @@ export class BusinessHoursSLACalculator {
     while (currentDate < endDate) {
       // Skip weekends if not included
       if (!config.include_weekends && this.isWeekend(currentDate)) {
-        currentDate = addDays(currentDate, 1);
+        currentDate = startOfDay(addDays(currentDate, 1));
         continue;
       }
 

@@ -19,6 +19,8 @@ const prisma = new client_1.PrismaClient();
 class EmailService {
     constructor(logInst = 1) {
         this.transporter = null;
+        this.cachedConfig = null;
+        this.configFetchedAt = 0;
         this.logInst = logInst;
     }
     // ✅ Singleton pattern with dynamic configuration
@@ -37,12 +39,16 @@ class EmailService {
                 // Determine if using Gmail service or custom SMTP
                 const isGmailService = ((_a = emailConfiguration.smtp_server) === null || _a === void 0 ? void 0 : _a.includes("gmail.com")) ||
                     ((_b = emailConfiguration.username) === null || _b === void 0 ? void 0 : _b.includes("@gmail.com"));
+                const configuredPort = emailConfiguration.smtp_port;
+                const smtpPort = configuredPort && configuredPort !== 993 && configuredPort !== 143
+                    ? configuredPort
+                    : 587;
                 if (isGmailService) {
                     // ✅ Gmail-specific configuration - FIXED: createTransport
                     this.transporter = nodemailer_1.default.createTransport({
                         service: "gmail",
                         host: emailConfiguration.smtp_server || process.env.MAIL_HOST,
-                        port: emailConfiguration.smtp_port || 993,
+                        port: smtpPort,
                         auth: {
                             user: emailConfiguration.username || process.env.SMTP_USERNAME,
                             pass: emailConfiguration.password || process.env.SMTP_PASSWORD,
@@ -63,11 +69,10 @@ class EmailService {
                 }
                 else {
                     // ✅ Custom SMTP configuration - FIXED: createTransport
-                    const port = emailConfiguration.smtp_port || 993;
-                    const isSecurePort = port === 465; // Port 465 is SSL from start
+                    const isSecurePort = smtpPort === 465; // Port 465 is SSL from start
                     this.transporter = nodemailer_1.default.createTransport({
                         host: emailConfiguration.smtp_server || process.env.MAIL_HOST,
-                        port: port,
+                        port: smtpPort,
                         secure: isSecurePort, // true for 465 (SSL), false for other ports
                         auth: {
                             user: emailConfiguration.username || process.env.SMTP_USERNAME,
@@ -98,21 +103,29 @@ class EmailService {
             }
         });
     }
-    // ✅ Load email configuration from database
+    // ✅ Load email configuration from database (cached with 5-min TTL)
     loadEmailConfiguration() {
         return __awaiter(this, void 0, void 0, function* () {
+            const now = Date.now();
+            if (this.cachedConfig &&
+                now - this.configFetchedAt < EmailService.CONFIG_TTL_MS) {
+                return this.cachedConfig;
+            }
             try {
                 const emailConfiguration = yield prisma.email_configurations.findFirst({
                     where: {
-                        log_inst: 1,
+                        log_inst: this.logInst,
+                        is_active: { not: false },
                     },
                 });
                 if (!emailConfiguration) {
                     throw new Error(`No active email configuration found for logInst: ${this.logInst}`);
                 }
+                this.cachedConfig = emailConfiguration;
+                this.configFetchedAt = now;
                 console.log(`📧 Loaded email config for logInst: ${this.logInst}`);
                 // ✅ Return the configuration as-is from database
-                return emailConfiguration;
+                return this.cachedConfig;
             }
             catch (error) {
                 console.error(`❌ Error loading email configuration for logInst ${this.logInst}:`, error);
@@ -133,43 +146,75 @@ class EmailService {
     }
     sendCommentEmailToCustomer(ticket, comment, additionalEmails) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c;
+            var _a, _b;
             try {
-                // ✅ Ensure transporter is initialized
                 yield this.ensureTransporter();
                 const isSeparatedEmail = typeof comment === "string";
-                // ✅ Transporter is guaranteed to be non-null here due to ensureTransporter
                 if (!this.transporter) {
                     throw new Error("Email transporter not available");
                 }
+                const config = yield this.loadEmailConfiguration();
+                const fromEmail = config.from_email || config.username || process.env.SMTP_USERNAME || "";
+                const fromName = config.from_name || "Doubleclick Consulting Limited";
+                const domain = fromEmail.includes("@")
+                    ? fromEmail.split("@")[1]
+                    : "dcctz.com";
+                const cleanSub = (ticket.subject || "Support Ticket")
+                    .replace(/^(Re:|RE:)\s*/i, "")
+                    .trim();
                 const subject = (additionalEmails === null || additionalEmails === void 0 ? void 0 : additionalEmails.length) && isSeparatedEmail
                     ? `${comment}`
-                    : `Re: ${ticket.subject}`;
-                // const customerEmail = ticket?.customers?.email
-                //   ? [ticket?.customers?.email]
-                //   : [];
-                const customerEmail = ((_a = ticket.customers) === null || _a === void 0 ? void 0 : _a.email)
-                    ? [ticket.customer_email, ticket.customers.email]
-                    : [ticket.customer_email];
+                    : cleanSub.includes(`[#${ticket.ticket_number}]`)
+                        ? `Re: ${cleanSub}`
+                        : `Re: ${cleanSub} [#${ticket.ticket_number}]`;
+                const customerEmails = [
+                    ticket.customer_email,
+                    (_a = ticket.customers) === null || _a === void 0 ? void 0 : _a.email,
+                ].filter((e) => Boolean(e && typeof e === "string"));
                 const assignedEmail = (_b = ticket.agents_user) === null || _b === void 0 ? void 0 : _b.email;
-                const agentName = (comment === null || comment === void 0 ? void 0 : comment.users)
-                    ? `${comment.users.first_name} ${comment.users.last_name}`
-                    : "Support Team";
-                let Emails = (comment === null || comment === void 0 ? void 0 : comment.mailInternal) != "false" || isSeparatedEmail
-                    ? assignedEmail
-                    : [...customerEmail, assignedEmail];
-                if (additionalEmails.length > 0) {
-                    Emails = [...Emails, ...additionalEmails];
+                const agentName = (comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users)
+                    ? `${comment.ticket_comment_users.first_name || ""} ${comment.ticket_comment_users.last_name || ""}`.trim()
+                    : (comment === null || comment === void 0 ? void 0 : comment.users)
+                        ? `${comment.users.first_name || ""} ${comment.users.last_name || ""}`.trim()
+                        : "Support Team";
+                const isInternal = isSeparatedEmail
+                    ? true
+                    : (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === true ||
+                        (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === "true" ||
+                        ((comment === null || comment === void 0 ? void 0 : comment.mailInternal) === undefined && (comment === null || comment === void 0 ? void 0 : comment.is_internal) === true);
+                const rawToEmails = isInternal
+                    ? [assignedEmail, ...(additionalEmails || [])]
+                    : [...customerEmails, assignedEmail, ...(additionalEmails || [])];
+                const toEmails = Array.from(new Set(rawToEmails
+                    .map((e) => (typeof e === "string" ? e.trim().toLowerCase() : ""))
+                    .filter(Boolean)));
+                if (toEmails.length === 0) {
+                    console.warn(`⚠️ Skipping email for ticket #${ticket.ticket_number}: no valid recipients`);
+                    return null;
                 }
-                console.log("printing for debugg: ", comment === null || comment === void 0 ? void 0 : comment.mailInternal, customerEmail);
-                console.log("Emails to send comment to:", Emails);
-                //Generate unique message ID for THIS outgoing email
-                const newMessageId = `<ticket-${ticket.id}-comment-${comment.id}-${Date.now()}@gmail.com>`;
-                // ✅ Get the ORIGINAL thread ID (from when ticket was created)
-                const originalThreadId = isSeparatedEmail
-                    ? newMessageId
-                    : ticket.email_thread_id || ticket.original_email_message_id;
-                // ✅ Helper function to determine image MIME type
+                const ccEmails = isInternal
+                    ? []
+                    : Array.from(new Set(((ticket === null || ticket === void 0 ? void 0 : ticket.cc_of_ticket) || [])
+                        .map((cc) => (cc === null || cc === void 0 ? void 0 : cc.email) || (cc === null || cc === void 0 ? void 0 : cc.other_emails))
+                        .filter((e) => Boolean(e && typeof e === "string") &&
+                        !toEmails.includes(e.trim().toLowerCase()))));
+                // Unique RFC 5322 Message-ID for THIS outgoing email
+                const newMessageId = `<ticket-${ticket.id}-comment-${(comment === null || comment === void 0 ? void 0 : comment.id) || "sys"}-${Date.now()}@${domain}>`;
+                const commentMsgIds = Array.isArray(ticket.ticket_comments)
+                    ? ticket.ticket_comments
+                        .map((c) => c === null || c === void 0 ? void 0 : c.email_message_id)
+                        .filter((m) => Boolean(m))
+                        .slice(-5)
+                    : [];
+                const referenceIds = Array.from(new Set([
+                    ticket.original_email_message_id,
+                    ticket.email_thread_id,
+                    ...commentMsgIds,
+                ].filter((m) => Boolean(m))));
+                const parentMessageId = referenceIds[referenceIds.length - 1] || `<ticket-${ticket.id}@${domain}>`;
+                const referencesHeader = referenceIds.length > 0
+                    ? referenceIds.join(" ")
+                    : parentMessageId;
                 const getImageMimeType = (fileName) => {
                     const extension = fileName.toLowerCase().split(".").pop();
                     const mimeTypes = {
@@ -182,157 +227,78 @@ class EmailService {
                     };
                     return mimeTypes[extension || "jpg"] || "image/jpeg";
                 };
-                // ✅ FIXED: Prepare image attachment for email
-                let emailAttachment = null;
-                // ✅ FIXED: Use correct property name (image_url)
-                // if (comment?.image_url || comment?.imageUrl) {
-                //   const imageUrl = comment.image_url || comment.imageUrl;
-                //   try {
-                //     // Download image from Backblaze URL
-                //     const response = await fetch(imageUrl);
-                //     if (response.ok) {
-                //       const buffer = Buffer.from(await response.arrayBuffer());
-                //       // Get filename from URL or use default
-                //       const urlParts = imageUrl.split("/");
-                //       const fileName =
-                //         urlParts[urlParts.length - 1] || `ticket_${ticket.id}_image.jpg`;
-                //       emailAttachment = {
-                //         filename: fileName,
-                //         content: buffer,
-                //         contentType: getImageMimeType(fileName),
-                //         cid: "attached-image", // Content ID for inline images
-                //       };
-                //       console.log(`✅ Image prepared for email attachment: ${fileName}`);
-                //     } else {
-                //       console.error(
-                //         `❌ Failed to download image: ${response.statusText}`
-                //       );
-                //     }
-                //   } catch (imageError) {
-                //     console.error(`❌ Error processing image attachment:`, imageError);
-                //   }
-                // }
-                // ✅ Build image section HTML if image exists
-                // const imageUrl = comment?.image_url || comment?.imageUrl;
                 const imageUrls = Array.isArray(comment === null || comment === void 0 ? void 0 : comment.imageUrls)
                     ? comment.imageUrls
                     : [];
-                const emailAttachments = [];
-                for (let i = 0; i < imageUrls.length; i++) {
-                    const imageUrl = imageUrls[i];
-                    try {
-                        const response = yield fetch(imageUrl);
-                        if (!response.ok)
-                            continue;
-                        const buffer = Buffer.from(yield response.arrayBuffer());
-                        const fileName = imageUrl.split("/").pop() || `ticket_${ticket.id}_${i + 1}.jpg`;
-                        emailAttachments.push({
-                            filename: fileName,
-                            content: buffer,
-                            contentType: getImageMimeType(fileName),
-                            disposition: "attachment", // ✅ FORCE ATTACHMENT
-                        });
-                    }
-                    catch (err) {
-                        console.error("❌ Image download failed:", imageUrl, err);
-                    }
-                }
-                let imageHtml = "";
-                if (imageUrls.length > 0) {
-                    imageHtml = `
+                const imageHtml = imageUrls.length > 0
+                    ? `
     <div style="margin:20px 0;">
       <h3 style="font-size:16px;margin-bottom:10px;">📎 Attachments :</h3>
-
       <table cellpadding="0" cellspacing="0" width="100%">
         ${imageUrls
                         .map((url) => `
             <tr>
               <td style="padding:6px 0;">
-                <div style="
-                  display:flex;
-                  align-items:center;
-                  gap:10px;
-                  background:#f6f8fa;
-                  border:1px solid #e1e4e8;
-                  border-radius:6px;
-                  padding:8px 12px;
-                  max-width:420px;
-                ">
+                <div style="display:flex;align-items:center;gap:10px;background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:8px 12px;max-width:420px;">
                   <span style="font-size:18px;">📎</span>
-
-                  <a href="${url}"
-                     target="_blank"
-                     style="
-                       font-size:14px;
-                       color:#0366d6;
-                       text-decoration:none;
-                       white-space:nowrap;
-                       overflow:hidden;
-                       text-overflow:ellipsis;
-                       max-width:320px;
-                       display:inline-block;
-                     ">
+                  <a href="${url}" target="_blank" style="font-size:14px;color:#0366d6;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:320px;display:inline-block;">
                     ${url.split("/").pop()}
                   </a>
                 </div>
               </td>
-            </tr>
-          `)
+            </tr>`)
                         .join("")}
       </table>
-    </div>
-  `;
-                }
-                const htmlContent = yield this.ticketCommentConversation(ticket, agentName, comment, imageHtml);
-                // ✅ FIXED: Create mail options object with all properties
-                const mailOptions = {
-                    from: `"Doubleclick Consulting Limited" <${process.env.SMTP_USERNAME}>`,
-                    to: Emails,
-                    // to: customerEmail,
-                    cc: [
-                        // "shreyansh.tripathi@ampleserv.com",
-                        // "anil.kumar@ampleserv.com",
-                        ...(((_c = ticket === null || ticket === void 0 ? void 0 : ticket.cc_of_ticket) === null || _c === void 0 ? void 0 : _c.length)
-                            ? ticket.cc_of_ticket.map((cc) => cc.email)
-                            : []),
-                    ],
-                    // cc:
-                    //  ( ticket?.cc_of_ticket && ticket?.cc_of_ticket?.length > 0
-                    //     ? ticket?.cc_of_ticket.map((cc: any) => cc.email).join(",")
-                    //     : undefined ),
-                    subject,
-                    html: htmlContent,
-                    messageId: originalThreadId || newMessageId, // ✅ Unique ID for this outgoing email
-                    headers: {
-                        References: originalThreadId
-                            ? [originalThreadId]
-                            : `<ticket-${ticket.id}@yourdomain.com>`,
-                        "In-Reply-To": originalThreadId
-                            ? originalThreadId
-                            : `<ticket-${ticket.id}@yourdomain.com>`,
-                        "Thread-Topic": ticket.subject,
+    </div>`
+                    : "";
+                // Download attachments and build conversation HTML in parallel
+                const [downloadedAttachments, htmlContent] = yield Promise.all([
+                    Promise.all(imageUrls.map((imageUrl, i) => __awaiter(this, void 0, void 0, function* () {
+                        try {
+                            const response = yield fetch(imageUrl);
+                            if (!response.ok)
+                                return null;
+                            const buffer = Buffer.from(yield response.arrayBuffer());
+                            const fileName = imageUrl.split("/").pop() || `ticket_${ticket.id}_${i + 1}.jpg`;
+                            return {
+                                filename: fileName,
+                                content: buffer,
+                                contentType: getImageMimeType(fileName),
+                                disposition: "attachment",
+                            };
+                        }
+                        catch (err) {
+                            console.error("❌ Image download failed:", imageUrl, err);
+                            return null;
+                        }
+                    }))),
+                    this.ticketCommentConversation(ticket, agentName, comment, imageHtml),
+                ]);
+                const emailAttachments = downloadedAttachments.filter(Boolean);
+                const mailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: toEmails }, (ccEmails.length > 0 ? { cc: ccEmails } : {})), { subject, html: htmlContent, messageId: newMessageId, headers: {
+                        References: referencesHeader,
+                        "In-Reply-To": parentMessageId,
+                        "Thread-Topic": ticket.subject || cleanSub,
                         "Thread-Index": this.generateThreadIndex(ticket.id),
                         "X-Ticket-ID": ticket.ticket_number,
-                        "X-Original-Message-ID": originalThreadId,
-                    },
-                };
-                // ✅ CRITICAL: Add attachment to email if it exists
+                        "X-Original-Message-ID": ticket.original_email_message_id || ticket.email_thread_id || newMessageId,
+                    } });
                 if (emailAttachments.length > 0) {
                     mailOptions.attachments = emailAttachments;
                 }
                 yield this.transporter.sendMail(mailOptions);
-                //  Update comment with the message ID of the email we just sent
-                if (comment.id) {
+                if ((comment === null || comment === void 0 ? void 0 : comment.id) && !isSeparatedEmail) {
                     yield prisma.ticket_comments.update({
                         where: { id: comment.id },
                         data: { email_message_id: newMessageId },
                     });
                 }
-                console.log(`✅ Email sent to customer ${customerEmail} for ticket #${ticket.ticket_number}`);
-                console.log(`🧵 Threaded with original: ${originalThreadId}`);
+                console.log(`✅ Email sent to ${toEmails.join(", ")} for ticket #${ticket.ticket_number}`);
+                return newMessageId;
             }
             catch (error) {
                 console.error("❌ Error sending email:", error);
+                return null;
             }
         });
     }
@@ -387,6 +353,7 @@ class EmailService {
                         orderBy: {
                             created_at: "desc",
                         },
+                        take: 20,
                     });
                 const sourceIsEmail = ticket.source === "Email";
                 const threadBorderColor = sourceIsEmail ? "#28a745" : "#007bff";
@@ -403,13 +370,13 @@ class EmailService {
                <td style="text-align: right; vertical-align: center;">
                  ${(comment === null || comment === void 0 ? void 0 : comment.mailInternal) != "false" || isSeparatedEmail
                     ? `<span style="background-color: #28a745; color: white;    white-space: nowrap; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight:bold;">
-                   ${ticket.status.toUpperCase()}
+                   ${(ticket.status || "Open").toUpperCase()}
                  </span>`
                     : ""}
                </td>
              </tr>
            </table>
-         </div
+         </div>
 
          <!-- Latest Comment -->
          <div style="margin: 5px;">
@@ -422,7 +389,7 @@ class EmailService {
              <div style="font-size: 15px; line-height: 1.6; color: #333;">
                ${isSeparatedEmail
                     ? comment
-                    : comment === null || comment === void 0 ? void 0 : comment.comment_text.replace(/\n/g, "<br>")}
+                    : ((comment === null || comment === void 0 ? void 0 : comment.comment_text) || "").replace(/\n/g, "<br>")}
                </div>
                </div>
                ${imageHtml || ""}
@@ -496,15 +463,22 @@ class EmailService {
                       
                      ${pc.attachment_urls
                             ? (() => {
-                                const urls = JSON.parse(pc.attachment_urls || "[]");
-                                return urls
-                                    .map((url) => `
+                                try {
+                                    const urls = JSON.parse(pc.attachment_urls || "[]");
+                                    if (!Array.isArray(urls))
+                                        return "";
+                                    return urls
+                                        .map((url) => `
               <div style="margin-top:4px;">
                 📎 <a href="${url}" target="_blank" style="font-size:12px; color:#1e88e5;">
                   ${url.split("/").pop()}
                 </a>
               </div>`)
-                                    .join("");
+                                        .join("");
+                                }
+                                catch (_a) {
+                                    return "";
+                                }
                             })()
                             : ""}
 
@@ -1130,5 +1104,6 @@ class EmailService {
         });
     }
 }
+EmailService.CONFIG_TTL_MS = 5 * 60 * 1000;
 const emailService = new EmailService();
 exports.default = emailService;

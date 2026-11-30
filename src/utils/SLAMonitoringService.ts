@@ -29,15 +29,17 @@ export class BusinessHoursAwareSLAMonitoringService {
     // await ZendeskTicketImportService.importTickets();
     // });
 
-    // Critical tickets every minute in business hours
+    // Critical tickets every minute in business hours (or 24/7 if configured)
     cron.schedule("* * * * *", async () => {
-      if (await this.isCurrentlyBusinessHours()) {
-        await this.monitorCriticalTickets();
-      }
+      await this.monitorCriticalTickets();
     });
 
-    // Clear notification cache hourly
-    cron.schedule("0 * * * *", () => this.sentNotifications.clear());
+    // Prevent unbounded growth of in-memory notification dedup set
+    cron.schedule("0 * * * *", () => {
+      if (this.sentNotifications.size > 10000) {
+        this.sentNotifications.clear();
+      }
+    });
   }
 
   // 2. Check business hours
@@ -107,13 +109,16 @@ export class BusinessHoursAwareSLAMonitoringService {
     for (const t of tickets) await this.checkTicketSLAStatus(t);
   }
 
-  // 5. Monitor critical tickets
+  // 5. Monitor critical tickets (dynamically resolved via sla_configurations.priority)
   static async monitorCriticalTickets() {
     const tickets = await prisma.tickets.findMany({
       where: {
-        priority: 1,
         status: { notIn: ["Closed", "Resolved"] },
-        sla_status: { notIn: ["Breached", "Met"] },
+        sla_status: { notIn: ["Breached", "Met", "Paused"] },
+        sla_priority: {
+          priority: "Critical",
+          is_active: true,
+        },
       },
       include: {
         ticket_sla_history: { where: { status: "Pending" } },
@@ -150,20 +155,19 @@ export class BusinessHoursAwareSLAMonitoringService {
 
   // 7. Main SLA check
   static async checkTicketSLAStatus(ticket: any, isCritical = false) {
-    if (ticket.sla_status === "Paused") {
+    if (ticket.sla_status === "Paused" || !ticket.sla_priority) {
       return;
     }
     const now = new Date();
     const pr = ticket.sla_priority;
     const bhConfig = {
-      business_start_time: pr.business_start_time!,
-      business_end_time: pr.business_end_time!,
-      include_weekends: pr.include_weekends!,
+      business_start_time: pr.business_start_time || "09:00:00",
+      business_end_time: pr.business_end_time || "17:00:00",
+      include_weekends: pr.include_weekends ?? false,
     };
 
     if (
       pr.business_hours_only &&
-      !isCritical &&
       !BusinessHoursSLACalculator.isWithinBusinessHours(now, bhConfig)
     ) {
       return;
@@ -171,15 +175,17 @@ export class BusinessHoursAwareSLAMonitoringService {
 
     for (const sla of ticket.ticket_sla_history) {
       const delta = sla.target_time.getTime() - now.getTime();
-      const key = `${ticket.id}-${sla.sla_type}-${sla.status}`;
+      const breachKey = `${ticket.id}-${sla.sla_type}-Breached`;
+      const warningKey = `${ticket.id}-${sla.sla_type}-Warning`;
+
       // Breach
       if (delta <= 0 && sla.status === "Pending") {
-        // Update history
+        // Update history (store time_to_breach in minutes to avoid INT overflow)
         await prisma.sla_history.update({
           where: { id: sla.id },
           data: {
             status: "Breached",
-            time_to_breach: Math.abs(delta),
+            time_to_breach: Math.floor(Math.abs(delta) / 60000),
             actual_time: now,
           },
         });
@@ -188,10 +194,14 @@ export class BusinessHoursAwareSLAMonitoringService {
           where: { id: ticket.id },
           data: { sla_status: "Breached" },
         });
-        if (!this.sentNotifications.has(key)) {
-          this.sentNotifications.add(key);
+        if (!this.sentNotifications.has(breachKey)) {
+          this.sentNotifications.add(breachKey);
+          const agentName = ticket?.agents_user
+            ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim()
+            : "Unassigned";
+
           // Add system comment
-          await prisma.ticket_comments.create({
+          const breachComment = await prisma.ticket_comments.create({
             data: {
               ticket_id: ticket.id,
               user_id: null,
@@ -207,62 +217,48 @@ export class BusinessHoursAwareSLAMonitoringService {
             message: `The ${sla.sla_type} SLA has been breached.`,
             type: "sla_warning",
           });
-          this.sendNotification({
-            ticket_id: ticket.id,
-            userId: ticket?.agents_user?.manager?.id,
-            title: `SLA Breached for ticket ${ticket.ticket_number} by Agent ${
-              ticket?.agents_user?.first_name +
-              " " +
-              ticket?.agents_user?.last_name
-            }`,
-            message: `The ${sla.sla_type} SLA for ticket ${ticket.ticket_number} has been breached.
-Assigned Agent: ${ticket?.agents_user?.first_name} ${ticket?.agents_user?.last_name}.
-Immediate review and corrective action may be required..`,
-            type: "sla_warning",
-          });
-          console.log("Ticket for Breach : ", ticket);
+          if (ticket?.agents_user?.manager?.id) {
+            this.sendNotification({
+              ticket_id: ticket.id,
+              userId: ticket.agents_user.manager.id,
+              title: `SLA Breached for ticket ${ticket.ticket_number} by Agent ${agentName}`,
+              message: `The ${sla.sla_type} SLA for ticket ${ticket.ticket_number} has been breached.\nAssigned Agent: ${agentName}.\nImmediate review and corrective action may be required.`,
+              type: "sla_warning",
+            });
+          }
 
-          await emailService.sendCommentEmailToCustomer(
-            ticket,
-            `SLA Breach Alert: Ticket ${
-              ticket.ticket_number + " " + sla.sla_type
-            }  Missed by Agent ${
-              ticket?.agents_user?.first_name +
-              " " +
-              ticket?.agents_user?.last_name
-            }.`,
-            [ticket?.agents_user?.manager?.email],
-          );
-
-          // Email section (integrate with your email service)
-          // await EmailService.sendEmail({
-          //   to: ticket.agents_user.email,
-          //   subject: `🚨 SLA Breach: Ticket ${ticket.ticket_number}`,
-          //   body: `The ${sla.sla_type} SLA has been breached by ${Math.abs(delta)} minutes.`,
-          //   priority: "Critical",
-          //   businessHoursOnly: pr.business_hours_only,
-          // });
+          try {
+            const managerEmails = ticket?.agents_user?.manager?.email
+              ? [ticket.agents_user.manager.email]
+              : [];
+            await emailService.sendCommentEmailToCustomer(
+              ticket,
+              {
+                ...breachComment,
+                comment_text: `SLA Breach Alert: Ticket ${ticket.ticket_number} (${sla.sla_type}) missed by Agent ${agentName}.`,
+                mailInternal: true,
+              },
+              managerEmails,
+            );
+          } catch (emailErr) {
+            console.error("❌ Failed to send SLA breach email:", emailErr);
+          }
         }
       }
       // Due‐soon alert
       else if (delta > 0 && sla.status === "Pending" && !isCritical) {
-        const threshold = pr.business_hours_only!
+        const threshold = pr.business_hours_only
           ? sla.sla_type === "Response"
             ? 60 * 60 * 1000
             : 2 * 60 * 60 * 1000
-          : pr.sla_priority.priority == "Critical"
+          : pr.priority === "Critical"
             ? 30 * 60 * 1000
-            : pr.sla_priority.priority == "High"
+            : pr.priority === "High"
               ? 60 * 60 * 1000
               : 120 * 60 * 1000;
-        // console.log(
-        //   "Sent @@@@@@@@@@@@ nification for key:",
-        //   this.sentNotifications,
-        //   key
-        // );
 
-        if (delta <= threshold && !this.sentNotifications.has(key)) {
-          this.sentNotifications.add(key);
+        if (delta <= threshold && !this.sentNotifications.has(warningKey)) {
+          this.sentNotifications.add(warningKey);
 
           // Add system comment
           await prisma.ticket_comments.create({
@@ -286,15 +282,6 @@ Immediate review and corrective action may be required..`,
             )} minutes.`,
             type: "sla_warning",
           });
-
-          // Email section (integrate with your email service)
-          // await EmailService.sendEmail({
-          //   to: ticket.agents_user.email,
-          //   subject: `⚠️ SLA Warning: Ticket ${ticket.ticket_number}`,
-          //   body: `The ${sla.sla_type} SLA is due in ${Math.ceil(delta / 60000)} minutes.`,
-          //   priority: "Warning",
-          //   businessHoursOnly: pr.business_hours_only,
-          // });
         }
       }
     }
@@ -614,35 +601,49 @@ Immediate review and corrective action may be required..`,
 
     if (!ticket || ticket.sla_status === "Paused") return;
 
-    const usedSeconds =
-      BusinessHoursSLACalculator.calculateBusinessHoursBetween(
-        ticket.sla_paused_at || ticket?.created_at || new Date(), // last resume / start
-        now,
-        {
-          business_start_time: ticket.sla_priority.business_start_time!,
-          business_end_time: ticket.sla_priority.business_end_time!,
-          include_weekends: ticket.sla_priority.include_weekends!,
+    const startFrom = ticket.sla_paused_at || ticket.created_at || now;
+    const pr = ticket.sla_priority;
+
+    const usedSeconds = pr?.business_hours_only
+      ? BusinessHoursSLACalculator.calculateBusinessHoursBetween(
+          startFrom,
+          now,
+          {
+            business_start_time: pr.business_start_time || "09:00:00",
+            business_end_time: pr.business_end_time || "17:00:00",
+            include_weekends: pr.include_weekends ?? false,
+          },
+        ) * 3600
+      : Math.max(0, (now.getTime() - startFrom.getTime()) / 1000);
+
+    await prisma.$transaction([
+      prisma.tickets.update({
+        where: { id: ticketId },
+        data: {
+          sla_status: "Paused",
+          sla_taken_time_sec:
+            (ticket.sla_taken_time_sec || 0) + Math.floor(usedSeconds),
+          sla_paused_at: now,
         },
-      ) * 3600;
-
-    await prisma.tickets.update({
-      where: { id: ticketId },
-      data: {
-        sla_status: "Paused",
-        sla_taken_time_sec:
-          (ticket.sla_taken_time_sec || 0) + Math.floor(usedSeconds),
-        sla_paused_at: now,
-      },
-    });
-
-    await prisma.ticket_comments.create({
-      data: {
-        ticket_id: ticketId,
-        comment_text: ` SLA paused: ${reason}`,
-        comment_type: "System",
-        is_internal: true,
-      },
-    });
+      }),
+      prisma.sla_history.updateMany({
+        where: {
+          ticket_id: ticketId,
+          status: "Pending",
+        },
+        data: {
+          paused_at: now,
+        },
+      }),
+      prisma.ticket_comments.create({
+        data: {
+          ticket_id: ticketId,
+          comment_text: ` SLA paused: ${reason}`,
+          comment_type: "System",
+          is_internal: true,
+        },
+      }),
+    ]);
   }
 
   static async resumeTicketSLA(ticketId: number) {
@@ -652,40 +653,45 @@ Immediate review and corrective action may be required..`,
       where: { id: ticketId },
       include: {
         ticket_sla_history: {
-          where: { status: "Pending", paused_at: { not: null } },
+          where: { status: "Pending" },
         },
         sla_priority: true,
       },
     });
 
-    if (!ticket) return;
+    if (!ticket || ticket.sla_status !== "Paused") return;
 
-    const pauseStart = ticket.sla_paused_at || new Date();
     const pr = ticket.sla_priority;
+    let updatedResolutionDeadline: Date | undefined;
 
     for (const sla of ticket.ticket_sla_history) {
+      const pauseStart = sla.paused_at || ticket.sla_paused_at;
+      if (!pauseStart) continue;
+
       let extensionMs = 0;
 
-      if (pr.business_hours_only) {
-        // ✅ Calculate ONLY business hours during pause
+      if (pr?.business_hours_only) {
         const pausedBusinessHours =
           BusinessHoursSLACalculator.calculateBusinessHoursBetween(
             pauseStart,
             now,
             {
-              business_start_time: pr.business_start_time!,
-              business_end_time: pr.business_end_time!,
-              include_weekends: pr.include_weekends!,
+              business_start_time: pr.business_start_time || "09:00:00",
+              business_end_time: pr.business_end_time || "17:00:00",
+              include_weekends: pr.include_weekends ?? false,
             },
           );
 
         extensionMs = pausedBusinessHours * 60 * 60 * 1000;
       } else {
-        // 24/7 SLA
-        extensionMs = now.getTime() - pauseStart.getTime();
+        extensionMs = Math.max(0, now.getTime() - pauseStart.getTime());
       }
 
       const newTarget = new Date(sla.target_time.getTime() + extensionMs);
+
+      if (sla.sla_type === "Resolution") {
+        updatedResolutionDeadline = newTarget;
+      }
 
       await prisma.sla_history.update({
         where: { id: sla.id },
@@ -700,7 +706,10 @@ Immediate review and corrective action may be required..`,
       where: { id: ticketId },
       data: {
         sla_status: "Within",
-        sla_paused_at: new Date(),
+        sla_paused_at: null,
+        ...(updatedResolutionDeadline
+          ? { sla_deadline: updatedResolutionDeadline }
+          : {}),
       },
     });
 

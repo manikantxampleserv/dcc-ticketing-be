@@ -8,6 +8,10 @@ import {
 } from "../../utils/fileUpload";
 import { ticketController } from "../controllers/ticketController.controller";
 import { ZendeskTicketImportService } from "utils/ZendeskTicketImportService";
+import {
+  collectTicketFilesFromRecords,
+  deleteFilesFromBackblaze,
+} from "../../utils/blackbaze";
 import { PrismaClient } from "@prisma/client";
 const prisma = new PrismaClient();
 
@@ -149,12 +153,25 @@ const cleanDuplicateTickets = async () => {
     // console.log("Total ticket ", toDelete);
 
     for (const t of toDelete) {
+      const fullTicket = await prisma.tickets.findUnique({
+        where: { id: t.id },
+        select: {
+          attachment_urls: true,
+          description: true,
+          ticket_attachments: { select: { file_path: true } },
+          ticket_comments: {
+            select: { attachment_urls: true, comment_text: true },
+          },
+        },
+      });
+      const filesToDelete = fullTicket
+        ? collectTicketFilesFromRecords([fullTicket])
+        : [];
+
       await prisma.tickets.delete({
         where: { id: t.id },
       });
-      await prisma.ticket_comments.deleteMany({
-        where: { ticket_id: Number(t.id) },
-      });
+      await deleteFilesFromBackblaze(filesToDelete);
 
       console.log("Deleted ticket:", t.id);
     }

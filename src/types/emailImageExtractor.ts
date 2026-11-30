@@ -7,25 +7,20 @@ export const replaceBase64ImagesWithUrls = async (
   html: string,
   ticketNumber: string
 ): Promise<{ html: string; imageUrls: string[] }> => {
+  const matches = Array.from(html.matchAll(BASE64_IMG_REGEX));
+  if (matches.length === 0) {
+    return { html, imageUrls: [] };
+  }
+
+  const uploadedUrls = await Promise.all(
+    matches.map((match) => uploadBase64Image(match[2], match[1], ticketNumber)),
+  );
+
   let updatedHtml = html;
-  const uploadedUrls: string[] = [];
-
-  let match;
-  while ((match = BASE64_IMG_REGEX.exec(html)) !== null) {
-    const mimeType = match[1];
-    const base64Data = match[2];
-
-    const imageUrl = await uploadBase64Image(
-      base64Data,
-      mimeType,
-      ticketNumber
-    );
-
-    uploadedUrls.push(imageUrl);
-
+  for (let i = 0; i < matches.length; i++) {
     updatedHtml = updatedHtml.replace(
-      match[0],
-      `<img style="max-width:100%; height:auto;" src="${imageUrl}" />`
+      matches[i][0],
+      `<img style="max-width:100%; height:auto;" src="${uploadedUrls[i]}" />`,
     );
   }
 

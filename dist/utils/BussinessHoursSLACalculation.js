@@ -20,6 +20,11 @@ class BusinessHoursSLACalculator {
         // Parse business hours
         const businessStart = this.parseTime(config.business_start_time);
         const businessEnd = this.parseTime(config.business_end_time);
+        if (businessEnd.hours < businessStart.hours ||
+            (businessEnd.hours === businessStart.hours &&
+                businessEnd.minutes <= businessStart.minutes)) {
+            return new Date(startDate.getTime() + hoursToAdd * 60 * 60 * 1000);
+        }
         console.log(`🕐 Calculating ${hoursToAdd}h from ${startDate} with business hours ${config.business_start_time}-${config.business_end_time}`);
         while (remainingHours > 0) {
             // Skip weekends if not included
@@ -100,7 +105,7 @@ class BusinessHoursSLACalculator {
         while (currentDate < endDate) {
             // Skip weekends if not included
             if (!config.include_weekends && this.isWeekend(currentDate)) {
-                currentDate = (0, date_fns_1.addDays)(currentDate, 1);
+                currentDate = (0, date_fns_1.startOfDay)((0, date_fns_1.addDays)(currentDate, 1));
                 continue;
             }
             const dayStart = this.getBusinessDayStart(currentDate, businessStart);

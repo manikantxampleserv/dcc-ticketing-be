@@ -5,7 +5,11 @@ import { Request, Response } from "express";
 import { BusinessHoursSLACalculator } from "../../utils/BussinessHoursSLACalculation";
 import { generateTicketNumber } from "../../utils/GenerateTicket";
 import EmailService from "../../types/sendEmailComment";
-import { uploadFile } from "../../utils/blackbaze";
+import {
+  collectTicketFilesFromRecords,
+  deleteFilesFromBackblaze,
+  uploadFile,
+} from "../../utils/blackbaze";
 import { paginate } from "../../utils/pagination";
 import { sendSatisfactionEmail } from "types/sendSatisfactionEmail";
 import notificationService from "../services/notification";
@@ -167,10 +171,10 @@ const createSLAHistoryEntries = async (
 ): Promise<void> => {
   // Extract business hours configuration from SLA config
   const businessConfig = {
-    business_hours_only: slaConfig.business_hours_only || false,
+    business_hours_only: slaConfig.business_hours_only ?? false,
     business_start_time: slaConfig.business_start_time || "09:00:00",
     business_end_time: slaConfig.business_end_time || "17:00:00",
-    include_weekends: slaConfig.include_weekends || true,
+    include_weekends: slaConfig.include_weekends ?? false,
   };
 
   // console.log(`📊 Creating SLA entries for ticket ${ticketId} with config:`, {
@@ -879,21 +883,48 @@ export const ticketController = {
     try {
       const now = new Date();
 
-      // Mark resolution SLA as completed (monitoring service will check if it was breached)
-      await prisma.sla_history.updateMany({
+      const pendingSLAs = await prisma.sla_history.findMany({
         where: {
           ticket_id: ticketId,
           sla_type: "Resolution",
           status: "Pending",
         },
-        data: {
-          status: "Met",
-          actual_time: now,
-        },
+      });
+
+      if (pendingSLAs.length === 0) return;
+
+      let overallStatus: "Met" | "Breached" = "Met";
+
+      for (const sla of pendingSLAs) {
+        const isBreached = now > sla.target_time;
+        const slaStatus = isBreached ? "Breached" : "Met";
+        if (isBreached) {
+          overallStatus = "Breached";
+        }
+
+        await prisma.sla_history.update({
+          where: { id: sla.id },
+          data: {
+            status: slaStatus,
+            actual_time: now,
+            ...(isBreached
+              ? {
+                  time_to_breach: Math.floor(
+                    (now.getTime() - sla.target_time.getTime()) / 60000,
+                  ),
+                }
+              : {}),
+          },
+        });
+      }
+
+      await prisma.tickets.update({
+        where: { id: ticketId },
+        data: { sla_status: overallStatus },
       });
 
       console.log(
-        `✅ Marked resolution SLA as completed for ticket ${ticketId}`,
+        `✅ Marked resolution SLA as ${overallStatus} for ticket ${ticketId}`,
       );
     } catch (error) {
       console.error(`❌ Error handling SLA completion:`, error);
@@ -1583,8 +1614,18 @@ export const ticketController = {
       const { id, ids } = req.body;
 
       if (id && !isNaN(Number(id))) {
+        const ticketId = Number(id);
         const ticket = await prisma.tickets.findUnique({
-          where: { id: Number(id) },
+          where: { id: ticketId },
+          select: {
+            id: true,
+            attachment_urls: true,
+            description: true,
+            ticket_attachments: { select: { file_path: true } },
+            ticket_comments: {
+              select: { attachment_urls: true, comment_text: true },
+            },
+          },
         });
 
         if (!ticket) {
@@ -1592,20 +1633,47 @@ export const ticketController = {
           return;
         }
 
-        await prisma.tickets.delete({ where: { id: Number(id) } });
+        const filesToDelete = collectTicketFilesFromRecords([ticket]);
+        await prisma.tickets.delete({ where: { id: ticketId } });
+        await deleteFilesFromBackblaze(filesToDelete);
+
         res.success(`Ticket with id ${id} deleted successfully`, 200);
         return;
       }
 
       if (Array.isArray(ids) && ids.length > 0) {
-        const deletedTickets = await prisma.tickets.deleteMany({
-          where: { id: { in: ids } },
+        const numericIds = ids
+          .map((item: any) => Number(item))
+          .filter((n) => !isNaN(n));
+
+        if (numericIds.length === 0) {
+          res.error("Please provide valid 'ids[]' in the request body", 400);
+          return;
+        }
+
+        const existingTickets = await prisma.tickets.findMany({
+          where: { id: { in: numericIds } },
+          select: {
+            id: true,
+            attachment_urls: true,
+            description: true,
+            ticket_attachments: { select: { file_path: true } },
+            ticket_comments: {
+              select: { attachment_urls: true, comment_text: true },
+            },
+          },
         });
 
-        if (deletedTickets.count === 0) {
+        if (existingTickets.length === 0) {
           res.error("No matching tickets found for deletion", 404);
           return;
         }
+
+        const filesToDelete = collectTicketFilesFromRecords(existingTickets);
+        const deletedTickets = await prisma.tickets.deleteMany({
+          where: { id: { in: numericIds } },
+        });
+        await deleteFilesFromBackblaze(filesToDelete);
 
         res.success(
           `${deletedTickets.count} tickets deleted successfully`,

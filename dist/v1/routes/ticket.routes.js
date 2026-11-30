@@ -15,6 +15,7 @@ const validate_1 = require("../../middlewares/validate");
 const fileUpload_1 = require("../../utils/fileUpload");
 const ticketController_controller_1 = require("../controllers/ticketController.controller");
 const ZendeskTicketImportService_1 = require("../../utils/ZendeskTicketImportService");
+const blackbaze_1 = require("../../utils/blackbaze");
 const client_1 = require("@prisma/client");
 const prisma = new client_1.PrismaClient();
 const router = (0, express_1.Router)();
@@ -118,12 +119,24 @@ const cleanDuplicateTickets = () => __awaiter(void 0, void 0, void 0, function* 
         const toDelete = tickets.filter((t) => t.id !== ticketToKeep.id);
         // console.log("Total ticket ", toDelete);
         for (const t of toDelete) {
+            const fullTicket = yield prisma.tickets.findUnique({
+                where: { id: t.id },
+                select: {
+                    attachment_urls: true,
+                    description: true,
+                    ticket_attachments: { select: { file_path: true } },
+                    ticket_comments: {
+                        select: { attachment_urls: true, comment_text: true },
+                    },
+                },
+            });
+            const filesToDelete = fullTicket
+                ? (0, blackbaze_1.collectTicketFilesFromRecords)([fullTicket])
+                : [];
             yield prisma.tickets.delete({
                 where: { id: t.id },
             });
-            yield prisma.ticket_comments.deleteMany({
-                where: { ticket_id: Number(t.id) },
-            });
+            yield (0, blackbaze_1.deleteFilesFromBackblaze)(filesToDelete);
             console.log("Deleted ticket:", t.id);
         }
         console.log(`Kept ticket ${(ticketToKeep.id, ticketToKeep.ticket_number)} for zendesk_ticket_id ${group.zendesk_ticket_id}`);

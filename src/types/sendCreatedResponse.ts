@@ -1,4 +1,82 @@
 import nodemailer from "nodemailer";
+import { PrismaClient } from "@prisma/client";
+
+const prisma = new PrismaClient();
+
+let cachedTransporter: nodemailer.Transporter | null = null;
+let cachedConfig: {
+  fromEmail: string;
+  fromName: string;
+  autoReplyMessage: string | null;
+  fetchedAt: number;
+} | null = null;
+
+const CONFIG_TTL_MS = 5 * 60 * 1000;
+
+async function getMailer(): Promise<{
+  transporter: nodemailer.Transporter;
+  fromEmail: string;
+  fromName: string;
+  autoReplyMessage: string | null;
+}> {
+  const now = Date.now();
+  if (cachedTransporter && cachedConfig && now - cachedConfig.fetchedAt < CONFIG_TTL_MS) {
+    return {
+      transporter: cachedTransporter,
+      fromEmail: cachedConfig.fromEmail,
+      fromName: cachedConfig.fromName,
+      autoReplyMessage: cachedConfig.autoReplyMessage,
+    };
+  }
+
+  const dbConfig = await prisma.email_configurations.findFirst({
+    where: { log_inst: 1, is_active: { not: false } },
+    select: {
+      smtp_server: true,
+      smtp_port: true,
+      username: true,
+      password: true,
+      from_email: true,
+      from_name: true,
+      auto_reply_message: true,
+    },
+  });
+
+  const host = dbConfig?.smtp_server || process.env.SMTP_HOST || process.env.MAIL_HOST;
+  const configuredPort = dbConfig?.smtp_port;
+  const port = configuredPort && configuredPort !== 993 && configuredPort !== 143 ? configuredPort : 587;
+  const user = dbConfig?.username || process.env.SMTP_USERNAME || "";
+  const pass = dbConfig?.password || process.env.SMTP_PASSWORD || "";
+  const fromEmail = dbConfig?.from_email || process.env.SMTP_FROM_EMAIL || user;
+  const fromName = dbConfig?.from_name || "Doubleclick Consulting Limited";
+
+  cachedTransporter = nodemailer.createTransport({
+    host,
+    port,
+    secure: port === 465,
+    pool: true,
+    maxConnections: 5,
+    maxMessages: 100,
+    auth: { user, pass },
+    tls: {
+      rejectUnauthorized: false,
+    },
+  });
+
+  cachedConfig = {
+    fromEmail,
+    fromName,
+    autoReplyMessage: dbConfig?.auto_reply_message || null,
+    fetchedAt: now,
+  };
+
+  return {
+    transporter: cachedTransporter,
+    fromEmail,
+    fromName,
+    autoReplyMessage: cachedConfig.autoReplyMessage,
+  };
+}
 // // mailer/sendSatisfactionEmail.ts
 // import jwt from "jsonwebtoken";
 
@@ -86,54 +164,77 @@ export const sendTicketCreatedEmail = async ({
   ticketNumber,
   requesterName,
   subject,
+  originalMessageId,
+  cc,
 }: {
   ticketId: number;
   requesterEmail: string;
   ticketNumber: string;
   requesterName: string;
   subject: string;
+  originalMessageId?: string;
+  cc?: string[];
 }): Promise<string | null> => {
   try {
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
-      port: 587,
-      secure: false,
-      auth: {
-        user: process.env.SMTP_USERNAME!,
-        pass: process.env.SMTP_PASSWORD!,
-      },
-    });
+    if (!requesterEmail) return null;
+
+    const { transporter, fromEmail, fromName, autoReplyMessage } =
+      await getMailer();
+
+    const domain = fromEmail.includes("@")
+      ? fromEmail.split("@")[1]
+      : "dcctz.com";
+    const confirmationMessageId = `<ticket-${ticketId}-created-${Date.now()}@${domain}>`;
+
+    const customReplyBlock = autoReplyMessage
+      ? `<p>${autoReplyMessage}</p>`
+      : `<p>Your request has been received and a support ticket has been created.</p>`;
+
     const htmlContent = `
-      <div style="font-family: Arial; padding: 16px;">
-        <h2> Ticket Created Successfully</h2>
-        <p>Hi ${requesterName || "User"},</p>
-        <p>Your ticket has been created.</p>
-        
-        <p><b>Ticket Number:</b> ${ticketNumber}</p>
-        <p><b>Subject:</b> ${subject}</p>
-
-        <p>Our team will get back to you shortly.</p>
-
-        <hr />
-        <small>This is an automated message.</small>
+      <div style="font-family: Arial, sans-serif; padding: 16px; color: #333; line-height: 1.5;">
+        <h2 style="margin-top: 0; color: #1f2937;">Ticket Created Successfully</h2>
+        <p>Hi ${requesterName || "Customer"},</p>
+        ${customReplyBlock}
+        <div style="background: #f8fafc; border-left: 4px solid #2563eb; padding: 12px 16px; margin: 16px 0;">
+          <p style="margin: 4px 0;"><b>Ticket Number:</b> #${ticketNumber}</p>
+          <p style="margin: 4px 0;"><b>Subject:</b> ${subject}</p>
+        </div>
+        <p>Our team will review your request and respond shortly. Simply <strong>reply directly to this email</strong> to add comments or attachments to this ticket.</p>
+        <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;" />
+        <small style="color: #6b7280;">Please keep the ticket reference [#${ticketNumber}] in the subject line when replying.</small>
       </div>
     `;
 
-    const info = await transporter.sendMail({
-      from: `"Doubleclick Consulting Limited" <${process.env.SMTP_FROM_EMAIL}>`,
-      to: requesterEmail,
-      subject: `Ticket Created - ${ticketNumber}`,
-      html: htmlContent,
+    const cleanSub = subject.replace(/^(Re:|RE:)\s*/i, "").trim();
+    const threadedSubject = cleanSub.includes(`[#${ticketNumber}]`)
+      ? `Re: ${cleanSub}`
+      : `Re: ${cleanSub} [#${ticketNumber}]`;
 
-      // 🔥 IMPORTANT for threading
-      headers: {
-        "X-Ticket-ID": ticketId.toString(),
-      },
+    const headers: Record<string, string | string[]> = {
+      "X-Ticket-ID": ticketNumber,
+      "X-Ticket-DB-ID": ticketId.toString(),
+      "Auto-Submitted": "auto-replied",
+      Precedence: "auto_reply",
+    };
+
+    if (originalMessageId) {
+      headers["In-Reply-To"] = originalMessageId;
+      headers["References"] = originalMessageId;
+      headers["X-Original-Message-ID"] = originalMessageId;
+    }
+
+    const info = await transporter.sendMail({
+      from: `"${fromName}" <${fromEmail}>`,
+      replyTo: fromEmail,
+      to: requesterEmail,
+      ...(cc && cc.length > 0 ? { cc } : {}),
+      subject: threadedSubject,
+      html: htmlContent,
+      messageId: confirmationMessageId,
+      headers,
     });
 
-    // console.log("📧 Ticket created email sent:", info.messageId);
-
-    return info.messageId; // ✅ RETURN THIS
+    return info.messageId || confirmationMessageId;
   } catch (error) {
     console.error("❌ Error sending ticket created email:", error);
     return null;

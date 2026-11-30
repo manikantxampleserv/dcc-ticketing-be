@@ -10,6 +10,6 @@ router.get("/SLA/:id", SLAcontroller.getSLAbyId);
 
 router.get("/SLA", SLAcontroller.getAllSLA);
 
-router.delete("/SLA/:id", SLAcontroller.deleteSLA);
+router.delete("/SLA/:id", authenticateToken, SLAcontroller.deleteSLA);
 
 export default router;

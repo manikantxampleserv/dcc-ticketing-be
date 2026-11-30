@@ -1,21 +1,26 @@
-import { body } from "express-validator";
 import fs from "fs";
 import path from "path";
 import Imap from "imap";
 import { simpleParser } from "mailparser";
 import { PrismaClient } from "@prisma/client";
 import * as dotenv from "dotenv";
+import pLimit from "p-limit";
 import { generateTicketNumber } from "../utils/GenerateTicket";
 import { uploadFile } from "../utils/blackbaze";
 import slaMonitor from "../types/slaMonitorService";
 import { generateSLAHistory } from "v1/controllers/ticketController.controller";
-import { sendSatisfactionEmail } from "./sendSatisfactionEmail";
 import { replaceBase64ImagesWithUrls } from "./emailImageExtractor";
 import { sendTicketCreatedEmail } from "./sendCreatedResponse";
+import { BusinessHoursAwareSLAMonitoringService } from "../utils/SLAMonitoringService";
+import notificationService from "../v1/services/notification";
 
 dotenv.config();
 
-// TypeScript Interfaces
+interface EmailAddressEntry {
+  address?: string;
+  name?: string;
+}
+
 interface EmailConfig {
   user: string;
   password: string;
@@ -26,25 +31,30 @@ interface EmailConfig {
   authTimeout: number;
   tlsOptions: {
     rejectUnauthorized: boolean;
-    debug: (msg: string) => void;
+    debug?: (msg: string) => void;
   };
 }
 
 interface ParsedEmail {
-  from: {
-    value: Array<{
-      address: string;
-      name?: string;
-    }>;
+  from?: {
+    value?: EmailAddressEntry[];
+  };
+  to?: {
+    value?: EmailAddressEntry[];
+  };
+  cc?: {
+    value?: EmailAddressEntry[];
   };
   subject?: string;
   text?: string;
-  html?: string;
+  html?: string | false;
   messageId?: string;
-  references?: string[];
+  date?: Date;
+  internalDate?: Date;
+  references?: string[] | string;
   inReplyTo?: string;
-  body?: any;
-  attachments?: any;
+  headers?: Map<string, any>;
+  attachments?: any[];
 }
 
 interface EmailConfigurationRecord {
@@ -54,24 +64,36 @@ interface EmailConfigurationRecord {
   password: string | null;
   smtp_server: string;
   smtp_port: number | null;
+  from_email: string;
   is_active: boolean | null;
+  last_uid?: number | null;
+  uid_validity?: bigint | null;
 }
 
 const prisma = new PrismaClient();
+const emailBatchLimit = pLimit(5);
+const attachmentUploadLimit = pLimit(5);
 
 class SimpleEmailTicketSystem {
   private imap: Imap | null = null;
   private lastUid = 0;
+  private uidValidity = 0;
   private lastUidFilePath: string;
   private emailConfig: EmailConfig | null = null;
+  private supportEmail = "";
+  private autoReplyEnabled = true;
+  private cachedSlaConfig: { id: number; fetchedAt: number } | null = null;
+  private static readonly SLA_CACHE_TTL_MS = 5 * 60 * 1000;
   private configId: number;
   private logInst: number;
   private pollingInterval: NodeJS.Timeout | null = null;
+  private reconnectTimeout: NodeJS.Timeout | null = null;
+  private mailEventTimeout: NodeJS.Timeout | null = null;
   private isIdleSupported = false;
-
-  // ✅ FIX #1: Add a flag to prevent concurrent fetches
   private isFetching = false;
   private pendingFetch = false;
+  private isStopped = false;
+  private startFromDate: Date | null = null;
 
   constructor(logInst: number = 1, configId?: number) {
     this.logInst = logInst;
@@ -81,30 +103,52 @@ class SimpleEmailTicketSystem {
 
   private async loadEmailConfiguration(): Promise<EmailConfig> {
     try {
-      let emailConfiguration: Partial<EmailConfigurationRecord> | null;
-
-      emailConfiguration = await prisma.email_configurations.findFirst({
-        where: { log_inst: 1 },
+      const emailConfiguration: Partial<EmailConfigurationRecord> & {
+        auto_reply_enabled?: boolean | null;
+      } | null = await prisma.email_configurations.findFirst({
+        where: this.configId
+          ? { id: this.configId }
+          : { log_inst: this.logInst, is_active: { not: false } },
       });
 
       if (!emailConfiguration) {
         throw new Error(
-          `No email configuration found for logInst: ${this.logInst} or configId: ${this.configId}`,
+          `No active email configuration found for logInst: ${this.logInst} or configId: ${this.configId}`,
         );
       }
 
+      if (emailConfiguration.id) {
+        this.configId = emailConfiguration.id;
+      }
+
+      this.autoReplyEnabled = emailConfiguration.auto_reply_enabled !== false;
+
+      this.supportEmail = (
+        emailConfiguration.from_email ||
+        emailConfiguration.username ||
+        process.env.SMTP_FROM_EMAIL ||
+        ""
+      ).toLowerCase();
+
+      // Use IMAP port (993/143); avoid accidentally using SMTP ports (25/465/587)
+      const configuredPort = emailConfiguration.smtp_port;
+      const imapPort =
+        configuredPort === 993 || configuredPort === 143
+          ? configuredPort
+          : parseInt(process.env.IMAP_PORT || "993", 10);
+
       return {
-        user: emailConfiguration.username! || process.env.SMTP_USERNAME!,
-        password: emailConfiguration.password! || process.env.SMTP_PASSWORD!,
-        host: emailConfiguration.smtp_server! || process.env.SMTP_HOST!,
-        // port: 993,
-        port: emailConfiguration.smtp_port || 993,
+        user: emailConfiguration.username || process.env.SMTP_USERNAME || "",
+        password:
+          emailConfiguration.password || process.env.SMTP_PASSWORD || "",
+        host: emailConfiguration.smtp_server || process.env.SMTP_HOST || "",
+        port: imapPort,
         connTimeout: 60000,
         authTimeout: 30000,
-        tls: true,
+        tls: imapPort === 993,
         tlsOptions: {
           rejectUnauthorized: false,
-          debug: console.log,
+          ...(process.env.IMAP_DEBUG === "true" ? { debug: console.log } : {}),
         },
       };
     } catch (error) {
@@ -114,11 +158,10 @@ class SimpleEmailTicketSystem {
   }
 
   private async initializeConnection(): Promise<void> {
-    if (!this.emailConfig) {
-      this.emailConfig = await this.loadEmailConfiguration();
-    }
+    this.emailConfig = await this.loadEmailConfiguration();
 
     if (this.imap) {
+      this.imap.removeAllListeners();
       this.imap.destroy();
     }
 
@@ -126,6 +169,14 @@ class SimpleEmailTicketSystem {
   }
 
   async start(): Promise<void> {
+    this.isStopped = false;
+
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+
+    await this.loadStartCutoff();
     await this.loadLastUid();
     await this.initializeConnection();
 
@@ -135,40 +186,60 @@ class SimpleEmailTicketSystem {
         return;
       }
 
+      let settled = false;
+
       this.imap.once("ready", () => {
         console.log("✅ Connected to email server");
 
         this.openInbox()
           .then(() => {
-            // ✅ FIX #3: Remove event listeners OR use them ONLY with proper locking
             this.setupEmailListeners();
 
             console.log("🔍 Checking for emails on startup...");
-            this.fetchNewEmails();
+            this.fetchNewEmails().catch((err) =>
+              console.error("❌ Startup fetch error:", err),
+            );
 
-            // ✅ FIX #4: Use 30-second polling as PRIMARY method only
-            this.startPolling(3000);
+            this.startPolling(30000);
 
-            resolve();
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
           })
-          .catch(reject);
+          .catch((err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
       });
 
       this.imap.once("error", (err: any) => {
         console.error("❌ IMAP connection error:", err);
         this.stopPolling();
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       });
 
       this.imap.once("close", (hadError: boolean) => {
         console.log(`📪 Connection closed${hadError ? " with error" : ""}`);
         this.stopPolling();
 
+        if (this.isStopped) {
+          return;
+        }
+
         console.log("🔄 Reconnecting in 5 seconds...");
-        setTimeout(() => {
-          this.start().catch((err) => {
-            console.error("❌ Reconnection failed:", err);
-          });
+        this.reconnectTimeout = setTimeout(() => {
+          this.reconnectTimeout = null;
+          if (!this.isStopped) {
+            this.start().catch((err) => {
+              console.error("❌ Reconnection failed:", err);
+            });
+          }
         }, 5000);
       });
 
@@ -176,36 +247,137 @@ class SimpleEmailTicketSystem {
     });
   }
 
+  private loadStartCutoff(): void {
+    const raw = process.env.EMAIL_START_FROM?.trim();
+    if (!raw) {
+      this.startFromDate = null;
+      return;
+    }
+
+    if (raw.toLowerCase() === "now") {
+      if (!this.startFromDate) {
+        this.startFromDate = new Date();
+      }
+      console.log(
+        `📅 Email start cutoff active (startup time): ${this.startFromDate.toISOString()}`,
+      );
+      return;
+    }
+
+    const parsed = new Date(raw);
+    if (!isNaN(parsed.getTime())) {
+      this.startFromDate = parsed;
+      console.log(
+        `📅 Email start cutoff active: ${this.startFromDate.toISOString()}`,
+      );
+    } else {
+      console.warn(
+        `⚠️ Invalid EMAIL_START_FROM value "${raw}", cutoff disabled`,
+      );
+      this.startFromDate = null;
+    }
+  }
+
+  private isBeforeStartCutoff(emailDate?: Date): boolean {
+    if (!this.startFromDate || !emailDate) return false;
+    const ts = new Date(emailDate).getTime();
+    if (isNaN(ts)) return false;
+    return ts < this.startFromDate.getTime();
+  }
+
   private async loadLastUid(): Promise<void> {
+    const skipBacklogOnInit =
+      process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
+
     try {
-      if (fs.existsSync(this.lastUidFilePath)) {
+      const configRecord = await prisma.email_configurations.findFirst({
+        where: this.configId
+          ? { id: this.configId }
+          : { log_inst: this.logInst },
+        select: {
+          id: true,
+          last_uid: true,
+          uid_validity: true,
+        },
+      });
+
+      if (configRecord?.id) {
+        this.configId = configRecord.id;
+      }
+
+      this.uidValidity = Number(configRecord?.uid_validity || 0);
+
+      if (configRecord?.last_uid && configRecord.last_uid > 0) {
+        this.lastUid = configRecord.last_uid;
+        console.log(
+          `📥 Loaded lastUid from email_configurations: ${this.lastUid} (uidValidity: ${this.uidValidity})`,
+        );
+        return;
+      }
+
+      // When skipping backlog on init, do NOT import stale UIDs from legacy lastUid_*.txt
+      if (!skipBacklogOnInit && fs.existsSync(this.lastUidFilePath)) {
         const content = await fs.promises.readFile(
           this.lastUidFilePath,
           "utf-8",
         );
         this.lastUid = parseInt(content, 10) || 0;
-        console.log(`📥 Loaded lastUid: ${this.lastUid}`);
+        console.log(
+          `📥 Migrating lastUid ${this.lastUid} from legacy file to email_configurations`,
+        );
+        await this.saveLastUid(this.lastUid);
       } else {
         this.lastUid = 0;
-        console.log("📥 lastUid file does not exist, starting from 0");
+        console.log(
+          "📥 No lastUid in email_configurations, will sync to latest inbox UID (no back emails)",
+        );
       }
     } catch (err) {
-      console.error("❌ Error loading lastUid file:", err);
+      console.error("❌ Error loading lastUid from email_configurations:", err);
       this.lastUid = 0;
+      this.uidValidity = 0;
     }
   }
 
-  private async saveLastUid(newUid: number): Promise<void> {
+  private async saveLastUid(
+    newUid: number,
+    newUidValidity?: number,
+  ): Promise<void> {
     try {
-      await fs.promises.writeFile(
-        this.lastUidFilePath,
-        newUid.toString(),
-        "utf-8",
-      );
+      const data: {
+        last_uid: number;
+        uid_validity?: bigint;
+        updated_at: Date;
+      } = {
+        last_uid: newUid,
+        updated_at: new Date(),
+      };
+
+      if (newUidValidity !== undefined) {
+        data.uid_validity = BigInt(newUidValidity);
+      }
+
+      if (this.configId) {
+        await prisma.email_configurations.update({
+          where: { id: this.configId },
+          data,
+        });
+      } else {
+        await prisma.email_configurations.updateMany({
+          where: { log_inst: this.logInst },
+          data,
+        });
+      }
+
       this.lastUid = newUid;
-      console.log(`💾 Saved lastUid: ${this.lastUid}`);
+      if (newUidValidity !== undefined) {
+        this.uidValidity = newUidValidity;
+      }
+      console.log(
+        `💾 Saved lastUid to email_configurations: ${this.lastUid} (uidValidity: ${this.uidValidity})`,
+      );
     } catch (err) {
-      console.error("❌ Error saving lastUid file:", err);
+      console.error("❌ Error saving lastUid to email_configurations:", err);
     }
   }
 
@@ -216,93 +388,93 @@ class SimpleEmailTicketSystem {
         return;
       }
 
-      this.imap.openBox("INBOX", false, (err, box) => {
+      this.imap.openBox("INBOX", true, async (err, box) => {
         if (err) {
           console.error("❌ Failed to open inbox:", err);
           return reject(err);
         }
 
-        console.log(
-          `📬 Inbox opened: total=${box.messages.total} unseen=${
-            box.messages.unseen || 0
-          } uidnext=${box.uidnext}`,
-        );
+        try {
+          console.log(
+            `📬 Inbox opened: total=${box.messages.total} unseen=${box.messages.unseen || 0
+            } uidnext=${box.uidnext} uidvalidity=${box.uidvalidity}`,
+          );
 
-        if (this.imap?.serverSupports && this.imap.serverSupports("IDLE")) {
-          this.isIdleSupported = true;
-          console.log("✅ IMAP IDLE is supported (using polling method)");
-        } else {
-          console.log("⚠️ IMAP IDLE not supported, using polling only");
+          if (this.imap?.serverSupports && this.imap.serverSupports("IDLE")) {
+            this.isIdleSupported = true;
+            console.log("✅ IMAP IDLE is supported (using polling method)");
+          } else {
+            console.log("⚠️ IMAP IDLE not supported, using polling only");
+          }
+
+          const boxUidValidity = Number(box.uidvalidity) || 0;
+          const skipBacklogOnInit =
+            process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
+
+          if (this.uidValidity > 0 && boxUidValidity !== this.uidValidity) {
+            const baselineUid = skipBacklogOnInit
+              ? Math.max(0, box.uidnext - 1)
+              : 0;
+            console.warn(
+              `⚠️ IMAP UIDVALIDITY changed (${this.uidValidity} -> ${boxUidValidity}). Setting lastUid to ${baselineUid}.`,
+            );
+            await this.saveLastUid(baselineUid, boxUidValidity);
+          } else if (this.uidValidity === 0 && boxUidValidity > 0 && this.lastUid > 0) {
+            await this.saveLastUid(this.lastUid, boxUidValidity);
+          }
+
+          if (this.lastUid === 0) {
+            const initialUid = Math.max(0, box.uidnext - 1);
+            await this.saveLastUid(initialUid, boxUidValidity || undefined);
+            console.log(`📝 Initial lastUid set to ${this.lastUid} (skipping historical emails)`);
+          }
+
+          resolve();
+        } catch (boxErr) {
+          reject(boxErr);
         }
-
-        if (this.lastUid === 0) {
-          this.lastUid = box.uidnext - 1;
-          this.saveLastUid(this.lastUid);
-          console.log(`📝 Initial lastUid set to ${this.lastUid}`);
-        }
-
-        resolve();
       });
     });
   }
 
-  // ✅ FIX #5: Simplified event listeners with debouncing
   private setupEmailListeners(): void {
     if (!this.imap) return;
 
     console.log("👂 Setting up email listeners...");
 
-    // ✅ Use debouncing to prevent rapid duplicate calls
-    let mailEventTimeout: NodeJS.Timeout | null = null;
-
     this.imap.on("mail", (numNewMsgs: number) => {
       console.log(`📧 Mail event triggered: ${numNewMsgs} new email(s)`);
 
-      // ✅ FIX: Debounce - only trigger if not already queued
-      if (mailEventTimeout) {
-        clearTimeout(mailEventTimeout);
+      if (this.mailEventTimeout) {
+        clearTimeout(this.mailEventTimeout);
       }
 
-      mailEventTimeout = setTimeout(() => {
+      this.mailEventTimeout = setTimeout(() => {
+        this.mailEventTimeout = null;
         if (!this.isFetching) {
-          this.fetchNewEmails();
+          this.fetchNewEmails().catch((err) =>
+            console.error("❌ Mail event fetch error:", err),
+          );
         } else {
           this.pendingFetch = true;
         }
-        mailEventTimeout = null;
-      }, 500); // 500ms debounce
+      }, 150);
     });
-
-    // ✅ FIX: Disable 'update' event or make it non-blocking
-    // The update event fires too frequently and can cause race conditions
-    // Comment it out and rely on 'mail' event + polling instead
-    /*
-    this.imap.on("update", (seqno: number, info: any) => {
-      console.log(`🔄 Mailbox update event: seqno=${seqno}`);
-      this.fetchNewEmails();
-    });
-    */
 
     console.log("✅ Email listeners configured with debouncing");
   }
 
-  // ✅ FIX #6: Improved polling with atomic operations
   private startPolling(intervalMs: number = 30000): void {
+    this.stopPolling();
     console.log(`🔄 Starting polling every ${intervalMs / 1000} seconds...`);
 
     this.pollingInterval = setInterval(() => {
-      try {
-        // console.log(
-        //   `🔍 [${new Date().toISOString()}] Polling for new emails...`
-        // );
-        if (!this.isFetching) {
-          this.fetchNewEmails();
-        } else {
-          console.log("⏭️ Fetch already in progress, skipping this poll");
-          this.pendingFetch = true;
-        }
-      } catch (error) {
-        console.error("❌ Polling error:", error);
+      if (!this.isFetching) {
+        this.fetchNewEmails().catch((err) =>
+          console.error("❌ Polling fetch error:", err),
+        );
+      } else {
+        this.pendingFetch = true;
       }
     }, intervalMs);
   }
@@ -313,15 +485,16 @@ class SimpleEmailTicketSystem {
       this.pollingInterval = null;
       console.log("⏹️ Polling stopped");
     }
+    if (this.mailEventTimeout) {
+      clearTimeout(this.mailEventTimeout);
+      this.mailEventTimeout = null;
+    }
   }
 
-  // ✅ FIX #7: Add locking mechanism to fetchNewEmails
   private async fetchNewEmails(): Promise<void> {
-    if (!this.imap) return;
+    if (!this.imap || this.isStopped) return;
 
-    // ✅ If already fetching, mark as pending and return
     if (this.isFetching) {
-      console.log("⏳ Fetch already in progress, marking as pending...");
       this.pendingFetch = true;
       return;
     }
@@ -331,32 +504,42 @@ class SimpleEmailTicketSystem {
     try {
       await new Promise<void>((resolve, reject) => {
         if (!this.imap) {
+          this.isFetching = false;
           reject(new Error("IMAP not initialized"));
           return;
         }
 
-        this.imap.openBox("INBOX", false, (err, box) => {
+        this.imap.openBox("INBOX", true, async (err, box) => {
           if (err) {
             console.error("❌ Error opening mailbox:", err);
             this.isFetching = false;
             return reject(err);
           }
 
-          const currentUidNext = box.uidnext - 1;
+          try {
+            const boxUidValidity = Number(box.uidvalidity) || 0;
+            if (this.uidValidity > 0 && boxUidValidity !== this.uidValidity) {
+              const skipBacklog =
+                process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
+              const resetUid = skipBacklog ? Math.max(0, box.uidnext - 1) : 0;
+              console.warn(
+                `⚠️ IMAP UIDVALIDITY changed (${this.uidValidity} -> ${boxUidValidity}). Setting lastUid to ${resetUid}.`,
+              );
+              await this.saveLastUid(resetUid, boxUidValidity);
+            }
 
-          // console.log(`📊 Mailbox status:`, {
-          //   total: box.messages.total,
-          //   unseen: box.messages.unseen,
-          //   lastUid: this.lastUid,
-          //   currentUidNext,
-          //   newEmails: currentUidNext - this.lastUid,
-          // });
+            const currentUidNext = box.uidnext - 1;
 
-          if (currentUidNext > this.lastUid) {
+            if (currentUidNext <= this.lastUid) {
+              this.isFetching = false;
+              resolve();
+              return;
+            }
+
             const uidRange = `${this.lastUid + 1}:${currentUidNext}`;
-            // console.log(`⬇️ Fetching emails with UID range: ${uidRange}`);
 
             if (!this.imap) {
+              this.isFetching = false;
               reject(new Error("IMAP disconnected"));
               return;
             }
@@ -365,45 +548,69 @@ class SimpleEmailTicketSystem {
               bodies: "",
             });
 
-            let processedCount = 0;
-            let totalMessages = 0;
+            const messagePromises: Promise<{
+              uid: number | null;
+              ok: boolean;
+            }>[] = [];
 
             fetcher.on("message", (msg, seqno) => {
-              // console.log(`📨 Processing email #${seqno}`);
-              totalMessages++;
-              this.processEmailMessage(msg, seqno).finally(() => {
-                processedCount++;
-                // If all messages processed, save UID and resolve
-                if (processedCount === totalMessages) {
-                  this.saveLastUid(currentUidNext).then(() => {
-                    // console.log(
-                    //   `✅ Finished fetching emails. Updated lastUid to ${currentUidNext}`,
-                    // );
-                    this.isFetching = false;
-                    resolve();
-                  });
-                }
-              });
+              messagePromises.push(
+                emailBatchLimit(() => this.processEmailMessage(msg, seqno)),
+              );
             });
 
-            fetcher.once("error", (err) => {
-              console.error("❌ Fetch error:", err);
+            fetcher.once("error", (fetchErr) => {
+              console.error("❌ Fetch error:", fetchErr);
               this.isFetching = false;
-              reject(err);
+              reject(fetchErr);
             });
 
-            fetcher.once("end", () => {
-              // ✅ Only resolve if no messages were processed
-              if (totalMessages === 0) {
-                // console.log("📭 No new emails to fetch");
+            fetcher.once("end", async () => {
+              try {
+                if (messagePromises.length === 0) {
+                  this.isFetching = false;
+                  resolve();
+                  return;
+                }
+
+                const results = await Promise.all(messagePromises);
+                const sorted = results
+                  .filter((r) => r.uid !== null)
+                  .sort((a, b) => (a.uid as number) - (b.uid as number));
+
+                let newLastUid = this.lastUid;
+                let allSucceeded = results.every((r) => r.ok);
+
+                for (const r of sorted) {
+                  if (!r.ok) {
+                    allSucceeded = false;
+                    break;
+                  }
+                  if ((r.uid as number) > newLastUid) {
+                    newLastUid = r.uid as number;
+                  }
+                }
+
+                if (allSucceeded && currentUidNext > newLastUid) {
+                  newLastUid = currentUidNext;
+                }
+
+                if (newLastUid > this.lastUid) {
+                  await this.saveLastUid(
+                    newLastUid,
+                    boxUidValidity || undefined,
+                  );
+                }
+              } catch (endErr) {
+                console.error("❌ Error finalizing email batch:", endErr);
+              } finally {
                 this.isFetching = false;
                 resolve();
               }
             });
-          } else {
-            // console.log("📭 No new emails to fetch");
+          } catch (innerErr) {
             this.isFetching = false;
-            resolve();
+            reject(innerErr);
           }
         });
       });
@@ -412,112 +619,242 @@ class SimpleEmailTicketSystem {
       this.isFetching = false;
     }
 
-    // ✅ FIX #8: If pending fetch was triggered, execute it
-    if (this.pendingFetch) {
+    if (this.pendingFetch && !this.isStopped) {
       console.log("🔄 Executing pending fetch...");
       this.pendingFetch = false;
-      this.fetchNewEmails();
+      await this.fetchNewEmails();
     }
   }
 
-  private async processEmailMessage(msg: any, seqno: number): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
+  private async processEmailMessage(
+    msg: any,
+    seqno: number,
+  ): Promise<{ uid: number | null; ok: boolean }> {
+    return new Promise((resolve) => {
       let emailBuffer = "";
+      let messageUid: number | null = null;
+      let imapInternalDate: Date | undefined = undefined;
+      let hasBody = false;
+
+      msg.once("attributes", (attrs: any) => {
+        if (attrs?.uid) {
+          messageUid = Number(attrs.uid);
+        }
+        if (attrs?.date) {
+          imapInternalDate = new Date(attrs.date);
+        }
+      });
 
       msg.on("body", (stream: any) => {
+        hasBody = true;
         stream.on("data", (chunk: Buffer) => {
           emailBuffer += chunk.toString("utf8");
         });
 
         stream.once("end", async () => {
           try {
-            const parsedEmail: any = await simpleParser(emailBuffer);
+            if (imapInternalDate && this.isBeforeStartCutoff(imapInternalDate)) {
+              console.log(
+                `⏭️ Skipping back email #${seqno} (UID: ${messageUid}, date: ${imapInternalDate.toISOString()})`,
+              );
+              resolve({ uid: messageUid, ok: true });
+              return;
+            }
+
+            const parsedEmail: ParsedEmail = (await simpleParser(
+              emailBuffer,
+            )) as ParsedEmail;
+            if (imapInternalDate) {
+              parsedEmail.internalDate = imapInternalDate;
+            }
             await this.handleParsedEmail(parsedEmail);
-            resolve();
+            resolve({ uid: messageUid, ok: true });
           } catch (error) {
-            console.error(`❌ Error processing email #${seqno}:`, error);
-            reject(error);
+            console.error(
+              `❌ Error processing email #${seqno} (UID: ${messageUid}):`,
+              error,
+            );
+            resolve({ uid: messageUid, ok: false });
           }
         });
       });
 
       msg.once("error", (err: any) => {
-        console.error(`❌ Message stream error #${seqno}:`, err);
-        reject(err);
+        console.error(
+          `❌ Message stream error #${seqno} (UID: ${messageUid}):`,
+          err,
+        );
+        resolve({ uid: messageUid, ok: false });
+      });
+
+      msg.once("end", () => {
+        if (!hasBody) {
+          resolve({ uid: messageUid, ok: true });
+        }
       });
     });
   }
 
-  private async handleParsedEmail(email: ParsedEmail): Promise<void> {
-    try {
-      const senderEmail = email.from?.value?.[0]?.address?.toLowerCase();
-      const senderName =
-        email.from?.value?.[0]?.name ||
-        senderEmail?.split("@")[0] ||
-        "Unknown Sender";
-      const subject = email.subject || "No Subject";
-      const bodyText = email.text || "";
+  private async isDuplicateMessageId(messageId?: string): Promise<boolean> {
+    if (!messageId) return false;
 
-      let body = email.html || `<pre>${email.text}</pre>`;
+    const [existingTicket, existingComment] = await Promise.all([
+      prisma.tickets.findFirst({
+        where: { original_email_message_id: messageId },
+        select: { id: true },
+      }),
+      prisma.ticket_comments.findFirst({
+        where: { email_message_id: messageId },
+        select: { id: true },
+      }),
+    ]);
 
-      if (body.includes("data:image")) {
-        const result = await replaceBase64ImagesWithUrls(
-          body,
-          generateTicketNumber(Date.now()),
-        );
-        body = result.html;
+    return Boolean(existingTicket || existingComment);
+  }
+
+  private isSenderAllowed(senderEmail: string): boolean {
+    const raw = process.env.ALLOWED_TICKET_EMAILS;
+    if (!raw || !raw.trim()) {
+      return true;
+    }
+
+    const allowedSet = new Set(
+      raw
+        .split(",")
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean),
+    );
+
+    return allowedSet.size === 0 || allowedSet.has(senderEmail.toLowerCase());
+  }
+
+  private isAutoGeneratedOrLoopEmail(
+    email: ParsedEmail,
+    senderEmail: string,
+  ): boolean {
+    if (this.supportEmail && senderEmail === this.supportEmail) {
+      return true;
+    }
+
+    if (
+      /^(mailer-daemon|postmaster|noreply|no-reply)@/i.test(senderEmail)
+    ) {
+      return true;
+    }
+
+    const headers = email.headers;
+    if (headers && typeof headers.get === "function") {
+      const autoSubmitted = String(
+        headers.get("auto-submitted") || "",
+      ).toLowerCase();
+      if (autoSubmitted && autoSubmitted !== "no") {
+        return true;
       }
 
+      const precedence = String(headers.get("precedence") || "").toLowerCase();
+      if (["bulk", "auto_reply", "junk"].includes(precedence)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async handleParsedEmail(email: ParsedEmail): Promise<void> {
+    try {
       const messageId = email.messageId;
-      const references = email.references || [];
-      const inReplyTo = email.inReplyTo;
+      if (await this.isDuplicateMessageId(messageId)) {
+        console.log(`⏭️ Skipping duplicate email with Message-ID: ${messageId}`);
+        return;
+      }
 
-      // console.log(
-      //   `📧 Full email parsed:`,
-      //   email.messageId,
-      //   email.references,
-      //   email.inReplyTo,
-      // );
-      const threadId: string | undefined = Array.isArray(references)
-        ? references[0] // string | undefined
-        : references || inReplyTo || messageId;
+      const effectiveEmailDate = email.internalDate || email.date;
+      if (this.isBeforeStartCutoff(effectiveEmailDate)) {
+        console.log(
+          `⏭️ Skipping historical email before ${this.startFromDate?.toISOString()} (received: ${effectiveEmailDate?.toISOString()})`,
+        );
+        return;
+      }
 
-      // console.log(
-      //   `🧵 Processing email from: ${senderEmail}, subject: ${subject}`
-      // );
-
+      const senderEmail = email.from?.value?.[0]?.address?.toLowerCase();
       if (!senderEmail) {
         console.error("❌ No sender email found");
         return;
       }
 
-      let attachments = await this.processEmailAttachments(email);
+      if (this.isAutoGeneratedOrLoopEmail(email, senderEmail)) {
+        console.log(
+          `⏭️ Skipping auto-generated/loop email from: ${senderEmail}`,
+        );
+        return;
+      }
+
+      if (!this.isSenderAllowed(senderEmail)) {
+        console.log(
+          `⏭️ Skipping email from non-whitelisted sender: ${senderEmail}`,
+        );
+        return;
+      }
+
+      const senderName =
+        email.from?.value?.[0]?.name ||
+        senderEmail.split("@")[0] ||
+        "Unknown Sender";
+      const subject = email.subject || "No Subject";
+      const bodyText = email.text || "";
+
+      let body =
+        (typeof email.html === "string" && email.html) ||
+        (email.text ? `<pre>${email.text}</pre>` : "");
+
+      const referencesList = Array.isArray(email.references)
+        ? email.references
+        : email.references
+          ? [email.references]
+          : [];
+      const candidateThreadIds = [
+        email.inReplyTo,
+        ...referencesList,
+      ].filter((id): id is string => Boolean(id));
+
+      const threadId = referencesList[0] || email.inReplyTo || messageId;
+      const tempRef = generateTicketNumber(Date.now());
+
+      // Run DB thread lookup, base64 inline uploads, and attachment uploads in parallel
+      const [existingTicket, base64Result, attachmentResult] = await Promise.all([
+        this.findExistingTicket(candidateThreadIds, subject),
+        body.includes("data:image")
+          ? replaceBase64ImagesWithUrls(body, tempRef)
+          : Promise.resolve(null),
+        this.processEmailAttachments(email),
+      ]);
+
+      if (base64Result) {
+        body = base64Result.html;
+      }
+
+      const { attachments, cidUrlMap } = attachmentResult;
       console.log(`📎 Found ${attachments.length} attachment(s)`);
 
-      let existingTicket = null;
-      // console.log(`ℹ️ This is existing  thread ID: ${threadId}`);
-      if (threadId) {
-        existingTicket = await this.findTicketByThreadId(threadId);
+      // Replace cid: inline image references with uploaded Backblaze URLs
+      for (const [cid, url] of Object.entries(cidUrlMap)) {
+        const escapedCid = cid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        body = body.replace(new RegExp(`cid:${escapedCid}`, "gi"), url);
+      }
 
-        if (existingTicket) {
-          console.log(
-            `✅ Adding reply to existing ticket #${existingTicket.ticket_number}`,
-          );
-          await this.createCommentFromEmail(
-            existingTicket,
-            senderEmail,
-            body,
-            bodyText,
-            messageId,
-            email,
-            attachments,
-          );
-          return;
-        } else {
-          console.log(
-            `ℹ️ No existing ticket found with thread ID: ${threadId}`,
-          );
-        }
+      if (existingTicket) {
+        console.log(
+          `✅ Adding reply to existing ticket #${existingTicket.ticket_number}`,
+        );
+        await this.createCommentFromEmail(
+          existingTicket,
+          senderEmail,
+          body,
+          bodyText,
+          messageId,
+          attachments,
+        );
+        return;
       }
 
       const customer = await this.findCustomer(senderEmail);
@@ -529,68 +866,71 @@ class SimpleEmailTicketSystem {
         bodyText,
         senderEmail,
         messageId,
-        threadId ?? "",
+        threadId || "",
         email,
         senderName,
         attachments,
       );
 
       console.log(
-        `🎫 Ticket created: #${ticket.ticket_number} for ${
-          customer
-            ? `${customer.first_name} ${customer.last_name}`
-            : senderEmail
+        `🎫 Ticket created: #${ticket.ticket_number} for ${customer
+          ? `${customer.first_name} ${customer.last_name}`
+          : senderEmail
         }`,
       );
     } catch (error) {
       console.error("❌ Error handling email:", error);
+      throw error;
     }
   }
-  private cleanPlainEmailText(text: string): string {
-    if (!text) return "";
 
-    // 1️⃣ Remove common noise
-    let cleaned = text
-      .replace(/\[cid:[^\]]+\]/gi, "")
-      .replace(
-        /\[facebook icon.*?\]|\[twitter icon.*?\]|\[youtube icon.*?\]|\[linkedin icon.*?\]/gi,
-        "",
-      )
-      .replace(/mailto:\S+/gi, "")
-      .replace(/<[^>]*>/g, "")
-      .replace(/\r/g, "")
-      .trim();
-
-    // 2️⃣ Remove signature (cut at common markers)
-    cleaned = cleaned.split(
-      /\n\s*(Regards,|Thanks,|Best regards,|Kind regards,|Sincerely,|--|\nWashington Rapul|\nICT Manager)/i,
-    )[0];
-
-    // 3️⃣ Remove greeting line (optional but recommended)
-    cleaned = cleaned.replace(/^(hi|hello|dear|greetings)[^\n]*\n+/i, "");
-
-    // 4️⃣ Normalize new lines
-    cleaned = cleaned
-      .replace(/\n{2,}/g, "\n")
-      .replace(/[ \t]+/g, " ")
-      .trim();
-
-    return cleaned;
-  }
-
-  private async askAITicketSystem(question: string): Promise<any> {
+  private async findExistingTicket(
+    candidateThreadIds: string[],
+    subject: string,
+  ): Promise<any | null> {
     try {
-      const cleanQuestion = this.cleanPlainEmailText(question);
+      if (candidateThreadIds.length > 0) {
+        const byThread = await prisma.tickets.findFirst({
+          where: {
+            OR: [
+              { email_thread_id: { in: candidateThreadIds } },
+              { original_email_message_id: { in: candidateThreadIds } },
+              {
+                ticket_comments: {
+                  some: {
+                    email_message_id: { in: candidateThreadIds },
+                  },
+                },
+              },
+            ],
+          },
+          include: {
+            customers: true,
+          },
+        });
 
-      const response = await fetch("https://ai.dcctz.com/ticket-system/ask", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: cleanQuestion }),
-      });
+        if (byThread) return byThread;
+      }
 
-      return await response.json();
+      // Fallback: match ticket number in subject e.g. "Ticket Created - 042", "[#042]", "#042", or "TCKT-042"
+      const ticketMatch = subject.match(
+        /(?:\[#?(TCKT-\d+|\d+)\]|Ticket\s*(?:Created\s*-\s*|#)(\d+)|#(TCKT-\d+|\d+))/i,
+      );
+      const matchedNumber =
+        ticketMatch?.[1] || ticketMatch?.[2] || ticketMatch?.[3];
+      if (matchedNumber) {
+        const byNumber = await prisma.tickets.findFirst({
+          where: { ticket_number: matchedNumber.toUpperCase() },
+          include: {
+            customers: true,
+          },
+        });
+        if (byNumber) return byNumber;
+      }
+
+      return null;
     } catch (error) {
-      console.error("❌ Error calling AI Ticket API:", error);
+      console.error("❌ Error finding existing ticket:", error);
       return null;
     }
   }
@@ -601,140 +941,220 @@ class SimpleEmailTicketSystem {
     body: string,
     bodyText: string,
     messageId?: string,
-    fullEmail?: ParsedEmail,
     attachments?: any[],
   ): Promise<void> {
-    try {
-      const isCustomer =
-        ticket.customers?.email.toLowerCase() === senderEmail?.toLowerCase();
+    const isCustomerEmail =
+      ticket.customers?.email?.toLowerCase() === senderEmail.toLowerCase() ||
+      ticket.customer_email?.toLowerCase() === senderEmail.toLowerCase();
 
-      const cleanedBody = this.cleanBody(body);
+    const agentUser = !isCustomerEmail
+      ? await prisma.users.findFirst({
+        where: { email: senderEmail, is_active: true },
+        select: { id: true },
+      })
+      : null;
 
-      // console.log(`💬 Adding comment to ticket #${ticket.ticket_number}`);
+    const cleanedBody = this.cleanBody(body);
+    const attachment_urls = JSON.stringify(
+      attachments?.map((val: any) => val.fileUrl) || [],
+    );
 
-      const attachment_urls = JSON.stringify(
-        attachments?.map((val: any) => val.fileUrl) || [],
+    await prisma.ticket_comments.create({
+      data: {
+        ticket_id: ticket.id,
+        customer_id: isCustomerEmail ? ticket.customers?.id || null : null,
+        user_id: agentUser?.id || null,
+        comment_text: cleanedBody,
+        email_body_text: bodyText,
+        comment_type: "Email",
+        is_internal: false,
+        email_message_id: messageId,
+        attachment_urls,
+      },
+    });
+
+    const safeBodyText = (bodyText || "").trim();
+    const words = safeBodyText ? safeBodyText.split(/\s+/) : [];
+    const sortComment =
+      words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
+
+    const updateData: Record<string, any> = {
+      updated_at: new Date(),
+      sort_comment: sortComment,
+    };
+
+    // Zendesk behavior: reopen or resume SLA when customer replies
+    const shouldReopen =
+      isCustomerEmail &&
+      ["Waiting for Customer Response", "Resolved", "Closed"].includes(
+        ticket.status,
       );
 
-      await prisma.ticket_comments.create({
-        data: {
-          ticket_id: ticket.id,
-          customer_id: isCustomer ? ticket.customers?.id : null,
-          user_id: isCustomer ? null : undefined,
-          comment_text: cleanedBody,
-          email_body_text: bodyText,
-          comment_type: "Email",
-          is_internal: false,
-          email_message_id: messageId,
-          attachment_urls,
-        },
-      });
-
-      if (attachments && attachments.length > 0) {
-        await this.saveTicketAttachments(ticket.id, attachments);
+    if (shouldReopen) {
+      updateData.status = "Open";
+      if (ticket.status === "Resolved" || ticket.status === "Closed") {
+        updateData.reopen_count = (ticket.reopen_count || 0) + 1;
+        updateData.last_reopened_at = new Date();
       }
-
-      await prisma.tickets.update({
-        where: { id: ticket.id },
-        data: {
-          updated_at: new Date(),
-          sort_comment: (() => {
-            const words = bodyText.trim().split(/\s+/);
-            return words.length > 50
-              ? words.slice(0, 30).join(" ") + "..."
-              : bodyText;
-          })(),
-        },
-      });
-    } catch (error) {
-      console.error("❌ Error creating comment from email:", error);
     }
+
+    const postTasks: Promise<any>[] = [
+      prisma.tickets.update({
+        where: { id: ticket.id },
+        data: updateData,
+      }),
+    ];
+
+    if (attachments && attachments.length > 0) {
+      postTasks.push(this.saveTicketAttachments(ticket.id, attachments));
+    }
+
+    if (
+      isCustomerEmail &&
+      ticket.status === "Waiting for Customer Response"
+    ) {
+      postTasks.push(
+        BusinessHoursAwareSLAMonitoringService.resumeTicketSLA(ticket.id),
+      );
+    }
+
+    if (isCustomerEmail && ticket.assigned_agent_id) {
+      postTasks.push(
+        notificationService
+          .notify("new_ticket", [Number(ticket.assigned_agent_id)], {
+            ticketId: ticket.id,
+            ticketNumber: ticket.ticket_number,
+            subject: `Customer reply on #${ticket.ticket_number}: ${ticket.subject}`,
+          })
+          .catch((err) =>
+            console.error("❌ Failed to notify agent of email reply:", err),
+          ),
+      );
+    }
+
+    await Promise.all(postTasks);
   }
 
   private async processEmailAttachments(
-    email: any,
+    email: ParsedEmail,
     ticketNumber?: string,
-  ): Promise<any[]> {
+  ): Promise<{ attachments: any[]; cidUrlMap: Record<string, string> }> {
     const attachments: any[] = [];
+    const cidUrlMap: Record<string, string> = {};
 
     try {
       if (email.attachments && email.attachments.length > 0) {
         console.log(`📎 Processing ${email.attachments.length} attachment(s)`);
 
-        for (const attachment of email.attachments) {
-          try {
-            if (attachment.cid && attachment.contentDisposition === "inline") {
-              continue;
-            }
+        const maxSize = parseInt(
+          process.env.MAX_ATTACHMENT_SIZE || "10485760",
+          10,
+        );
 
-            if (
-              !this.isAllowedFileType(
-                attachment.filename || "",
-                attachment.contentType || "",
-              )
-            ) {
-              console.warn(
-                `❌ Skipping disallowed file type: ${attachment.filename}`,
-              );
-              continue;
-            }
+        await Promise.all(
+          email.attachments.map((attachment) =>
+            attachmentUploadLimit(async () => {
+              try {
+                const isInlineCid =
+                  Boolean(attachment.cid) &&
+                  attachment.contentDisposition === "inline";
 
-            const maxSize = parseInt(
-              process.env.MAX_ATTACHMENT_SIZE || "10485760",
-            );
-            if (attachment.size && attachment.size > maxSize) {
-              console.warn(
-                `❌ Skipping oversized file: ${attachment.filename} (${attachment.size} bytes)`,
-              );
-              continue;
-            }
+                if (
+                  !isInlineCid &&
+                  !this.isAllowedFileType(
+                    attachment.filename || "",
+                    attachment.contentType || "",
+                  )
+                ) {
+                  console.warn(
+                    `❌ Skipping disallowed file type: ${attachment.filename}`,
+                  );
+                  return;
+                }
 
-            const timestamp = Date.now();
-            const sanitizedName = (attachment.filename || "unknown").replace(
-              /[^a-zA-Z0-9.-]/g,
-              "_",
-            );
+                if (attachment.size && attachment.size > maxSize) {
+                  console.warn(
+                    `❌ Skipping oversized file: ${attachment.filename} (${attachment.size} bytes)`,
+                  );
+                  return;
+                }
 
-            const fileName = ticketNumber
-              ? `email-attachments/${ticketNumber}/${timestamp}_${sanitizedName}`
-              : `email-attachments/temp/${timestamp}_${sanitizedName}`;
+                const timestamp = Date.now();
+                const sanitizedName = (
+                  attachment.filename || "unknown"
+                ).replace(/[^a-zA-Z0-9.-]/g, "_");
 
-            console.log(
-              `📤 Uploading ${attachment.filename} to Backblaze B2...`,
-            );
+                const fileName = ticketNumber
+                  ? `email-attachments/${ticketNumber}/${timestamp}_${sanitizedName}`
+                  : `email-attachments/temp/${timestamp}_${sanitizedName}`;
 
-            const fileUrl = await uploadFile(
-              attachment.content,
-              fileName,
-              attachment.contentType || "application/octet-stream",
-            );
+                const fileUrl = await uploadFile(
+                  attachment.content,
+                  fileName,
+                  attachment.contentType || "application/octet-stream",
+                );
 
-            const attachmentData = {
-              originalName: attachment.filename || "unknown",
-              fileName: fileName,
-              fileUrl: fileUrl,
-              mimeType: attachment.contentType || "application/octet-stream",
-              size: attachment.size || attachment.content?.length || 0,
-              uploadedAt: new Date(),
-            };
+                if (isInlineCid && attachment.cid) {
+                  cidUrlMap[attachment.cid] = fileUrl;
+                  return;
+                }
 
-            attachments.push(attachmentData);
-            console.log(
-              `✅ Uploaded attachment: ${attachment.filename} → ${fileUrl}`,
-            );
-          } catch (attachmentError) {
-            console.error(
-              `❌ Error processing attachment ${attachment.filename}:`,
-              attachmentError,
-            );
-          }
-        }
+                attachments.push({
+                  originalName: attachment.filename || "unknown",
+                  fileName,
+                  fileUrl,
+                  mimeType:
+                    attachment.contentType || "application/octet-stream",
+                  size: attachment.size || attachment.content?.length || 0,
+                  uploadedAt: new Date(),
+                });
+              } catch (attachmentError) {
+                console.error(
+                  `❌ Error processing attachment ${attachment.filename}:`,
+                  attachmentError,
+                );
+              }
+            }),
+          ),
+        );
       }
     } catch (error) {
       console.error("❌ Error processing email attachments:", error);
     }
 
-    return attachments;
+    return { attachments, cidUrlMap };
+  }
+
+  private async getDefaultSlaConfigId(): Promise<number> {
+    const now = Date.now();
+    if (
+      this.cachedSlaConfig &&
+      now - this.cachedSlaConfig.fetchedAt < SimpleEmailTicketSystem.SLA_CACHE_TTL_MS
+    ) {
+      return this.cachedSlaConfig.id;
+    }
+
+    let slaConfig = await prisma.sla_configurations.findFirst({
+      where: { priority: "Medium", is_active: true },
+      select: { id: true },
+    });
+
+    if (!slaConfig) {
+      slaConfig = await prisma.sla_configurations.findFirst({
+        where: { is_active: true },
+        orderBy: { id: "asc" },
+        select: { id: true },
+      });
+    }
+
+    if (!slaConfig) {
+      throw new Error(
+        "No active SLA configuration found to assign ticket priority",
+      );
+    }
+
+    this.cachedSlaConfig = { id: slaConfig.id, fetchedAt: now };
+    return slaConfig.id;
   }
 
   private async createTicket(
@@ -750,20 +1170,19 @@ class SimpleEmailTicketSystem {
     attachments?: any[],
   ): Promise<any> {
     const ticketNumber = `${Date.now()}`;
-    // const ticketNumber = `TCKT-${Date.now()}`;
-
-    const slaConfig = await prisma.sla_configurations.findFirst({
-      where: {
-        priority: "Medium",
-      },
-    });
+    const slaPriorityId = await this.getDefaultSlaConfigId();
 
     const cleanedBody = this.cleanBody(body);
     const attachment_urls = JSON.stringify(
       attachments?.map((val: any) => val.fileUrl) || [],
     );
 
-    const tickets = await prisma.tickets.create({
+    const safeBodyText = (bodyText || "").trim();
+    const words = safeBodyText ? safeBodyText.split(/\s+/) : [];
+    const sortDescription =
+      words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
+
+    const createdTicket = await prisma.tickets.create({
       data: {
         ticket_number: ticketNumber,
         customer_id: customer?.id || null,
@@ -771,14 +1190,9 @@ class SimpleEmailTicketSystem {
         customer_email: senderEmail,
         subject: this.cleanSubject(subject),
         description: cleanedBody,
-        email_body_text: bodyText,
-        sort_description: (() => {
-          const words = bodyText.trim().split(/\s+/);
-          return words.length > 30
-            ? words.slice(0, 30).join(" ") + "..."
-            : bodyText;
-        })(),
-        priority: slaConfig ? slaConfig.id : 0,
+        email_body_text: bodyText || "",
+        sort_description: sortDescription,
+        priority: slaPriorityId,
         status: "Open",
         source: "Email",
         original_email_message_id: emailMessageId,
@@ -788,147 +1202,103 @@ class SimpleEmailTicketSystem {
     });
 
     const updatedTicket = await prisma.tickets.update({
-      where: { id: tickets.id },
+      where: { id: createdTicket.id },
       data: {
-        ticket_number: generateTicketNumber(tickets.id),
+        ticket_number: generateTicketNumber(createdTicket.id),
       },
     });
 
-    // const systemMessageId = await sendTicketCreatedEmail({
-    //   ticketId: tickets.id,
-    //   requesterEmail: customer?.email || senderEmail,
-    //   ticketNumber: updatedTicket.ticket_number,
-    //   requesterName: senderNames || "",
-    //   subject: subject,
-    // });
-    // await prisma.tickets.update({
-    //   where: { id: tickets.id },
-    //   data: {
-    //     original_email_message_id: systemMessageId || emailMessageId,
-    //     email_thread_id: systemMessageId || emailMessageId,
-    //   },
-    // });
+    const postCreateTasks: Promise<any>[] = [
+      generateSLAHistory(
+        updatedTicket.id,
+        slaPriorityId,
+        updatedTicket.created_at || new Date(),
+      ).catch((slaError) =>
+        console.error("Error generating SLA history:", slaError),
+      ),
+    ];
 
-    // const aiResponse = await this.askAITicketSystem(
-    //   bodyText?.trim() || tickets.description,
-    // );
-    // console.log(
-    //   "🤖 AI Response:",
-    //   this.cleanPlainEmailText(bodyText.trim()),
-    //   JSON.stringify(aiResponse)
-    // );
-    // if (aiResponse?.success && customer) {
-    // await sendSatisfactionEmail({
-    //   body: aiResponse.answer,
-    //   ticketId: tickets.id,
-    //   requesterEmail: customer?.email,
-    //   // requesterEmail:  senderEmail,
-    //   ticketNumber: updatedTicket.ticket_number,
-    //   requesterName: senderNames || "",
-    // });
-    // }
-    try {
-      await generateSLAHistory(
-        tickets.id,
-        slaConfig ? slaConfig.id : 0,
-        tickets.created_at || new Date(),
+    if (this.autoReplyEnabled) {
+      postCreateTasks.push(
+        sendTicketCreatedEmail({
+          ticketId: updatedTicket.id,
+          requesterEmail: customer?.email || senderEmail,
+          ticketNumber: updatedTicket.ticket_number,
+          requesterName: senderNames || "",
+          subject: updatedTicket.subject,
+          originalMessageId: emailMessageId,
+        }).then(async (systemMessageId) => {
+          if (systemMessageId) {
+            await prisma.tickets.update({
+              where: { id: updatedTicket.id },
+              data: { email_thread_id: systemMessageId },
+            });
+          }
+        }),
       );
-    } catch (slaError) {
-      console.error("Error generating SLA history:", slaError);
     }
+
+    if (fullEmail?.cc?.value?.length) {
+      postCreateTasks.push(
+        this.syncTicketCCs(updatedTicket.id, fullEmail.cc.value, senderEmail),
+      );
+    }
+
     if (attachments && attachments.length > 0) {
-      await this.saveTicketAttachments(tickets.id, attachments);
+      postCreateTasks.push(
+        this.saveTicketAttachments(updatedTicket.id, attachments),
+      );
     }
+
+    await Promise.all(postCreateTasks);
+
     return updatedTicket;
   }
-  // private async createTicket(
-  //   customer: any,
-  //   subject: string,
-  //   body: string,
-  //   bodyText: string,
-  //   senderEmail: string,
-  //   emailMessageId?: string,
-  //   threadId?: string,
-  //   fullEmail?: ParsedEmail,
-  //   senderNames?: string,
-  //   attachments?: any[],
-  // ): Promise<any> {
-  //   const ticketNumber = `TCKT-${Date.now()}`;
 
-  //   // const slaConfig = await prisma.sla_configurations.findFirst({
-  //   //   where: {
-  //   //     priority: "Medium",
-  //   //   },
-  //   // });
+  private async syncTicketCCs(
+    ticketId: number,
+    ccEntries: EmailAddressEntry[],
+    senderEmail: string,
+  ): Promise<void> {
+    try {
+      const ccEmails = Array.from(
+        new Set(
+          ccEntries
+            .map((e) => e.address?.toLowerCase())
+            .filter(
+              (addr): addr is string =>
+                Boolean(addr) &&
+                addr !== senderEmail &&
+                addr !== this.supportEmail,
+            ),
+        ),
+      );
 
-  //   // const cleanedBody = this.cleanBody(body);
-  //   // const attachment_urls = JSON.stringify(
-  //   //   attachments?.map((val: any) => val.fileUrl) || [],
-  //   // );
+      if (ccEmails.length === 0) return;
 
-  //   // const tickets = await prisma.tickets.create({
-  //   //   data: {
-  //   //     ticket_number: ticketNumber,
-  //   //     customer_id: customer?.id || null,
-  //   //     customer_name: senderNames || "",
-  //   //     customer_email: senderEmail,
-  //   //     subject: this.cleanSubject(subject),
-  //   //     description: cleanedBody,
-  //   //     email_body_text: bodyText,
-  //   //     sort_description: (() => {
-  //   //       const words = bodyText.trim().split(/\s+/);
-  //   //       return words.length > 30
-  //   //         ? words.slice(0, 30).join(" ") + "..."
-  //   //         : bodyText;
-  //   //     })(),
-  //   //     priority: slaConfig ? slaConfig.id : 0,
-  //   //     status: "Open",
-  //   //     source: "Email",
-  //   //     original_email_message_id: emailMessageId,
-  //   //     email_thread_id: threadId || emailMessageId,
-  //   //     attachment_urls,
-  //   //   },
-  //   // });
+      const internalUsers = await prisma.users.findMany({
+        where: { email: { in: ccEmails }, is_active: true },
+        select: { id: true, email: true },
+      });
 
-  //   // const updatedTicket = await prisma.tickets.update({
-  //   //   where: { id: tickets.id },
-  //   //   data: {
-  //   //     ticket_number: generateTicketNumber(tickets.id),
-  //   //   },
-  //   // });
-  //   // const aiResponse = await this.askAITicketSystem(
-  //   //   bodyText?.trim() || tickets.description,
-  //   // );
-  //   // // console.log(
-  //   // //   "🤖 AI Response:",
-  //   // //   this.cleanPlainEmailText(bodyText.trim()),
-  //   // //   JSON.stringify(aiResponse)
-  //   // // );
-  //   // // if (aiResponse?.success && customer) {
-  //   // //   await sendSatisfactionEmail({
-  //   // //     body: aiResponse.answer,
-  //   // //     ticketId: tickets.id,
-  //   // //     requesterEmail: customer?.email,
-  //   // //     // requesterEmail:  senderEmail,
-  //   // //     ticketNumber: updatedTicket.ticket_number,
-  //   // //     requesterName: senderNames || "",
-  //   // //   });
-  //   // // }
-  //   // try {
-  //   //   await generateSLAHistory(
-  //   //     tickets.id,
-  //   //     slaConfig ? slaConfig.id : 0,
-  //   //     tickets.created_at || new Date(),
-  //   //   );
-  //   // } catch (slaError) {
-  //   //   console.error("Error generating SLA history:", slaError);
-  //   // }
-  //   // if (attachments && attachments.length > 0) {
-  //   //   await this.saveTicketAttachments(tickets.id, attachments);
-  //   // }
+      const userByEmail = new Map(
+        internalUsers.map((u) => [u.email.toLowerCase(), u.id]),
+      );
 
-  //   // return updatedTicket;
-  // }
+      const ccRecords = ccEmails.map((email) => {
+        const userId = userByEmail.get(email);
+        return {
+          ticket_id: ticketId,
+          user_id: userId || null,
+          others_of_ticket_cc: userId ? null : email,
+        };
+      });
+
+      await prisma.cc_of_ticket.createMany({ data: ccRecords });
+    } catch (err) {
+      console.error("❌ Error syncing ticket CCs:", err);
+    }
+  }
 
   private async saveTicketAttachments(
     ticketId: number,
@@ -955,7 +1325,7 @@ class SimpleEmailTicketSystem {
         `✅ Saved ${attachments.length} attachment(s) for ticket ${ticketId}`,
       );
     } catch (error) {
-      console.error(`❌ Error saving ticket attachments:`, error);
+      console.error("❌ Error saving ticket attachments:", error);
     }
   }
 
@@ -998,40 +1368,28 @@ class SimpleEmailTicketSystem {
   }
 
   private cleanSubject(subject: string): string {
-    return subject
-      .replace(/^(Re:|RE:|Fwd:|FWD:|Fw:)\s*/i, "")
-      .replace(/\[.*?\]/g, "")
-      .trim()
-      .substring(0, 255);
+    return (
+      subject
+        .replace(/^(Re:|RE:|Fwd:|FWD:|Fw:)\s*/i, "")
+        .replace(/\[.*?\]/g, "")
+        .trim()
+        .substring(0, 255) || "No Subject"
+    );
   }
 
   private async findCustomer(email: string): Promise<any | null> {
     try {
       return await prisma.customers.findFirst({
-        where: {
-          email: email,
+        where: { email },
+        select: {
+          id: true,
+          email: true,
+          first_name: true,
+          last_name: true,
         },
       });
     } catch (error) {
       console.error("❌ Database error while finding customer:", error);
-      return null;
-    }
-  }
-
-  private async findTicketByThreadId(threadId: string): Promise<any | null> {
-    try {
-      const ticket = await prisma.tickets.findFirst({
-        where: {
-          email_thread_id: threadId,
-        },
-        include: {
-          customers: true,
-        },
-      });
-
-      return ticket;
-    } catch (error) {
-      console.error("❌ Error finding ticket by thread ID:", error);
       return null;
     }
   }
@@ -1042,10 +1400,17 @@ class SimpleEmailTicketSystem {
 
   stop(): void {
     console.log("🔄 Shutting down email service...");
+    this.isStopped = true;
 
     this.stopPolling();
 
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+
     if (this.imap) {
+      this.imap.removeAllListeners();
       this.imap.end();
       this.imap = null;
     }
@@ -1060,11 +1425,11 @@ async function main(): Promise<void> {
   try {
     await emailSystem.start();
 
-    process.on("SIGINT", () => {
+    process.on("SIGINT", async () => {
       console.log("\n🔄 Shutting down...");
       emailSystem.stop();
       slaMonitor.stop();
-      prisma.$disconnect();
+      await prisma.$disconnect();
       process.exit(0);
     });
   } catch (error) {
@@ -1177,7 +1542,7 @@ export { SimpleEmailTicketSystem, main };
 //         },
 //       };
 //     } catch (error) {
-//       console.error("❌ Error loading email configuration:", error);
+//       console.error("? Error loading email configuration:", error);
 //       throw error;
 //     }
 //   }
@@ -1206,14 +1571,14 @@ export { SimpleEmailTicketSystem, main };
 //       }
 
 //       this.imap.once("ready", () => {
-//         console.log("✅ Connected to email server");
+//         console.log("? Connected to email server");
 
 //         this.openInbox()
 //           .then(() => {
 //             this.listenForNewEmails();
 
 //             // Check for new emails immediately on startup
-//             console.log("🔍 Checking for emails on startup...");
+//             console.log("?? Checking for emails on startup...");
 //             this.fetchNewEmails();
 
 //             // Start polling every 30 seconds as primary method
@@ -1225,21 +1590,21 @@ export { SimpleEmailTicketSystem, main };
 //       });
 
 //       this.imap.once("error", (err: any) => {
-//         console.error("❌ IMAP connection error:", err);
+//         console.error("? IMAP connection error:", err);
 //         this.stopPolling();
 //         reject(err);
 //       });
 
 //       // Handle connection closure
 //       this.imap.once("close", (hadError: boolean) => {
-//         console.log(`📪 Connection closed${hadError ? " with error" : ""}`);
+//         console.log(`?? Connection closed${hadError ? " with error" : ""}`);
 //         this.stopPolling();
 
 //         // Reconnect after 5 seconds
-//         console.log("🔄 Reconnecting in 5 seconds...");
+//         console.log("?? Reconnecting in 5 seconds...");
 //         setTimeout(() => {
 //           this.start().catch((err) => {
-//             console.error("❌ Reconnection failed:", err);
+//             console.error("? Reconnection failed:", err);
 //           });
 //         }, 5000);
 //       });
@@ -1256,13 +1621,13 @@ export { SimpleEmailTicketSystem, main };
 //           "utf-8"
 //         );
 //         this.lastUid = parseInt(content, 10) || 0;
-//         console.log(`📥 Loaded lastUid: ${this.lastUid}`);
+//         console.log(`?? Loaded lastUid: ${this.lastUid}`);
 //       } else {
 //         this.lastUid = 0;
-//         console.log("📥 lastUid file does not exist, starting from 0");
+//         console.log("?? lastUid file does not exist, starting from 0");
 //       }
 //     } catch (err) {
-//       console.error("❌ Error loading lastUid file:", err);
+//       console.error("? Error loading lastUid file:", err);
 //       this.lastUid = 0;
 //     }
 //   }
@@ -1275,9 +1640,9 @@ export { SimpleEmailTicketSystem, main };
 //         "utf-8"
 //       );
 //       this.lastUid = newUid;
-//       console.log(`💾 Saved lastUid: ${this.lastUid}`);
+//       console.log(`?? Saved lastUid: ${this.lastUid}`);
 //     } catch (err) {
-//       console.error("❌ Error saving lastUid file:", err);
+//       console.error("? Error saving lastUid file:", err);
 //     }
 //   }
 
@@ -1290,12 +1655,12 @@ export { SimpleEmailTicketSystem, main };
 
 //       this.imap.openBox("INBOX", false, (err, box) => {
 //         if (err) {
-//           console.error("❌ Failed to open inbox:", err);
+//           console.error("? Failed to open inbox:", err);
 //           return reject(err);
 //         }
 
 //         console.log(
-//           `📬 Inbox opened: total=${box.messages.total} unseen=${
+//           `?? Inbox opened: total=${box.messages.total} unseen=${
 //             box.messages.unseen || 0
 //           } uidnext=${box.uidnext}`
 //         );
@@ -1303,16 +1668,16 @@ export { SimpleEmailTicketSystem, main };
 //         // Check if server supports IDLE (for informational purposes)
 //         if (this.imap?.serverSupports && this.imap.serverSupports("IDLE")) {
 //           this.isIdleSupported = true;
-//           console.log("✅ IMAP IDLE is supported (using polling method)");
+//           console.log("? IMAP IDLE is supported (using polling method)");
 //         } else {
-//           console.log("⚠️ IMAP IDLE not supported, using polling only");
+//           console.log("?? IMAP IDLE not supported, using polling only");
 //         }
 
 //         // If first run and lastUid = 0, initialize to uidnext - 1 to skip old emails
 //         if (this.lastUid === 0) {
 //           this.lastUid = box.uidnext - 1;
 //           this.saveLastUid(this.lastUid);
-//           console.log(`📝 Initial lastUid set to ${this.lastUid}`);
+//           console.log(`?? Initial lastUid set to ${this.lastUid}`);
 //         }
 
 //         resolve();
@@ -1320,39 +1685,39 @@ export { SimpleEmailTicketSystem, main };
 //     });
 //   }
 
-//   // ✅ SIMPLIFIED: Listen for new emails (without IDLE)
+//   // ? SIMPLIFIED: Listen for new emails (without IDLE)
 //   private listenForNewEmails(): void {
 //     if (!this.imap) return;
 
-//     console.log("👂 Setting up email listeners...");
+//     console.log("?? Setting up email listeners...");
 
 //     // Listen for 'mail' event (if server pushes notifications)
 //     this.imap.on("mail", (numNewMsgs: number) => {
-//       console.log(`📧 Mail event triggered: ${numNewMsgs} new email(s)`);
+//       console.log(`?? Mail event triggered: ${numNewMsgs} new email(s)`);
 //       this.fetchNewEmails();
 //     });
 
 //     // Listen for 'update' event (mailbox status changed)
 //     this.imap.on("update", (seqno: number, info: any) => {
-//       console.log(`🔄 Mailbox update event: seqno=${seqno}`);
+//       console.log(`?? Mailbox update event: seqno=${seqno}`);
 //       this.fetchNewEmails();
 //     });
 
-//     console.log("✅ Email listeners configured (relying on polling)");
+//     console.log("? Email listeners configured (relying on polling)");
 //   }
 
-//   // ✅ IMPROVED: Polling with error handling
+//   // ? IMPROVED: Polling with error handling
 //   private startPolling(intervalMs: number = 30000): void {
-//     console.log(`🔄 Starting polling every ${intervalMs / 1000} seconds...`);
+//     console.log(`?? Starting polling every ${intervalMs / 1000} seconds...`);
 
 //     this.pollingInterval = setInterval(() => {
 //       try {
 //         console.log(
-//           `🔍 [${new Date().toISOString()}] Polling for new emails...`
+//           `?? [${new Date().toISOString()}] Polling for new emails...`
 //         );
 //         this.fetchNewEmails();
 //       } catch (error) {
-//         console.error("❌ Polling error:", error);
+//         console.error("? Polling error:", error);
 //       }
 //     }, intervalMs);
 //   }
@@ -1361,7 +1726,7 @@ export { SimpleEmailTicketSystem, main };
 //     if (this.pollingInterval) {
 //       clearInterval(this.pollingInterval);
 //       this.pollingInterval = null;
-//       console.log("⏹️ Polling stopped");
+//       console.log("?? Polling stopped");
 //     }
 //   }
 
@@ -1370,13 +1735,13 @@ export { SimpleEmailTicketSystem, main };
 
 //     this.imap.openBox("INBOX", false, (err, box) => {
 //       if (err) {
-//         console.error("❌ Error opening mailbox:", err);
+//         console.error("? Error opening mailbox:", err);
 //         return;
 //       }
 
 //       const currentUidNext = box.uidnext - 1;
 
-//       console.log(`📊 Mailbox status:`, {
+//       console.log(`?? Mailbox status:`, {
 //         total: box.messages.total,
 //         unseen: box.messages.unseen,
 //         lastUid: this.lastUid,
@@ -1386,33 +1751,33 @@ export { SimpleEmailTicketSystem, main };
 
 //       if (currentUidNext > this.lastUid) {
 //         const uidRange = `${this.lastUid + 1}:${currentUidNext}`;
-//         console.log(`⬇️ Fetching emails with UID range: ${uidRange}`);
+//         console.log(`?? Fetching emails with UID range: ${uidRange}`);
 
 //         if (!this.imap) return;
 
-//         // ✅ FIXED: Keep emails unread by removing markSeen: true
+//         // ? FIXED: Keep emails unread by removing markSeen: true
 //         const fetcher = this.imap.fetch(uidRange, {
 //           bodies: "",
 //           // markSeen: false, // Keep emails unread
 //         });
 
 //         fetcher.on("message", (msg, seqno) => {
-//           console.log(`📨 Processing email #${seqno}`);
+//           console.log(`?? Processing email #${seqno}`);
 //           this.processEmailMessage(msg, seqno);
 //         });
 
 //         fetcher.once("error", (err) => {
-//           console.error("❌ Fetch error:", err);
+//           console.error("? Fetch error:", err);
 //         });
 
 //         fetcher.once("end", async () => {
 //           console.log(
-//             `✅ Finished fetching emails up to UID: ${currentUidNext}`
+//             `? Finished fetching emails up to UID: ${currentUidNext}`
 //           );
 //           await this.saveLastUid(currentUidNext);
 //         });
 //       } else {
-//         console.log("📭 No new emails to fetch");
+//         console.log("?? No new emails to fetch");
 //       }
 //     });
 //   }
@@ -1431,7 +1796,7 @@ export { SimpleEmailTicketSystem, main };
 //           const parsedEmail: any = await simpleParser(emailBuffer);
 //           await this.handleParsedEmail(parsedEmail);
 //         } catch (error) {
-//           console.error(`❌ Error processing email #${seqno}:`, error);
+//           console.error(`? Error processing email #${seqno}:`, error);
 //         }
 //       });
 //     });
@@ -1453,17 +1818,17 @@ export { SimpleEmailTicketSystem, main };
 
 //       const threadId = references.length > 0 ? references[0] : inReplyTo;
 //       console.log(
-//         `🧵 Processing email from: ${senderEmail}, subject: ${subject}`
+//         `?? Processing email from: ${senderEmail}, subject: ${subject}`
 //       );
 
 //       if (!senderEmail) {
-//         console.error("❌ No sender email found");
+//         console.error("? No sender email found");
 //         return;
 //       }
 
 //       // Process attachments
 //       let attachments = await this.processEmailAttachments(email);
-//       console.log(`📎 Found ${attachments.length} attachment(s)`);
+//       console.log(`?? Found ${attachments.length} attachment(s)`);
 
 //       let existingTicket = null;
 
@@ -1473,7 +1838,7 @@ export { SimpleEmailTicketSystem, main };
 
 //         if (existingTicket) {
 //           console.log(
-//             `✅ Adding reply to existing ticket #${existingTicket.ticket_number}`
+//             `? Adding reply to existing ticket #${existingTicket.ticket_number}`
 //           );
 //           await this.createCommentFromEmail(
 //             existingTicket,
@@ -1486,7 +1851,7 @@ export { SimpleEmailTicketSystem, main };
 //           return;
 //         } else {
 //           console.log(
-//             `ℹ️ No existing ticket found with thread ID: ${threadId}`
+//             `?? No existing ticket found with thread ID: ${threadId}`
 //           );
 //         }
 //       }
@@ -1508,14 +1873,14 @@ export { SimpleEmailTicketSystem, main };
 //       );
 
 //       console.log(
-//         `🎫 Ticket created: #${ticket.ticket_number} for ${
+//         `?? Ticket created: #${ticket.ticket_number} for ${
 //           customer
 //             ? `${customer.first_name} ${customer.last_name}`
 //             : senderEmail
 //         }`
 //       );
 //     } catch (error) {
-//       console.error("❌ Error handling email:", error);
+//       console.error("? Error handling email:", error);
 //     }
 //   }
 
@@ -1534,7 +1899,7 @@ export { SimpleEmailTicketSystem, main };
 
 //       const cleanedBody = this.cleanBody(body);
 
-//       console.log(`💬 Adding comment to ticket #${ticket.ticket_number}`);
+//       console.log(`?? Adding comment to ticket #${ticket.ticket_number}`);
 
 //       const attachment_urls = JSON.stringify(
 //         attachments?.map((val: any) => val.fileUrl) || []
@@ -1564,7 +1929,7 @@ export { SimpleEmailTicketSystem, main };
 //         data: { updated_at: new Date() },
 //       });
 //     } catch (error) {
-//       console.error("❌ Error creating comment from email:", error);
+//       console.error("? Error creating comment from email:", error);
 //     }
 //   }
 
@@ -1576,7 +1941,7 @@ export { SimpleEmailTicketSystem, main };
 
 //     try {
 //       if (email.attachments && email.attachments.length > 0) {
-//         console.log(`📎 Processing ${email.attachments.length} attachment(s)`);
+//         console.log(`?? Processing ${email.attachments.length} attachment(s)`);
 
 //         for (const attachment of email.attachments) {
 //           try {
@@ -1593,7 +1958,7 @@ export { SimpleEmailTicketSystem, main };
 //               )
 //             ) {
 //               console.warn(
-//                 `❌ Skipping disallowed file type: ${attachment.filename}`
+//                 `? Skipping disallowed file type: ${attachment.filename}`
 //               );
 //               continue;
 //             }
@@ -1603,7 +1968,7 @@ export { SimpleEmailTicketSystem, main };
 //             ); // 10MB default
 //             if (attachment.size && attachment.size > maxSize) {
 //               console.warn(
-//                 `❌ Skipping oversized file: ${attachment.filename} (${attachment.size} bytes)`
+//                 `? Skipping oversized file: ${attachment.filename} (${attachment.size} bytes)`
 //               );
 //               continue;
 //             }
@@ -1620,7 +1985,7 @@ export { SimpleEmailTicketSystem, main };
 //               : `email-attachments/temp/${timestamp}_${sanitizedName}`;
 
 //             console.log(
-//               `📤 Uploading ${attachment.filename} to Backblaze B2...`
+//               `?? Uploading ${attachment.filename} to Backblaze B2...`
 //             );
 
 //             const fileUrl = await uploadFile(
@@ -1640,18 +2005,18 @@ export { SimpleEmailTicketSystem, main };
 
 //             attachments.push(attachmentData);
 //             console.log(
-//               `✅ Uploaded attachment: ${attachment.filename} → ${fileUrl}`
+//               `? Uploaded attachment: ${attachment.filename} ? ${fileUrl}`
 //             );
 //           } catch (attachmentError) {
 //             console.error(
-//               `❌ Error processing attachment ${attachment.filename}:`,
+//               `? Error processing attachment ${attachment.filename}:`,
 //               attachmentError
 //             );
 //           }
 //         }
 //       }
 //     } catch (error) {
-//       console.error("❌ Error processing email attachments:", error);
+//       console.error("? Error processing email attachments:", error);
 //     }
 
 //     return attachments;
@@ -1709,7 +2074,7 @@ export { SimpleEmailTicketSystem, main };
 //       },
 //     });
 
-//     // 🔔 TRIGGER NEW TICKET NOTIFICATION
+//     // ?? TRIGGER NEW TICKET NOTIFICATION
 //     // await notificationService.notify(
 //     //   "new_ticket",
 //     //   [Number(assigned_agent_id)],
@@ -1757,7 +2122,7 @@ export { SimpleEmailTicketSystem, main };
 //   //       );
 //   //     }
 //   //   } catch (error) {
-//   //     console.error("❌ Error triggering new ticket notification:", error);
+//   //     console.error("? Error triggering new ticket notification:", error);
 //   //   }
 //   // }
 //   private async saveTicketAttachments(
@@ -1782,10 +2147,10 @@ export { SimpleEmailTicketSystem, main };
 //       });
 
 //       console.log(
-//         `✅ Saved ${attachments.length} attachment(s) for ticket ${ticketId}`
+//         `? Saved ${attachments.length} attachment(s) for ticket ${ticketId}`
 //       );
 //     } catch (error) {
-//       console.error(`❌ Error saving ticket attachments:`, error);
+//       console.error(`? Error saving ticket attachments:`, error);
 //     }
 //   }
 
@@ -1843,7 +2208,7 @@ export { SimpleEmailTicketSystem, main };
 //         },
 //       });
 //     } catch (error) {
-//       console.error("❌ Database error while finding customer:", error);
+//       console.error("? Database error while finding customer:", error);
 //       return null;
 //     }
 //   }
@@ -1861,7 +2226,7 @@ export { SimpleEmailTicketSystem, main };
 
 //       return ticket;
 //     } catch (error) {
-//       console.error("❌ Error finding ticket by thread ID:", error);
+//       console.error("? Error finding ticket by thread ID:", error);
 //       return null;
 //     }
 //   }
@@ -1874,9 +2239,9 @@ export { SimpleEmailTicketSystem, main };
 //     );
 //   }
 
-//   // ✅ IMPROVED: Stop method
+//   // ? IMPROVED: Stop method
 //   stop(): void {
-//     console.log("🔄 Shutting down email service...");
+//     console.log("?? Shutting down email service...");
 
 //     this.stopPolling();
 
@@ -1885,7 +2250,7 @@ export { SimpleEmailTicketSystem, main };
 //       this.imap = null;
 //     }
 
-//     console.log("📪 Email service stopped");
+//     console.log("?? Email service stopped");
 //   }
 // }
 
@@ -1898,14 +2263,14 @@ export { SimpleEmailTicketSystem, main };
 
 //     // Keep the process running
 //     process.on("SIGINT", () => {
-//       console.log("\n🔄 Shutting down...");
+//       console.log("\n?? Shutting down...");
 //       emailSystem.stop();
 //       slaMonitor.stop();
 //       prisma.$disconnect();
 //       process.exit(0);
 //     });
 //   } catch (error) {
-//     console.error("❌ Failed to start email system:", error);
+//     console.error("? Failed to start email system:", error);
 //     process.exit(1);
 //   }
 // }
@@ -1991,8 +2356,8 @@ export { SimpleEmailTicketSystem, main };
 //   private emailConfig: EmailConfig | null = null;
 //   private configId: number;
 //   private logInst: number;
-//   private pollingInterval: NodeJS.Timeout | null = null; // ✅ NEW: Polling timer
-//   private isIdleSupported = false; // ✅ NEW: Track IDLE support
+//   private pollingInterval: NodeJS.Timeout | null = null; // ? NEW: Polling timer
+//   private isIdleSupported = false; // ? NEW: Track IDLE support
 
 //   // Dynamic constructor - accepts configuration parameters
 //   constructor(logInst: number = 1, configId?: number) {
@@ -2030,7 +2395,7 @@ export { SimpleEmailTicketSystem, main };
 //         },
 //       };
 //     } catch (error) {
-//       console.error("❌ Error loading email configuration:", error);
+//       console.error("? Error loading email configuration:", error);
 //       throw error;
 //     }
 //   }
@@ -2060,19 +2425,19 @@ export { SimpleEmailTicketSystem, main };
 //         this.openInbox()
 //           .then(() => {
 //             this.listenForNewEmails();
-//             // ✅ Check for new emails immediately on startup
+//             // ? Check for new emails immediately on startup
 //             this.fetchNewEmails();
 
-//             // ✅ Start polling as fallback (every 30 seconds)
+//             // ? Start polling as fallback (every 30 seconds)
 //             this.startPolling(30000);
 //             resolve();
 //           })
 //           .catch(reject);
 //       });
 //       this.imap.once("error", reject);
-//       // ✅ Handle connection closure
+//       // ? Handle connection closure
 //       this.imap.once("close", () => {
-//         console.log("📪 Connection closed, attempting to reconnect...");
+//         console.log("?? Connection closed, attempting to reconnect...");
 //         this.stopPolling();
 //         setTimeout(() => this.start(), 5000); // Reconnect after 5 seconds
 //       });
@@ -2088,13 +2453,13 @@ export { SimpleEmailTicketSystem, main };
 //           "utf-8"
 //         );
 //         this.lastUid = parseInt(content, 10) || 0;
-//         console.log(`📥 Loaded lastUid: ${this.lastUid}`);
+//         console.log(`?? Loaded lastUid: ${this.lastUid}`);
 //       } else {
 //         this.lastUid = 0;
-//         console.log("📥 lastUid file does not exist, starting from 0");
+//         console.log("?? lastUid file does not exist, starting from 0");
 //       }
 //     } catch (err) {
-//       console.error("❌ Error loading lastUid file:", err);
+//       console.error("? Error loading lastUid file:", err);
 //       this.lastUid = 0;
 //     }
 //   }
@@ -2107,9 +2472,9 @@ export { SimpleEmailTicketSystem, main };
 //         "utf-8"
 //       );
 //       this.lastUid = newUid;
-//       console.log(`💾 Saved lastUid: ${this.lastUid}`);
+//       console.log(`?? Saved lastUid: ${this.lastUid}`);
 //     } catch (err) {
-//       console.error("❌ Error saving lastUid file:", err);
+//       console.error("? Error saving lastUid file:", err);
 //     }
 //   }
 
@@ -2122,20 +2487,20 @@ export { SimpleEmailTicketSystem, main };
 
 //       this.imap.openBox("INBOX", false, (err, box) => {
 //         if (err) {
-//           console.error("❌ Failed to open inbox:", err);
+//           console.error("? Failed to open inbox:", err);
 //           return reject(err);
 //         }
 //         console.log(
-//           `📬 Inbox opened: total=${box.messages.total} unseen=${
+//           `?? Inbox opened: total=${box.messages.total} unseen=${
 //             box.messages.unseen || 0
 //           } uidnext=${box.uidnext}`
 //         );
 //         // Check if server supports IDLE
 //         if (this.imap?.serverSupports && this.imap.serverSupports("IDLE")) {
 //           this.isIdleSupported = true;
-//           console.log("✅ IMAP IDLE is supported");
+//           console.log("? IMAP IDLE is supported");
 //         } else {
-//           console.log("⚠️ IMAP IDLE not supported, using polling only");
+//           console.log("?? IMAP IDLE not supported, using polling only");
 //         }
 //         // If first run and lastUid = 0, initialize to uidnext - 1 to skip old emails
 //         if (this.lastUid === 0) {
@@ -2149,83 +2514,83 @@ export { SimpleEmailTicketSystem, main };
 //     });
 //   }
 
-//   // ✅ IMPROVED: Listen for new emails with IDLE support
+//   // ? IMPROVED: Listen for new emails with IDLE support
 //   private listenForNewEmails(): void {
 //     if (!this.imap) return;
 
-//     console.log("👂 Setting up email listeners...");
+//     console.log("?? Setting up email listeners...");
 
 //     // Listen for 'mail' event (triggered by IDLE or server push)
 //     this.imap.on("mail", (numNewMsgs: number) => {
-//       console.log(`📧 Mail event triggered: ${numNewMsgs} new email(s)`);
+//       console.log(`?? Mail event triggered: ${numNewMsgs} new email(s)`);
 //       this.fetchNewEmails();
 //     });
 
 //     // Listen for 'update' event (mailbox status changed)
 //     this.imap.on("update", (seqno: number, info: any) => {
-//       console.log(`🔄 Mailbox update event: seqno=${seqno}`);
+//       console.log(`?? Mailbox update event: seqno=${seqno}`);
 //       this.fetchNewEmails();
 //     });
 
-//     // ✅ Enable IDLE mode if supported
+//     // ? Enable IDLE mode if supported
 //     if (this.isIdleSupported) {
 //       this.enableIdle();
 //     }
 //   }
 
-//   // ✅ NEW: Enable IMAP IDLE for real-time notifications
+//   // ? NEW: Enable IMAP IDLE for real-time notifications
 //   private enableIdle(): void {
 //     if (!this.imap) return;
 
 //     try {
-//       console.log("💤 Entering IDLE mode...");
+//       console.log("?? Entering IDLE mode...");
 
 //       // @ts-ignore - IDLE is not in type definitions but exists
 //       this.imap.idle((err: any) => {
 //         if (err) {
-//           console.error("❌ IDLE error:", err);
+//           console.error("? IDLE error:", err);
 //           return;
 //         }
-//         console.log("✅ IDLE mode activated");
+//         console.log("? IDLE mode activated");
 //       });
 
 //       // Exit IDLE and re-enter periodically (required by RFC)
 //       setInterval(() => {
 //         if (!this.imap) return;
 
-//         console.log("🔄 Refreshing IDLE connection...");
+//         console.log("?? Refreshing IDLE connection...");
 
 //         // @ts-ignore
 //         this.imap.idle((err: any) => {
-//           if (err) console.error("❌ IDLE refresh error:", err);
+//           if (err) console.error("? IDLE refresh error:", err);
 //         });
 //       }, 25 * 60 * 1000); // Refresh every 25 minutes (IMAP IDLE timeout is usually 29 min)
 //     } catch (error) {
-//       console.error("❌ Failed to enable IDLE:", error);
+//       console.error("? Failed to enable IDLE:", error);
 //     }
 //   }
 
 //   private startPolling(intervalMs: number = 30000): void {
-//     console.log(`🔄 Starting polling every ${intervalMs / 1000} seconds...`);
+//     console.log(`?? Starting polling every ${intervalMs / 1000} seconds...`);
 
 //     this.pollingInterval = setInterval(() => {
 //       try {
 //         console.log(
-//           `🔍 [${new Date().toISOString()}] Polling for new emails...`
+//           `?? [${new Date().toISOString()}] Polling for new emails...`
 //         );
 //         this.fetchNewEmails();
 //       } catch (error) {
-//         console.error("❌ Polling error:", error);
+//         console.error("? Polling error:", error);
 //       }
 //     }, intervalMs);
 //   }
 
-//   // ✅ NEW: Stop polling
+//   // ? NEW: Stop polling
 //   private stopPolling(): void {
 //     if (this.pollingInterval) {
 //       clearInterval(this.pollingInterval);
 //       this.pollingInterval = null;
-//       console.log("⏹️ Polling stopped");
+//       console.log("?? Polling stopped");
 //     }
 //   }
 
@@ -2233,7 +2598,7 @@ export { SimpleEmailTicketSystem, main };
 //     if (!this.imap) return;
 //     this.imap.openBox("INBOX", (err, box) => {
 //       if (err) {
-//         console.error("❌ Error fetching mailbox status:", err);
+//         console.error("? Error fetching mailbox status:", err);
 //         return;
 //       }
 //       console.log(
@@ -2243,7 +2608,7 @@ export { SimpleEmailTicketSystem, main };
 //       const newUidNext = box.uidnext - 1;
 //       if (newUidNext > this.lastUid) {
 //         const uidRange = `${this.lastUid + 1}:${newUidNext}`;
-//         console.log(`⬇️ Fetching emails with UID range: ${uidRange}`);
+//         console.log(`?? Fetching emails with UID range: ${uidRange}`);
 //         if (!this.imap) return;
 //         const fetcher = this.imap.fetch(uidRange, {
 //           bodies: "",
@@ -2252,14 +2617,14 @@ export { SimpleEmailTicketSystem, main };
 //         fetcher.on("message", (msg, seqno) =>
 //           this.processEmailMessage(msg, seqno)
 //         );
-//         fetcher.once("error", (err) => console.error("❌ Fetch error:", err));
+//         fetcher.once("error", (err) => console.error("? Fetch error:", err));
 //         fetcher.once("end", async () => {
-//           console.log("✅ Finished fetching emails");
+//           console.log("? Finished fetching emails");
 //           await this.saveLastUid(newUidNext);
 //         });
-//         console.log(`✅ Fetch complete up to UID: ${newUidNext}`);
+//         console.log(`? Fetch complete up to UID: ${newUidNext}`);
 //       } else {
-//         console.log("📭 No new emails to fetch");
+//         console.log("?? No new emails to fetch");
 //       }
 //     });
 //   }
@@ -2268,26 +2633,26 @@ export { SimpleEmailTicketSystem, main };
 //   // async start(): Promise<void> {
 //   //   return new Promise((resolve, reject) => {
 //   //     this.imap.once("ready", () => {
-//   //       console.log("✅ Connected to email server");
-//   //       this.openInbox(); // ← CONNECTS TO: openInbox()
-//   //       this.listenForNewEmails(); // ← CONNECTS TO: listenForNewEmails()
+//   //       console.log("? Connected to email server");
+//   //       this.openInbox(); // ? CONNECTS TO: openInbox()
+//   //       this.listenForNewEmails(); // ? CONNECTS TO: listenForNewEmails()
 //   //       resolve();
 //   //     });
 
 //   //     this.imap.once("error", reject);
-//   //     this.imap.connect(); // ← INITIATES CONNECTION
+//   //     this.imap.connect(); // ? INITIATES CONNECTION
 //   //   });
 //   // }
 //   // // //  STEP 1: Open the inbox folder
 //   // private openInbox(): void {
 //   //   this.imap.openBox("INBOX", false, (err: any, box: any) => {
 //   //     if (err) {
-//   //       console.error("❌ Failed to open inbox:", err);
+//   //       console.error("? Failed to open inbox:", err);
 //   //     } else {
 //   //       console.log(
-//   //         `📬 Inbox opened: ${box.messages.total} total messages, ${box.messages.unseen} unseen`
+//   //         `?? Inbox opened: ${box.messages.total} total messages, ${box.messages.unseen} unseen`
 //   //       );
-//   //       this.fetchNewEmails(); // ← CONNECTS TO: fetchNewEmails() (initial fetch)
+//   //       this.fetchNewEmails(); // ? CONNECTS TO: fetchNewEmails() (initial fetch)
 //   //     }
 //   //   });
 //   // }
@@ -2295,8 +2660,8 @@ export { SimpleEmailTicketSystem, main };
 //   // //  STEP 2: Listen for new emails in real-time
 //   // private listenForNewEmails(): void {
 //   //   this.imap.on("mail", (numNewMsgs: number) => {
-//   //     console.log(`📧 ${numNewMsgs} new email(s) received`);
-//   //     this.fetchNewEmails(); // ← CONNECTS TO: fetchNewEmails() (on new mail)
+//   //     console.log(`?? ${numNewMsgs} new email(s) received`);
+//   //     this.fetchNewEmails(); // ? CONNECTS TO: fetchNewEmails() (on new mail)
 //   //   });
 //   // }
 
@@ -2304,15 +2669,15 @@ export { SimpleEmailTicketSystem, main };
 //   // private fetchNewEmails(): void {
 //   //   this.imap.search(["UNSEEN", "RECENT", "NEW"], (err: any, results: any) => {
 //   //     if (err) {
-//   //       console.error("❌ Search error:", err);
+//   //       console.error("? Search error:", err);
 //   //       return;
 //   //     }
 //   //     console.log("Search results:", results);
 //   //     if (!results || results.length === 0) {
-//   //       console.log("📭 No new emails to process");
+//   //       console.log("?? No new emails to process");
 //   //       return;
 //   //     }
-//   //     console.log(`📧 Processing ${results.length} new email(s)`);
+//   //     console.log(`?? Processing ${results.length} new email(s)`);
 
 //   //     // Fetch email content
 //   //     const fetch = this.imap.fetch(results, {
@@ -2321,7 +2686,7 @@ export { SimpleEmailTicketSystem, main };
 //   //     });
 
 //   //     fetch.on("message", (msg: any, seqno: any) => {
-//   //       this.processEmailMessage(msg, seqno); // ← CONNECTS TO: processEmailMessage()
+//   //       this.processEmailMessage(msg, seqno); // ? CONNECTS TO: processEmailMessage()
 //   //     });
 //   //   });
 //   // }
@@ -2339,16 +2704,16 @@ export { SimpleEmailTicketSystem, main };
 //         try {
 //           // Parse the email
 //           const parsedEmail: any = await simpleParser(emailBuffer);
-//           await this.handleParsedEmail(parsedEmail); // ← CONNECTS TO: handleParsedEmail()
+//           await this.handleParsedEmail(parsedEmail); // ? CONNECTS TO: handleParsedEmail()
 //         } catch (error) {
-//           console.error(`❌ Error processing email #${seqno}:`, error);
+//           console.error(`? Error processing email #${seqno}:`, error);
 //         }
 //       });
 //     });
 //   }
 
 //   //  STEP 5: Handle parsed email and create ticket
-//   // ✅ STEP 5: Handle parsed email and create ticket - IMPROVED VERSION
+//   // ? STEP 5: Handle parsed email and create ticket - IMPROVED VERSION
 //   private async handleParsedEmail(email: ParsedEmail): Promise<void> {
 //     try {
 //       const senderEmail = email.from?.value?.[0]?.address?.toLowerCase();
@@ -2365,20 +2730,20 @@ export { SimpleEmailTicketSystem, main };
 //       const inReplyTo = email.inReplyTo;
 
 //       const threadId = references.length > 0 ? references[0] : inReplyTo;
-//       console.log(`🧵 Extracted Thread ID: ${threadId}`, email);
+//       console.log(`?? Extracted Thread ID: ${threadId}`, email);
 
 //       if (!senderEmail) {
-//         console.error("❌ No sender email found");
+//         console.error("? No sender email found");
 //         return;
 //       }
-//       // ✅ Process attachments (without ticket number for now)
+//       // ? Process attachments (without ticket number for now)
 //       let attachments = await this.processEmailAttachments(email);
 //       console.log("Attachments : ", email.attachments, attachments);
 //       let existingTicket = null;
 
 //       if (threadId) {
 //         existingTicket = await this.findTicketByThreadId(threadId);
-//         console.log(`🧵 Extracted `, existingTicket);
+//         console.log(`?? Extracted `, existingTicket);
 
 //         if (existingTicket) {
 //           await this.createCommentFromEmail(
@@ -2398,7 +2763,7 @@ export { SimpleEmailTicketSystem, main };
 //       const customer = await this.findCustomer(senderEmail);
 
 //       // if (!customer) {
-//       //   console.log(`❌ Email ignored - ${senderEmail} is not a customer`);
+//       //   console.log(`? Email ignored - ${senderEmail} is not a customer`);
 //       //   return;
 //       // }
 
@@ -2435,7 +2800,7 @@ export { SimpleEmailTicketSystem, main };
 //       const isCustomer =
 //         ticket.customers?.email.toLowerCase() === senderEmail?.toLowerCase();
 
-//       // ✅ Clean and process the email body
+//       // ? Clean and process the email body
 //       // const cleanedBody = this.cleanEmailBody(body, fullEmail);
 //       const cleanedBody = this.cleanBody(body);
 
@@ -2456,7 +2821,7 @@ export { SimpleEmailTicketSystem, main };
 //         },
 //       });
 
-//       // ✅ Save attachments if any
+//       // ? Save attachments if any
 //       if (attachments && attachments.length > 0) {
 //         await this.saveTicketAttachments(ticket.id, attachments);
 //       }
@@ -2466,10 +2831,10 @@ export { SimpleEmailTicketSystem, main };
 //         data: { updated_at: new Date() },
 //       });
 //     } catch (error) {
-//       console.error("❌ Error creating comment from email:", error);
+//       console.error("? Error creating comment from email:", error);
 //     }
 //   }
-//   // ✅ CORRECTED: Process email attachments with Backblaze B2
+//   // ? CORRECTED: Process email attachments with Backblaze B2
 //   private async processEmailAttachments(
 //     email: any,
 //     ticketNumber?: string
@@ -2478,7 +2843,7 @@ export { SimpleEmailTicketSystem, main };
 
 //     try {
 //       if (email.attachments && email.attachments.length > 0) {
-//         console.log(`📎 Processing ${email.attachments.length} attachment(s)`);
+//         console.log(`?? Processing ${email.attachments.length} attachment(s)`);
 
 //         for (const attachment of email.attachments) {
 //           try {
@@ -2495,7 +2860,7 @@ export { SimpleEmailTicketSystem, main };
 //               )
 //             ) {
 //               console.warn(
-//                 `❌ Skipping disallowed file type: ${attachment.filename}`
+//                 `? Skipping disallowed file type: ${attachment.filename}`
 //               );
 //               continue;
 //             }
@@ -2505,7 +2870,7 @@ export { SimpleEmailTicketSystem, main };
 //             ); // 10MB default
 //             if (attachment.size && attachment.size > maxSize) {
 //               console.warn(
-//                 `❌ Skipping oversized file: ${attachment.filename} (${attachment.size} bytes)`
+//                 `? Skipping oversized file: ${attachment.filename} (${attachment.size} bytes)`
 //               );
 //               continue;
 //             }
@@ -2523,9 +2888,9 @@ export { SimpleEmailTicketSystem, main };
 //               ? `email-attachments/${ticketNumber}/${timestamp}_${sanitizedName}`
 //               : `email-attachments/temp/${timestamp}_${sanitizedName}`;
 
-//             // ✅ Upload to Backblaze B2
+//             // ? Upload to Backblaze B2
 //             console.log(
-//               `📤 Uploading ${attachment.filename} to Backblaze B2...`
+//               `?? Uploading ${attachment.filename} to Backblaze B2...`
 //             );
 //             const fileUrl = await uploadFile(
 //               attachment.content,
@@ -2544,24 +2909,24 @@ export { SimpleEmailTicketSystem, main };
 
 //             attachments.push(attachmentData);
 //             console.log(
-//               `✅ Uploaded attachment: ${attachment.filename} → ${fileUrl}`
+//               `? Uploaded attachment: ${attachment.filename} ? ${fileUrl}`
 //             );
 //           } catch (attachmentError) {
 //             console.log("Error in attachment convert : ", attachmentError);
 //             console.error(
-//               `❌ Error processing attachment ${attachment.filename}:`,
+//               `? Error processing attachment ${attachment.filename}:`,
 //               attachmentError
 //             );
 //           }
 //         }
 //       }
 //     } catch (error) {
-//       console.error("❌ Error processing email attachments:", error);
+//       console.error("? Error processing email attachments:", error);
 //     }
 
 //     return attachments;
 //   }
-//   // ✅ IMPROVED: Create ticket with better content handling
+//   // ? IMPROVED: Create ticket with better content handling
 //   private async createTicket(
 //     customer: any,
 //     subject: string,
@@ -2580,7 +2945,7 @@ export { SimpleEmailTicketSystem, main };
 //         priority: "Medium",
 //       },
 //     });
-//     // ✅ Clean and process the email body
+//     // ? Clean and process the email body
 //     // const cleanedBody = this.cleanEmailBody(body, fullEmail);
 //     const cleanedBody = this.cleanBody(body);
 //     const attachment_urls = JSON.stringify(
@@ -2612,7 +2977,7 @@ export { SimpleEmailTicketSystem, main };
 //       },
 //     });
 //   }
-//   // ✅ NEW: Save ticket attachments to database
+//   // ? NEW: Save ticket attachments to database
 //   private async saveTicketAttachments(
 //     ticketId: number,
 //     attachments: any[]
@@ -2635,14 +3000,14 @@ export { SimpleEmailTicketSystem, main };
 //       });
 
 //       console.log(
-//         `✅ Saved ${attachments.length} Backblaze B2 attachment(s) for ticket ${ticketId}`
+//         `? Saved ${attachments.length} Backblaze B2 attachment(s) for ticket ${ticketId}`
 //       );
 //     } catch (error) {
-//       console.error(`❌ Error saving ticket attachments:`, error);
+//       console.error(`? Error saving ticket attachments:`, error);
 //     }
 //   }
 
-//   // ✅ Utility: Check if file type is allowed
+//   // ? Utility: Check if file type is allowed
 //   private isAllowedFileType(filename: string, mimeType: string): boolean {
 //     const allowedExtensions = [
 //       ".jpg",
@@ -2680,7 +3045,7 @@ export { SimpleEmailTicketSystem, main };
 //       allowedMimeTypes.includes(mimeType)
 //     );
 //   }
-//   // ✅ IMPROVED: Clean email subject
+//   // ? IMPROVED: Clean email subject
 //   private cleanSubject(subject: string): string {
 //     return subject
 //       .replace(/^(Re:|RE:|Fwd:|FWD:|Fw:)\s*/i, "")
@@ -2699,16 +3064,16 @@ export { SimpleEmailTicketSystem, main };
 //         },
 //       });
 //     } catch (error) {
-//       console.error("❌ Database error while finding customer:", error);
+//       console.error("? Database error while finding customer:", error);
 //       return null;
 //     }
 //   }
-//   // ✅ NEW: Find ticket by Thread ID (most reliable method)
+//   // ? NEW: Find ticket by Thread ID (most reliable method)
 //   private async findTicketByThreadId(threadId: string): Promise<any | null> {
 //     try {
 //       const ticket = await prisma.tickets.findFirst({
 //         where: {
-//           email_thread_id: threadId, // ✅ Make sure this matches your DB column name
+//           email_thread_id: threadId, // ? Make sure this matches your DB column name
 //         },
 //         include: {
 //           customers: true,
@@ -2716,18 +3081,18 @@ export { SimpleEmailTicketSystem, main };
 //       });
 
 //       if (ticket) {
-//         console.log(`✅ Found existing ticket: #${ticket.ticket_number}`);
+//         console.log(`? Found existing ticket: #${ticket.ticket_number}`);
 //       } else {
-//         console.log(`❌ No existing ticket found with thread ID: ${threadId}`);
+//         console.log(`? No existing ticket found with thread ID: ${threadId}`);
 //       }
 
 //       return ticket;
 //     } catch (error) {
-//       console.error("❌ Error finding ticket by thread ID:", error);
+//       console.error("? Error finding ticket by thread ID:", error);
 //       return null;
 //     }
 //   }
-//   // ✅ NEW: Create comment from email reply
+//   // ? NEW: Create comment from email reply
 //   // private async createCommentFromEmail(
 //   //   ticket: any,
 //   //   senderEmail: string,
@@ -2757,7 +3122,7 @@ export { SimpleEmailTicketSystem, main };
 //   //       data: { updated_at: new Date() },
 //   //     });
 //   //   } catch (error) {
-//   //     console.error("❌ Error creating comment from email:", error);
+//   //     console.error("? Error creating comment from email:", error);
 //   //   }
 //   // }
 
@@ -2767,8 +3132,8 @@ export { SimpleEmailTicketSystem, main };
 //   //   subject: string,
 //   //   body: string,
 //   //   senderEmail: string,
-//   //   emailMessageId?: string, // ✅ NEW: Original email message ID
-//   //   threadId?: string // ✅ NEW: Email thread ID
+//   //   emailMessageId?: string, // ? NEW: Original email message ID
+//   //   threadId?: string // ? NEW: Email thread ID
 //   // ): Promise<any> {
 //   //   const ticketNumber = `TCKT-${Date.now()}`;
 
@@ -2781,8 +3146,8 @@ export { SimpleEmailTicketSystem, main };
 //   //       priority: "Medium",
 //   //       status: "Open",
 //   //       source: "Email",
-//   //       original_email_message_id: emailMessageId, // ✅ Store original email ID
-//   //       email_thread_id: threadId || emailMessageId, // ✅ Store thread ID
+//   //       original_email_message_id: emailMessageId, // ? Store original email ID
+//   //       email_thread_id: threadId || emailMessageId, // ? Store thread ID
 //   //     },
 //   //   });
 //   // }
@@ -2825,7 +3190,7 @@ export { SimpleEmailTicketSystem, main };
 //   stop(): void {
 //     if (!this.imap) return;
 //     this.imap.end();
-//     console.log("📪 Email service stopped");
+//     console.log("?? Email service stopped");
 //   }
 // }
 
@@ -2834,18 +3199,18 @@ export { SimpleEmailTicketSystem, main };
 //   const emailSystem = new SimpleEmailTicketSystem();
 
 //   try {
-//     await emailSystem.start(); // ← STARTS THE ENTIRE SYSTEM
-//     console.log("🚀 Email ticket system is running...");
+//     await emailSystem.start(); // ? STARTS THE ENTIRE SYSTEM
+//     console.log("?? Email ticket system is running...");
 
 //     // Keep the process running
 //     process.on("SIGINT", () => {
-//       console.log("\n🔄 Shutting down...");
+//       console.log("\n?? Shutting down...");
 //       emailSystem.stop();
 //       prisma.$disconnect();
 //       process.exit(0);
 //     });
 //   } catch (error) {
-//     console.error("❌ Failed to start email system:", error);
+//     console.error("? Failed to start email system:", error);
 //     process.exit(1);
 //   }
 // }

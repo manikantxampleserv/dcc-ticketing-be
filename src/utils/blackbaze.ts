@@ -1,5 +1,6 @@
 import axios from "axios";
 import B2 from "backblaze-b2";
+import pLimit from "p-limit";
 
 const b2 = new B2({
   applicationKeyId: process.env.BACKBLAZE_B2_KEY_ID as string,
@@ -69,27 +70,209 @@ export async function uploadFile(
   return `${process.env.BACKBLAZE_BUCKET_URL}/${fileName}`;
 }
 
-export async function deleteFile(fileName: string): Promise<void> {
-  await authorizeB2();
+export function extractBackblazeFileName(
+  filePathOrUrl?: string | null,
+): string | null {
+  if (!filePathOrUrl || typeof filePathOrUrl !== "string") return null;
 
-  const response = await b2.listFileNames({
-    bucketId: process.env.BACKBLAZE_B2_BUCKET_ID as string,
-    startFileName: fileName,
-    maxFileCount: 1,
-    prefix: "",
-    delimiter: "",
-  });
+  const trimmed = filePathOrUrl.trim();
+  if (!trimmed) return null;
 
-  const files = response.data.files;
-  if (!files || files.length === 0) {
-    console.warn(`File not found in bucket: ${fileName}`);
-    return;
+  const bucketUrl = (process.env.BACKBLAZE_BUCKET_URL || "").replace(
+    /\/+$/,
+    "",
+  );
+  if (bucketUrl && trimmed.startsWith(`${bucketUrl}/`)) {
+    return decodeURIComponent(trimmed.slice(bucketUrl.length + 1));
   }
 
-  const fileId = files[0].fileId;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      let isBucketHost = parsed.hostname.endsWith("backblazeb2.com");
+      if (!isBucketHost && bucketUrl) {
+        isBucketHost = parsed.hostname === new URL(bucketUrl).hostname;
+      }
+      if (!isBucketHost) {
+        return null;
+      }
 
-  await b2.deleteFileVersion({
-    fileId,
-    fileName,
-  });
+      let pathname = parsed.pathname.replace(/^\/+/, "");
+      const bucketName = process.env.BACKBLAZE_B2_BUCKET_NAME;
+      // Handle native B2 URL format: /file/<bucketName>/<fileName>
+      if (bucketName && pathname.startsWith(`file/${bucketName}/`)) {
+        pathname = pathname.slice(`file/${bucketName}/`.length);
+      } else if (bucketName && pathname.startsWith(`${bucketName}/`)) {
+        pathname = pathname.slice(`${bucketName}/`.length);
+      }
+      return pathname ? decodeURIComponent(pathname) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return decodeURIComponent(trimmed.replace(/^\/+/, ""));
+}
+
+export function extractAttachmentUrls(raw?: string | null): string[] {
+  if (!raw || typeof raw !== "string") return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((u): u is string => typeof u === "string" && !!u);
+    }
+    if (typeof parsed === "string" && parsed) {
+      return [parsed];
+    }
+  } catch {
+    if (/^https?:\/\//i.test(trimmed) || trimmed.includes("/")) {
+      return [trimmed];
+    }
+  }
+
+  return [];
+}
+
+export function extractBackblazeUrlsFromHtml(html?: string | null): string[] {
+  if (!html || typeof html !== "string") return [];
+  const urls: string[] = [];
+  const srcRegex = /<img[^>]+src=["']([^"']+)["']/gi;
+  let match: RegExpExecArray | null;
+  while ((match = srcRegex.exec(html)) !== null) {
+    if (match[1] && extractBackblazeFileName(match[1])) {
+      urls.push(match[1]);
+    }
+  }
+  return urls;
+}
+
+export function collectTicketFilesFromRecords(
+  tickets: Array<{
+    attachment_urls?: string | null;
+    description?: string | null;
+    ticket_attachments?: Array<{ file_path?: string | null }>;
+    ticket_comments?: Array<{
+      attachment_urls?: string | null;
+      comment_text?: string | null;
+    }>;
+  }>,
+): string[] {
+  const files: string[] = [];
+
+  for (const ticket of tickets) {
+    files.push(...extractAttachmentUrls(ticket.attachment_urls));
+    files.push(...extractBackblazeUrlsFromHtml(ticket.description));
+
+    if (ticket.ticket_attachments) {
+      for (const att of ticket.ticket_attachments) {
+        if (att.file_path) files.push(att.file_path);
+      }
+    }
+
+    if (ticket.ticket_comments) {
+      for (const comment of ticket.ticket_comments) {
+        files.push(...extractAttachmentUrls(comment.attachment_urls));
+        files.push(...extractBackblazeUrlsFromHtml(comment.comment_text));
+      }
+    }
+  }
+
+  return files;
+}
+
+async function deleteSingleAuthorizedFile(filePathOrUrl: string): Promise<void> {
+  const fileName = extractBackblazeFileName(filePathOrUrl);
+  if (!fileName) return;
+
+  const bucketId = process.env.BACKBLAZE_B2_BUCKET_ID as string;
+  let nextFileName: string | undefined = fileName;
+  let nextFileId: string | undefined = undefined;
+  let deletedAny = false;
+
+  do {
+    const listParams: any = {
+      bucketId,
+      prefix: fileName,
+      maxFileCount: 100,
+    };
+    if (nextFileName) listParams.startFileName = nextFileName;
+    if (nextFileId) listParams.startFileId = nextFileId;
+
+    const response = await b2.listFileVersions(listParams);
+    const files = response.data?.files || [];
+    const matchingVersions = files.filter((f: any) => f.fileName === fileName);
+
+    for (const file of matchingVersions) {
+      await b2.deleteFileVersion({
+        fileId: file.fileId,
+        fileName: file.fileName,
+      });
+      deletedAny = true;
+    }
+
+    const lastInPage = files[files.length - 1];
+    if (
+      response.data?.nextFileName &&
+      lastInPage &&
+      lastInPage.fileName === fileName
+    ) {
+      nextFileName = response.data.nextFileName;
+      nextFileId = response.data.nextFileId;
+    } else {
+      nextFileName = undefined;
+      nextFileId = undefined;
+    }
+  } while (nextFileName);
+
+  if (!deletedAny) {
+    console.warn(`File not found in Backblaze bucket: ${fileName}`);
+  } else {
+    console.log(`✅ Deleted from Backblaze: ${fileName}`);
+  }
+}
+
+export async function deleteFile(filePathOrUrl: string): Promise<void> {
+  if (!extractBackblazeFileName(filePathOrUrl)) return;
+  await authorizeB2();
+  await deleteSingleAuthorizedFile(filePathOrUrl);
+}
+
+const b2DeleteLimit = pLimit(5);
+
+export async function deleteFilesFromBackblaze(
+  filePathsOrUrls: (string | null | undefined)[],
+): Promise<void> {
+  const uniqueFileNames = Array.from(
+    new Set(
+      filePathsOrUrls
+        .map((item) => extractBackblazeFileName(item))
+        .filter((name): name is string => Boolean(name)),
+    ),
+  );
+
+  if (uniqueFileNames.length === 0) return;
+
+  try {
+    await authorizeB2();
+    await Promise.allSettled(
+      uniqueFileNames.map((fileName) =>
+        b2DeleteLimit(() =>
+          deleteSingleAuthorizedFile(fileName).catch((err) => {
+            console.error(
+              `❌ Failed to delete ${fileName} from Backblaze:`,
+              err?.message || err,
+            );
+          }),
+        ),
+      ),
+    );
+  } catch (err: any) {
+    console.error(
+      "❌ Backblaze authorization failed during file cleanup:",
+      err?.message || err,
+    );
+  }
 }

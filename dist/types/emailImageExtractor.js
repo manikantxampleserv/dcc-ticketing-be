@@ -13,15 +13,14 @@ exports.replaceBase64ImagesWithUrls = void 0;
 const uploadBackblaze_1 = require("./uploadBackblaze");
 const BASE64_IMG_REGEX = /<img[^>]+src=["']data:(image\/[^;]+);base64,([^"']+)["'][^>]*>/gi;
 const replaceBase64ImagesWithUrls = (html, ticketNumber) => __awaiter(void 0, void 0, void 0, function* () {
+    const matches = Array.from(html.matchAll(BASE64_IMG_REGEX));
+    if (matches.length === 0) {
+        return { html, imageUrls: [] };
+    }
+    const uploadedUrls = yield Promise.all(matches.map((match) => (0, uploadBackblaze_1.uploadBase64Image)(match[2], match[1], ticketNumber)));
     let updatedHtml = html;
-    const uploadedUrls = [];
-    let match;
-    while ((match = BASE64_IMG_REGEX.exec(html)) !== null) {
-        const mimeType = match[1];
-        const base64Data = match[2];
-        const imageUrl = yield (0, uploadBackblaze_1.uploadBase64Image)(base64Data, mimeType, ticketNumber);
-        uploadedUrls.push(imageUrl);
-        updatedHtml = updatedHtml.replace(match[0], `<img style="max-width:100%; height:auto;" src="${imageUrl}" />`);
+    for (let i = 0; i < matches.length; i++) {
+        updatedHtml = updatedHtml.replace(matches[i][0], `<img style="max-width:100%; height:auto;" src="${uploadedUrls[i]}" />`);
     }
     return { html: updatedHtml, imageUrls: uploadedUrls };
 });

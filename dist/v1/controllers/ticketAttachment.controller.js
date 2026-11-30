@@ -221,6 +221,7 @@ exports.ticketAttachmentController = {
             //   const existingAttachment = await prisma.ticket_attachments.findUnique({
             //     where: { id },
             //   });
+            var _a, _b, _c, _d;
             //   if (!existingAttachment) {
             //     res.error("Attachment not found", 404);
             //     return;
@@ -242,28 +243,43 @@ exports.ticketAttachmentController = {
             //   res.error(error.message || "Internal server error", 500);
             // }
             try {
-                const { id, ids } = req.body;
+                const id = (_b = (_a = req.body) === null || _a === void 0 ? void 0 : _a.id) !== null && _b !== void 0 ? _b : (_c = req.params) === null || _c === void 0 ? void 0 : _c.id;
+                const ids = (_d = req.body) === null || _d === void 0 ? void 0 : _d.ids;
                 if (id && !isNaN(Number(id))) {
+                    const attachmentId = Number(id);
                     const ticketAttachment = yield prisma.ticket_attachments.findUnique({
-                        where: { id: Number(id) },
+                        where: { id: attachmentId },
                     });
                     if (!ticketAttachment) {
                         res.error("Ticket Attachment not found", 404);
                         return;
                     }
-                    yield prisma.ticket_attachments.delete({ where: { id: Number(id) } });
-                    res.success(`Ticket with id ${id} deleted successfully`, 200);
+                    yield prisma.ticket_attachments.delete({ where: { id: attachmentId } });
+                    if (ticketAttachment.file_path) {
+                        yield (0, blackbaze_1.deleteFilesFromBackblaze)([ticketAttachment.file_path]);
+                    }
+                    res.success(`Ticket attachment with id ${id} deleted successfully`, 200);
                     return;
                 }
                 if (Array.isArray(ids) && ids.length > 0) {
-                    const deletedTicketAttachment = yield prisma.ticket_attachments.deleteMany({
-                        where: { id: { in: ids } },
-                    });
-                    if (deletedTicketAttachment.count === 0) {
-                        res.error("No matching tickets  attachment found for deletion", 404);
+                    const numericIds = ids.map((item) => Number(item)).filter((n) => !isNaN(n));
+                    if (numericIds.length === 0) {
+                        res.error("Please provide valid 'ids[]' in the request body", 400);
                         return;
                     }
-                    res.success(`${deletedTicketAttachment.count} tickets attachemnts deleted successfully`, 200);
+                    const existingAttachments = yield prisma.ticket_attachments.findMany({
+                        where: { id: { in: numericIds } },
+                        select: { id: true, file_path: true },
+                    });
+                    if (existingAttachments.length === 0) {
+                        res.error("No matching tickets attachment found for deletion", 404);
+                        return;
+                    }
+                    const deletedTicketAttachment = yield prisma.ticket_attachments.deleteMany({
+                        where: { id: { in: numericIds } },
+                    });
+                    yield (0, blackbaze_1.deleteFilesFromBackblaze)(existingAttachments.map((a) => a.file_path));
+                    res.success(`${deletedTicketAttachment.count} tickets attachments deleted successfully`, 200);
                     return;
                 }
                 res.error("Please provide a valid 'id' or 'ids[]' in the request body", 400);
