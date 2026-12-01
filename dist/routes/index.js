@@ -20,8 +20,13 @@ const systemSetting_routes_1 = __importDefault(require("../v1/routes/systemSetti
 const notification_routes_1 = __importDefault(require("../v1/routes/notification.routes"));
 const notificationSetting_routes_1 = __importDefault(require("../v1/routes/notificationSetting.routes"));
 const public_routes_1 = __importDefault(require("../v1/routes/public.routes"));
+const email_1 = require("../types/email");
 const routes = (0, express_1.Router)();
 routes.get("/v1/health", (_, res) => {
+    const emailSystem = (0, email_1.getEmailSystemStatus)();
+    if (!emailSystem.connected && !emailSystem.connecting && !emailSystem.stopped) {
+        (0, email_1.ensureEmailSystemRunning)().catch(() => { });
+    }
     res.json({
         status: "OK",
         message: "Support API is alive, well-fed, and caffeinated.",
@@ -30,6 +35,7 @@ routes.get("/v1/health", (_, res) => {
         environment: process.env.NODE_ENV || "development",
         version: "v1.0.0",
         database: "Connected",
+        emailSystem,
         memoryUsage: process.memoryUsage().rss + " bytes",
         developer: "Apmleserv Devlopers",
     });

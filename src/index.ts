@@ -3,11 +3,10 @@
  * Handles environment setup and starts the server.
  */
 
-import dotenv from "dotenv";
-import { startServer } from "./server";
+import { loadEnv } from "./utils/env";
+loadEnv();
 
-// Load environment variables from .env file
-dotenv.config({ quiet: true });
+import { startServer } from "./server";
 
 // Start the server
 startServer();

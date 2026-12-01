@@ -15,10 +15,19 @@ import systemSettingRoutes from "../v1/routes/systemSetting.routes";
 import notificationRoutes from "../v1/routes/notification.routes";
 import notificationSettingRoutes from "../v1/routes/notificationSetting.routes";
 import publicRoutes from "../v1/routes/public.routes";
+import {
+  ensureEmailSystemRunning,
+  getEmailSystemStatus,
+} from "../types/email";
 
 const routes = Router();
 
 routes.get("/v1/health", (_: Request, res: Response) => {
+  const emailSystem = getEmailSystemStatus();
+  if (!emailSystem.connected && !emailSystem.connecting && !emailSystem.stopped) {
+    ensureEmailSystemRunning().catch(() => {});
+  }
+
   res.json({
     status: "OK",
     message: "Support API is alive, well-fed, and caffeinated.",
@@ -27,6 +36,7 @@ routes.get("/v1/health", (_: Request, res: Response) => {
     environment: process.env.NODE_ENV || "development",
     version: "v1.0.0",
     database: "Connected",
+    emailSystem,
     memoryUsage: process.memoryUsage().rss + " bytes",
     developer: "Apmleserv Devlopers",
   });

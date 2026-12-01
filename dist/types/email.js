@@ -1,37 +1,4 @@
 "use strict";
-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    var desc = Object.getOwnPropertyDescriptor(m, k);
-    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
-      desc = { enumerable: true, get: function() { return m[k]; } };
-    }
-    Object.defineProperty(o, k2, desc);
-}) : (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    o[k2] = m[k];
-}));
-var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
-    Object.defineProperty(o, "default", { enumerable: true, value: v });
-}) : function(o, v) {
-    o["default"] = v;
-});
-var __importStar = (this && this.__importStar) || (function () {
-    var ownKeys = function(o) {
-        ownKeys = Object.getOwnPropertyNames || function (o) {
-            var ar = [];
-            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
-            return ar;
-        };
-        return ownKeys(o);
-    };
-    return function (mod) {
-        if (mod && mod.__esModule) return mod;
-        var result = {};
-        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
-        __setModuleDefault(result, mod);
-        return result;
-    };
-})();
 var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
     return new (P || (P = Promise))(function (resolve, reject) {
@@ -46,13 +13,14 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.SimpleEmailTicketSystem = void 0;
+exports.getEmailSystemStatus = getEmailSystemStatus;
+exports.ensureEmailSystemRunning = ensureEmailSystemRunning;
 exports.main = main;
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const imap_1 = __importDefault(require("imap"));
 const mailparser_1 = require("mailparser");
 const client_1 = require("@prisma/client");
-const dotenv = __importStar(require("dotenv"));
 const p_limit_1 = __importDefault(require("p-limit"));
 const GenerateTicket_1 = require("../utils/GenerateTicket");
 const blackbaze_1 = require("../utils/blackbaze");
@@ -64,7 +32,8 @@ const SLAMonitoringService_1 = require("../utils/SLAMonitoringService");
 const notification_1 = __importDefault(require("../v1/services/notification"));
 const emailWhitelist_1 = require("../utils/emailWhitelist");
 const realtime_1 = require("../utils/realtime");
-dotenv.config();
+const env_1 = require("../utils/env");
+(0, env_1.loadEnv)();
 const prisma = new client_1.PrismaClient();
 const emailBatchLimit = (0, p_limit_1.default)(5);
 const attachmentUploadLimit = (0, p_limit_1.default)(5);
@@ -84,6 +53,11 @@ class SimpleEmailTicketSystem {
         this.isFetching = false;
         this.pendingFetch = false;
         this.isStopped = false;
+        this.isConnected = false;
+        this.isConnecting = false;
+        this.lastMailEventAt = null;
+        this.lastPollAt = null;
+        this.lastError = null;
         this.startFromDate = null;
         this.logInst = logInst;
         this.configId = configId || 0;
@@ -158,20 +132,32 @@ class SimpleEmailTicketSystem {
     }
     start() {
         return __awaiter(this, void 0, void 0, function* () {
+            if (this.isConnected || this.isConnecting) {
+                return;
+            }
             this.isStopped = false;
+            this.isConnecting = true;
             if (this.reconnectTimeout) {
                 clearTimeout(this.reconnectTimeout);
                 this.reconnectTimeout = null;
             }
             this.loadStartCutoff();
-            yield Promise.all([
-                this.loadLastUid(),
-                this.getDefaultSlaConfigId().catch((err) => console.warn("⚠️ SLA cache pre-warm warning:", err)),
-                (0, sendCreatedResponse_1.warmMailerCache)(),
-            ]);
-            yield this.initializeConnection();
+            try {
+                yield Promise.all([
+                    this.loadLastUid(),
+                    this.getDefaultSlaConfigId().catch((err) => console.warn("⚠️ SLA cache pre-warm warning:", err)),
+                    (0, sendCreatedResponse_1.warmMailerCache)(),
+                ]);
+                yield this.initializeConnection();
+            }
+            catch (initErr) {
+                this.isConnecting = false;
+                this.lastError = (initErr === null || initErr === void 0 ? void 0 : initErr.message) || String(initErr);
+                throw initErr;
+            }
             return new Promise((resolve, reject) => {
                 if (!this.imap) {
+                    this.isConnecting = false;
                     reject(new Error("IMAP connection not initialized"));
                     return;
                 }
@@ -181,18 +167,24 @@ class SimpleEmailTicketSystem {
                     console.log(`✅ Connected to email server (${(_a = this.emailConfig) === null || _a === void 0 ? void 0 : _a.host}:${(_b = this.emailConfig) === null || _b === void 0 ? void 0 : _b.port})`);
                     this.openInbox()
                         .then((boxInfo) => {
+                        this.isConnected = true;
+                        this.isConnecting = false;
+                        this.lastError = null;
                         this.setupEmailListeners();
                         if (boxInfo.uidnext - 1 > this.lastUid) {
                             console.log("🔍 Checking for new emails on startup...");
                             this.fetchNewEmails(boxInfo).catch((err) => console.error("❌ Startup fetch error:", err));
                         }
-                        this.startPolling(60000);
+                        this.startPolling(30000);
                         if (!settled) {
                             settled = true;
                             resolve();
                         }
                     })
                         .catch((err) => {
+                        this.isConnected = false;
+                        this.isConnecting = false;
+                        this.lastError = (err === null || err === void 0 ? void 0 : err.message) || String(err);
                         if (!settled) {
                             settled = true;
                             reject(err);
@@ -201,6 +193,9 @@ class SimpleEmailTicketSystem {
                 });
                 this.imap.on("error", (err) => {
                     console.error("❌ IMAP connection error:", err);
+                    this.isConnected = false;
+                    this.isConnecting = false;
+                    this.lastError = (err === null || err === void 0 ? void 0 : err.message) || String(err);
                     this.stopPolling();
                     if (!settled) {
                         settled = true;
@@ -209,23 +204,51 @@ class SimpleEmailTicketSystem {
                 });
                 this.imap.once("close", (hadError) => {
                     console.log(`📪 Connection closed${hadError ? " with error" : ""}`);
+                    this.isConnected = false;
+                    this.isConnecting = false;
                     this.stopPolling();
                     if (this.isStopped) {
                         return;
                     }
-                    console.log("🔄 Reconnecting in 5 seconds...");
-                    this.reconnectTimeout = setTimeout(() => {
-                        this.reconnectTimeout = null;
-                        if (!this.isStopped) {
-                            this.start().catch((err) => {
-                                console.error("❌ Reconnection failed:", err);
-                            });
-                        }
-                    }, 5000);
+                    this.scheduleReconnect(5000);
                 });
                 this.imap.connect();
             });
         });
+    }
+    scheduleReconnect(delayMs = 15000) {
+        if (this.isStopped || this.reconnectTimeout || this.isConnecting) {
+            return;
+        }
+        console.log(`🔄 Reconnecting email listener in ${Math.round(delayMs / 1000)} seconds...`);
+        this.reconnectTimeout = setTimeout(() => {
+            this.reconnectTimeout = null;
+            if (!this.isStopped) {
+                this.start().catch((err) => {
+                    console.error("❌ Reconnection failed:", err);
+                    this.scheduleReconnect(30000);
+                });
+            }
+        }, delayMs);
+    }
+    getStatus() {
+        return {
+            connected: this.isConnected,
+            connecting: this.isConnecting,
+            stopped: this.isStopped,
+            isFetching: this.isFetching,
+            lastUid: this.lastUid,
+            uidValidity: this.uidValidity,
+            supportEmail: this.supportEmail,
+            lastMailEventAt: this.lastMailEventAt,
+            lastPollAt: this.lastPollAt,
+            lastError: this.lastError,
+            startCutoff: this.startFromDate ? this.startFromDate.toISOString() : null,
+            allowedEmailsCount: (process.env.ALLOWED_TICKET_EMAILS || "")
+                .split(",")
+                .map((e) => e.trim())
+                .filter(Boolean).length,
+        };
     }
     loadStartCutoff() {
         var _a;
@@ -385,6 +408,7 @@ class SimpleEmailTicketSystem {
             return;
         console.log("👂 Setting up email listeners...");
         this.imap.on("mail", (numNewMsgs) => {
+            this.lastMailEventAt = new Date().toISOString();
             console.log(`📧 Mail event triggered: ${numNewMsgs} new email(s)`);
             if (!this.isFetching) {
                 this.fetchNewEmails().catch((err) => console.error("❌ Mail event fetch error:", err));
@@ -395,10 +419,11 @@ class SimpleEmailTicketSystem {
         });
         console.log("✅ Email listeners configured for immediate IDLE push");
     }
-    startPolling(intervalMs = 60000) {
+    startPolling(intervalMs = 30000) {
         this.stopPolling();
         console.log(`🔄 Starting fallback polling every ${intervalMs / 1000} seconds...`);
         this.pollingInterval = setInterval(() => {
+            this.lastPollAt = new Date().toISOString();
             // Skip periodic poll if a push/poll fetch is already running (avoid redundant pending fetches)
             if (!this.isFetching) {
                 this.fetchNewEmails().catch((err) => console.error("❌ Polling fetch error:", err));
@@ -1131,6 +1156,8 @@ class SimpleEmailTicketSystem {
     stop() {
         console.log("🔄 Shutting down email service...");
         this.isStopped = true;
+        this.isConnected = false;
+        this.isConnecting = false;
         this.stopPolling();
         if (this.reconnectTimeout) {
             clearTimeout(this.reconnectTimeout);
@@ -1146,11 +1173,47 @@ class SimpleEmailTicketSystem {
 }
 exports.SimpleEmailTicketSystem = SimpleEmailTicketSystem;
 SimpleEmailTicketSystem.SLA_CACHE_TTL_MS = 5 * 60 * 1000;
-function main() {
+let emailSystemInstance = null;
+let sigintRegistered = false;
+function getOrCreateEmailSystem() {
+    if (!emailSystemInstance) {
+        emailSystemInstance = new SimpleEmailTicketSystem();
+    }
+    return emailSystemInstance;
+}
+function getEmailSystemStatus() {
+    if (!emailSystemInstance) {
+        return {
+            initialized: false,
+            connected: false,
+            connecting: false,
+            stopped: false,
+            lastError: null,
+        };
+    }
+    return Object.assign({ initialized: true }, emailSystemInstance.getStatus());
+}
+function ensureEmailSystemRunning() {
     return __awaiter(this, void 0, void 0, function* () {
-        const emailSystem = new SimpleEmailTicketSystem();
+        const emailSystem = getOrCreateEmailSystem();
+        const status = emailSystem.getStatus();
+        if (status.connected || status.connecting || status.stopped) {
+            return;
+        }
         try {
             yield emailSystem.start();
+        }
+        catch (err) {
+            console.error("❌ Email system reconnect error (API stays up):", err);
+            emailSystem.scheduleReconnect(15000);
+        }
+    });
+}
+function main() {
+    return __awaiter(this, void 0, void 0, function* () {
+        const emailSystem = getOrCreateEmailSystem();
+        if (!sigintRegistered) {
+            sigintRegistered = true;
             process.on("SIGINT", () => __awaiter(this, void 0, void 0, function* () {
                 console.log("\n🔄 Shutting down...");
                 emailSystem.stop();
@@ -1159,9 +1222,13 @@ function main() {
                 process.exit(0);
             }));
         }
+        try {
+            yield emailSystem.start();
+        }
         catch (error) {
-            console.error("❌ Failed to start email system:", error);
-            process.exit(1);
+            // Never crash the HTTP/IIS server if initial IMAP connection fails; keep retrying
+            console.error("❌ Failed to start email system (scheduling retry):", error);
+            emailSystem.scheduleReconnect(15000);
         }
     });
 }

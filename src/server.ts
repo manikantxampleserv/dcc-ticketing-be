@@ -267,10 +267,11 @@
 import { createServer } from "http";
 import { Server as SocketIOServer } from "socket.io";
 import { main } from "./types/email";
+import { loadEnv } from "./utils/env";
+loadEnv();
+
 import { createApp } from "./app";
 import logger from "./config/logger";
-import dotenv from "dotenv";
-dotenv.config({ quiet: true });
 import slaMonitor from "../src/types/slaMonitorService";
 import notificationService from "./v1/services/notification";
 import { setSocketIO } from "./utils/realtime";
