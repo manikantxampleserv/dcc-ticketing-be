@@ -16,6 +16,7 @@ function loadEnv() {
         return;
     const candidates = [
         path_1.default.resolve(process.cwd(), ".env"),
+        path_1.default.resolve(__dirname, "../.env"),
         path_1.default.resolve(__dirname, "../../.env"),
         path_1.default.resolve(__dirname, "../../../.env"),
     ];

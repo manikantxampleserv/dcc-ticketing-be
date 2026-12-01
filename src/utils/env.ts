@@ -11,6 +11,7 @@ export function loadEnv(): void {
 
   const candidates = [
     path.resolve(process.cwd(), ".env"),
+    path.resolve(__dirname, "../.env"),
     path.resolve(__dirname, "../../.env"),
     path.resolve(__dirname, "../../../.env"),
   ];
