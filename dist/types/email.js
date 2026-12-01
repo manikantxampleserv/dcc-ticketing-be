@@ -994,7 +994,7 @@ class SimpleEmailTicketSystem {
                 postCreateTasks.push(this.saveTicketAttachments(createdTicket.id, attachments));
             }
             const [updatedTicket] = yield Promise.all(postCreateTasks);
-            if (this.autoReplyEnabled) {
+            if (this.autoReplyEnabled && process.env.DISABLE_CUSTOMER_EMAILS !== "true") {
                 // Dispatch auto-reply SMTP confirmation asynchronously so ticket creation completes immediately
                 void (0, sendCreatedResponse_1.sendTicketCreatedEmail)({
                     ticketId: updatedTicket.id,

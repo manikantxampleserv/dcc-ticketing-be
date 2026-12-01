@@ -34,6 +34,13 @@ export const sendSatisfactionEmail = async ({
   requesterEmail,
   requesterName,
 }: FeedbackEmailProps): Promise<void> => {
+  if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
+    console.log(
+      `🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping satisfaction email for #${ticketNumber}`,
+    );
+    return;
+  }
+
   const token = signFeedbackToken({ ticketId, email: requesterEmail });
 
   const yesUrl = `${BASE_URL}/feedback?t=${encodeURIComponent(token)}&v=1`;

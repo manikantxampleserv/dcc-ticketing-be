@@ -187,6 +187,13 @@ export const sendTicketCreatedEmail = async ({
   cc?: string[];
 }): Promise<string | null> => {
   try {
+    if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
+      console.log(
+        `🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping auto-reply for #${ticketNumber}`,
+      );
+      return null;
+    }
+
     if (!requesterEmail) return null;
 
     const { transporter, fromEmail, fromName, autoReplyMessage } =

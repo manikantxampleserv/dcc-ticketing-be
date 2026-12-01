@@ -172,8 +172,24 @@ class EmailService {
     additionalEmails: any[],
   ): Promise<any> {
     try {
-      await this.ensureTransporter();
       const isSeparatedEmail = typeof comment === "string";
+      const isInternal = isSeparatedEmail
+        ? true
+        : comment?.mailInternal === true ||
+          comment?.mailInternal === "true" ||
+          (comment?.mailInternal === undefined && comment?.is_internal === true);
+
+      const disableCustomerEmails =
+        process.env.DISABLE_CUSTOMER_EMAILS === "true";
+
+      if (disableCustomerEmails && !isInternal) {
+        console.log(
+          `🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping customer reply email for ticket #${ticket.ticket_number}`,
+        );
+        return null;
+      }
+
+      await this.ensureTransporter();
       if (!this.transporter) {
         throw new Error("Email transporter not available");
       }
@@ -208,11 +224,9 @@ class EmailService {
           ? `${comment.users.first_name || ""} ${comment.users.last_name || ""}`.trim()
           : "Support Team";
 
-      const isInternal = isSeparatedEmail
-        ? true
-        : comment?.mailInternal === true ||
-          comment?.mailInternal === "true" ||
-          (comment?.mailInternal === undefined && comment?.is_internal === true);
+      const customerEmailSet = new Set(
+        customerEmails.map((e) => e.trim().toLowerCase()).filter(Boolean),
+      );
 
       const rawToEmails = isInternal
         ? [assignedEmail, ...(additionalEmails || [])]
@@ -222,7 +236,11 @@ class EmailService {
         new Set(
           rawToEmails
             .map((e) => (typeof e === "string" ? e.trim().toLowerCase() : ""))
-            .filter(Boolean),
+            .filter(
+              (email) =>
+                Boolean(email) &&
+                (!disableCustomerEmails || !customerEmailSet.has(email)),
+            ),
         ),
       );
 
@@ -233,19 +251,20 @@ class EmailService {
         return null;
       }
 
-      const ccEmails = isInternal
-        ? []
-        : Array.from(
-            new Set(
-              (ticket?.cc_of_ticket || [])
-                .map((cc: any) => cc?.email || cc?.other_emails)
-                .filter(
-                  (e: any): e is string =>
-                    Boolean(e && typeof e === "string") &&
-                    !toEmails.includes(e.trim().toLowerCase()),
-                ),
-            ),
-          );
+      const ccEmails =
+        isInternal || disableCustomerEmails
+          ? []
+          : Array.from(
+              new Set(
+                (ticket?.cc_of_ticket || [])
+                  .map((cc: any) => cc?.email || cc?.other_emails)
+                  .filter(
+                    (e: any): e is string =>
+                      Boolean(e && typeof e === "string") &&
+                      !toEmails.includes(e.trim().toLowerCase()),
+                  ),
+              ),
+            );
 
       // Unique RFC 5322 Message-ID for THIS outgoing email
       const newMessageId = `<ticket-${ticket.id}-comment-${
@@ -646,6 +665,13 @@ class EmailService {
     customerEmail: string | undefined,
   ): Promise<{ messageId: string; threadId: string } | null> {
     try {
+      if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
+        console.log(
+          `🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping ticket creation email for #${ticket?.ticket_number}`,
+        );
+        return null;
+      }
+
       // ✅ Ensure transporter is initialized
       await this.ensureTransporter();
 

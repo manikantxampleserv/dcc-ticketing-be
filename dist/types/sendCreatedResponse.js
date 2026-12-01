@@ -164,6 +164,10 @@ function warmMailerCache() {
 // };
 const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function* ({ ticketId, requesterEmail, ticketNumber, requesterName, subject, originalMessageId, cc, }) {
     try {
+        if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
+            console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping auto-reply for #${ticketNumber}`);
+            return null;
+        }
         if (!requesterEmail)
             return null;
         const { transporter, fromEmail, fromName, autoReplyMessage } = yield getMailer();

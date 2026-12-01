@@ -148,8 +148,18 @@ class EmailService {
         return __awaiter(this, void 0, void 0, function* () {
             var _a, _b;
             try {
-                yield this.ensureTransporter();
                 const isSeparatedEmail = typeof comment === "string";
+                const isInternal = isSeparatedEmail
+                    ? true
+                    : (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === true ||
+                        (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === "true" ||
+                        ((comment === null || comment === void 0 ? void 0 : comment.mailInternal) === undefined && (comment === null || comment === void 0 ? void 0 : comment.is_internal) === true);
+                const disableCustomerEmails = process.env.DISABLE_CUSTOMER_EMAILS === "true";
+                if (disableCustomerEmails && !isInternal) {
+                    console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping customer reply email for ticket #${ticket.ticket_number}`);
+                    return null;
+                }
+                yield this.ensureTransporter();
                 if (!this.transporter) {
                     throw new Error("Email transporter not available");
                 }
@@ -177,22 +187,19 @@ class EmailService {
                     : (comment === null || comment === void 0 ? void 0 : comment.users)
                         ? `${comment.users.first_name || ""} ${comment.users.last_name || ""}`.trim()
                         : "Support Team";
-                const isInternal = isSeparatedEmail
-                    ? true
-                    : (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === true ||
-                        (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === "true" ||
-                        ((comment === null || comment === void 0 ? void 0 : comment.mailInternal) === undefined && (comment === null || comment === void 0 ? void 0 : comment.is_internal) === true);
+                const customerEmailSet = new Set(customerEmails.map((e) => e.trim().toLowerCase()).filter(Boolean));
                 const rawToEmails = isInternal
                     ? [assignedEmail, ...(additionalEmails || [])]
                     : [...customerEmails, assignedEmail, ...(additionalEmails || [])];
                 const toEmails = Array.from(new Set(rawToEmails
                     .map((e) => (typeof e === "string" ? e.trim().toLowerCase() : ""))
-                    .filter(Boolean)));
+                    .filter((email) => Boolean(email) &&
+                    (!disableCustomerEmails || !customerEmailSet.has(email)))));
                 if (toEmails.length === 0) {
                     console.warn(`⚠️ Skipping email for ticket #${ticket.ticket_number}: no valid recipients`);
                     return null;
                 }
-                const ccEmails = isInternal
+                const ccEmails = isInternal || disableCustomerEmails
                     ? []
                     : Array.from(new Set(((ticket === null || ticket === void 0 ? void 0 : ticket.cc_of_ticket) || [])
                         .map((cc) => (cc === null || cc === void 0 ? void 0 : cc.email) || (cc === null || cc === void 0 ? void 0 : cc.other_emails))
@@ -526,6 +533,10 @@ class EmailService {
         return __awaiter(this, void 0, void 0, function* () {
             var _a;
             try {
+                if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
+                    console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping ticket creation email for #${ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number}`);
+                    return null;
+                }
                 // ✅ Ensure transporter is initialized
                 yield this.ensureTransporter();
                 // ✅ Transporter is guaranteed to be non-null here due to ensureTransporter
