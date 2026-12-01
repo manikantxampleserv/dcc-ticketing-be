@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sendTicketCreatedEmail = void 0;
+exports.warmMailerCache = warmMailerCache;
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const client_1 = require("@prisma/client");
 const prisma = new client_1.PrismaClient();
@@ -73,6 +74,19 @@ function getMailer() {
             fromName,
             autoReplyMessage: cachedConfig.autoReplyMessage,
         };
+    });
+}
+function warmMailerCache() {
+    return __awaiter(this, void 0, void 0, function* () {
+        try {
+            const { transporter } = yield getMailer();
+            transporter.verify().catch((err) => {
+                console.warn("⚠️ SMTP mailer pre-warm verify warning:", (err === null || err === void 0 ? void 0 : err.message) || err);
+            });
+        }
+        catch (error) {
+            console.warn("⚠️ Could not pre-warm SMTP mailer cache:", (error === null || error === void 0 ? void 0 : error.message) || error);
+        }
     });
 }
 // // mailer/sendSatisfactionEmail.ts

@@ -77,6 +77,17 @@ async function getMailer(): Promise<{
     autoReplyMessage: cachedConfig.autoReplyMessage,
   };
 }
+
+export async function warmMailerCache(): Promise<void> {
+  try {
+    const { transporter } = await getMailer();
+    transporter.verify().catch((err) => {
+      console.warn("⚠️ SMTP mailer pre-warm verify warning:", err?.message || err);
+    });
+  } catch (error: any) {
+    console.warn("⚠️ Could not pre-warm SMTP mailer cache:", error?.message || error);
+  }
+}
 // // mailer/sendSatisfactionEmail.ts
 // import jwt from "jsonwebtoken";
 

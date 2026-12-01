@@ -2773,7 +2773,15 @@ export const ticketController = {
         new_comment_text = result.html;
       }
       let additionalEmails: any[] = [];
-      const new_is_internal = is_internal == "true" ? true : false;
+      const new_is_internal =
+        is_internal === true ||
+        String(is_internal).toLowerCase() === "true";
+      const resolvedCommentType =
+        typeof comment_type === "string" && comment_type.trim()
+          ? comment_type.trim()
+          : new_is_internal
+            ? "internal"
+            : "public";
 
       let validatedMentionedUsers: number[] = [];
       const mentionedUser = mentioned_users && JSON.parse(mentioned_users);
@@ -2812,7 +2820,7 @@ export const ticketController = {
           ticket_id: Number(ticket_id),
           user_id: user_id ? Number(user_id) : undefined,
           comment_text: new_comment_text,
-          comment_type,
+          comment_type: resolvedCommentType,
           is_internal: new_is_internal,
           mentioned_users:
             validatedMentionedUsers.length > 0
@@ -2843,7 +2851,7 @@ export const ticketController = {
             {
               ...comment,
               imageUrls,
-              mailInternal: is_internal,
+              mailInternal: new_is_internal,
             },
             additionalEmails,
           ).catch(console.error);

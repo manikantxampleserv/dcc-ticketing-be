@@ -111,14 +111,24 @@ class SimpleEmailTicketSystem {
                 const imapPort = configuredPort === 993 || configuredPort === 143
                     ? configuredPort
                     : parseInt(process.env.IMAP_PORT || "993", 10);
+                const configuredHost = emailConfiguration.smtp_server || process.env.SMTP_HOST || "";
+                const imapHost = process.env.IMAP_HOST ||
+                    (configuredHost.toLowerCase() === "smtp.gmail.com"
+                        ? "imap.gmail.com"
+                        : configuredHost);
                 return {
                     user: emailConfiguration.username || process.env.SMTP_USERNAME || "",
                     password: emailConfiguration.password || process.env.SMTP_PASSWORD || "",
-                    host: emailConfiguration.smtp_server || process.env.SMTP_HOST || "",
+                    host: imapHost,
                     port: imapPort,
-                    connTimeout: 60000,
-                    authTimeout: 30000,
+                    connTimeout: 30000,
+                    authTimeout: 20000,
                     tls: imapPort === 993,
+                    keepalive: {
+                        interval: 10000,
+                        idleInterval: 120000,
+                        forceNoop: false,
+                    },
                     tlsOptions: Object.assign({ rejectUnauthorized: false }, (process.env.IMAP_DEBUG === "true" ? { debug: console.log } : {})),
                 };
             }
@@ -133,7 +143,13 @@ class SimpleEmailTicketSystem {
             this.emailConfig = yield this.loadEmailConfiguration();
             if (this.imap) {
                 this.imap.removeAllListeners();
-                this.imap.destroy();
+                this.imap.on("error", () => { });
+                try {
+                    this.imap.destroy();
+                }
+                catch (destroyErr) {
+                    console.warn("⚠️ Error destroying previous IMAP connection:", destroyErr);
+                }
             }
             this.imap = new imap_1.default(this.emailConfig);
         });
@@ -145,8 +161,12 @@ class SimpleEmailTicketSystem {
                 clearTimeout(this.reconnectTimeout);
                 this.reconnectTimeout = null;
             }
-            yield this.loadStartCutoff();
-            yield this.loadLastUid();
+            this.loadStartCutoff();
+            yield Promise.all([
+                this.loadLastUid(),
+                this.getDefaultSlaConfigId().catch((err) => console.warn("⚠️ SLA cache pre-warm warning:", err)),
+                (0, sendCreatedResponse_1.warmMailerCache)(),
+            ]);
             yield this.initializeConnection();
             return new Promise((resolve, reject) => {
                 if (!this.imap) {
@@ -155,13 +175,16 @@ class SimpleEmailTicketSystem {
                 }
                 let settled = false;
                 this.imap.once("ready", () => {
-                    console.log("✅ Connected to email server");
+                    var _a, _b;
+                    console.log(`✅ Connected to email server (${(_a = this.emailConfig) === null || _a === void 0 ? void 0 : _a.host}:${(_b = this.emailConfig) === null || _b === void 0 ? void 0 : _b.port})`);
                     this.openInbox()
-                        .then(() => {
+                        .then((boxInfo) => {
                         this.setupEmailListeners();
-                        console.log("🔍 Checking for emails on startup...");
-                        this.fetchNewEmails().catch((err) => console.error("❌ Startup fetch error:", err));
-                        this.startPolling(30000);
+                        if (boxInfo.uidnext - 1 > this.lastUid) {
+                            console.log("🔍 Checking for new emails on startup...");
+                            this.fetchNewEmails(boxInfo).catch((err) => console.error("❌ Startup fetch error:", err));
+                        }
+                        this.startPolling(15000);
                         if (!settled) {
                             settled = true;
                             resolve();
@@ -174,7 +197,7 @@ class SimpleEmailTicketSystem {
                         }
                     });
                 });
-                this.imap.once("error", (err) => {
+                this.imap.on("error", (err) => {
                     console.error("❌ IMAP connection error:", err);
                     this.stopPolling();
                     if (!settled) {
@@ -325,7 +348,7 @@ class SimpleEmailTicketSystem {
                     console.log(`📬 Inbox opened: total=${box.messages.total} unseen=${box.messages.unseen || 0} uidnext=${box.uidnext} uidvalidity=${box.uidvalidity}`);
                     if (((_a = this.imap) === null || _a === void 0 ? void 0 : _a.serverSupports) && this.imap.serverSupports("IDLE")) {
                         this.isIdleSupported = true;
-                        console.log("✅ IMAP IDLE is supported (using polling method)");
+                        console.log("✅ IMAP IDLE active (with 15s fallback polling)");
                     }
                     else {
                         console.log("⚠️ IMAP IDLE not supported, using polling only");
@@ -347,7 +370,7 @@ class SimpleEmailTicketSystem {
                         yield this.saveLastUid(initialUid, boxUidValidity || undefined);
                         console.log(`📝 Initial lastUid set to ${this.lastUid} (skipping historical emails)`);
                     }
-                    resolve();
+                    resolve({ uidnext: box.uidnext, uidvalidity: boxUidValidity });
                 }
                 catch (boxErr) {
                     reject(boxErr);
@@ -372,19 +395,17 @@ class SimpleEmailTicketSystem {
                 else {
                     this.pendingFetch = true;
                 }
-            }, 150);
+            }, 10);
         });
-        console.log("✅ Email listeners configured with debouncing");
+        console.log("✅ Email listeners configured with fast 10ms debouncing");
     }
-    startPolling(intervalMs = 30000) {
+    startPolling(intervalMs = 15000) {
         this.stopPolling();
-        console.log(`🔄 Starting polling every ${intervalMs / 1000} seconds...`);
+        console.log(`🔄 Starting fallback polling every ${intervalMs / 1000} seconds...`);
         this.pollingInterval = setInterval(() => {
+            // Skip periodic poll if a push/poll fetch is already running (avoid redundant pending fetches)
             if (!this.isFetching) {
                 this.fetchNewEmails().catch((err) => console.error("❌ Polling fetch error:", err));
-            }
-            else {
-                this.pendingFetch = true;
             }
         }, intervalMs);
     }
@@ -399,7 +420,7 @@ class SimpleEmailTicketSystem {
             this.mailEventTimeout = null;
         }
     }
-    fetchNewEmails() {
+    fetchNewEmails(prefetchedBox) {
         return __awaiter(this, void 0, void 0, function* () {
             if (!this.imap || this.isStopped)
                 return;
@@ -410,34 +431,21 @@ class SimpleEmailTicketSystem {
             this.isFetching = true;
             try {
                 yield new Promise((resolve, reject) => {
-                    if (!this.imap) {
-                        this.isFetching = false;
-                        reject(new Error("IMAP not initialized"));
-                        return;
-                    }
-                    this.imap.openBox("INBOX", true, (err, box) => __awaiter(this, void 0, void 0, function* () {
-                        if (err) {
-                            console.error("❌ Error opening mailbox:", err);
-                            this.isFetching = false;
-                            return reject(err);
-                        }
+                    const handleBox = (boxUidNext, boxUidValidity) => __awaiter(this, void 0, void 0, function* () {
                         try {
-                            const boxUidValidity = Number(box.uidvalidity) || 0;
                             if (this.uidValidity > 0 && boxUidValidity !== this.uidValidity) {
                                 const skipBacklog = process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
-                                const resetUid = skipBacklog ? Math.max(0, box.uidnext - 1) : 0;
+                                const resetUid = skipBacklog ? Math.max(0, boxUidNext - 1) : 0;
                                 console.warn(`⚠️ IMAP UIDVALIDITY changed (${this.uidValidity} -> ${boxUidValidity}). Setting lastUid to ${resetUid}.`);
                                 yield this.saveLastUid(resetUid, boxUidValidity);
                             }
-                            const currentUidNext = box.uidnext - 1;
+                            const currentUidNext = boxUidNext - 1;
                             if (currentUidNext <= this.lastUid) {
-                                this.isFetching = false;
                                 resolve();
                                 return;
                             }
                             const uidRange = `${this.lastUid + 1}:${currentUidNext}`;
                             if (!this.imap) {
-                                this.isFetching = false;
                                 reject(new Error("IMAP disconnected"));
                                 return;
                             }
@@ -446,17 +454,17 @@ class SimpleEmailTicketSystem {
                             });
                             const messagePromises = [];
                             fetcher.on("message", (msg, seqno) => {
-                                messagePromises.push(emailBatchLimit(() => this.processEmailMessage(msg, seqno)));
+                                // Synchronously attach IMAP message stream listeners before p-limit schedules async work
+                                const capturePromise = this.captureEmailMessage(msg, seqno);
+                                messagePromises.push(capturePromise.then((captured) => emailBatchLimit(() => this.processCapturedEmail(captured, seqno))));
                             });
                             fetcher.once("error", (fetchErr) => {
                                 console.error("❌ Fetch error:", fetchErr);
-                                this.isFetching = false;
                                 reject(fetchErr);
                             });
                             fetcher.once("end", () => __awaiter(this, void 0, void 0, function* () {
                                 try {
                                     if (messagePromises.length === 0) {
-                                        this.isFetching = false;
                                         resolve();
                                         return;
                                     }
@@ -486,20 +494,36 @@ class SimpleEmailTicketSystem {
                                     console.error("❌ Error finalizing email batch:", endErr);
                                 }
                                 finally {
-                                    this.isFetching = false;
                                     resolve();
                                 }
                             }));
                         }
                         catch (innerErr) {
-                            this.isFetching = false;
                             reject(innerErr);
                         }
-                    }));
+                    });
+                    if (prefetchedBox) {
+                        void handleBox(prefetchedBox.uidnext, prefetchedBox.uidvalidity);
+                        return;
+                    }
+                    if (!this.imap) {
+                        reject(new Error("IMAP not initialized"));
+                        return;
+                    }
+                    this.imap.openBox("INBOX", true, (err, box) => {
+                        if (err) {
+                            console.error("❌ Error opening mailbox:", err);
+                            reject(err);
+                            return;
+                        }
+                        void handleBox(box.uidnext, Number(box.uidvalidity) || 0);
+                    });
                 });
             }
             catch (error) {
                 console.error("❌ Error in fetchNewEmails:", error);
+            }
+            finally {
                 this.isFetching = false;
             }
             if (this.pendingFetch && !this.isStopped) {
@@ -509,56 +533,89 @@ class SimpleEmailTicketSystem {
             }
         });
     }
-    processEmailMessage(msg, seqno) {
-        return __awaiter(this, void 0, void 0, function* () {
-            return new Promise((resolve) => {
-                let emailBuffer = "";
-                let messageUid = null;
-                let imapInternalDate = undefined;
-                let hasBody = false;
-                msg.once("attributes", (attrs) => {
-                    if (attrs === null || attrs === void 0 ? void 0 : attrs.uid) {
-                        messageUid = Number(attrs.uid);
-                    }
-                    if (attrs === null || attrs === void 0 ? void 0 : attrs.date) {
-                        imapInternalDate = new Date(attrs.date);
-                    }
-                });
-                msg.on("body", (stream) => {
-                    hasBody = true;
-                    stream.on("data", (chunk) => {
-                        emailBuffer += chunk.toString("utf8");
+    captureEmailMessage(msg, seqno) {
+        return new Promise((resolve) => {
+            const chunks = [];
+            let messageUid = null;
+            let imapInternalDate = undefined;
+            let hasBody = false;
+            let bodyEnded = false;
+            let msgEnded = false;
+            let settled = false;
+            const tryResolve = (err) => {
+                if (settled)
+                    return;
+                if (err) {
+                    settled = true;
+                    resolve({
+                        uid: messageUid,
+                        internalDate: imapInternalDate,
+                        rawBuffer: null,
+                        error: err,
                     });
-                    stream.once("end", () => __awaiter(this, void 0, void 0, function* () {
-                        try {
-                            if (imapInternalDate && this.isBeforeStartCutoff(imapInternalDate)) {
-                                console.log(`⏭️ Skipping back email #${seqno} (UID: ${messageUid}, date: ${imapInternalDate.toISOString()})`);
-                                resolve({ uid: messageUid, ok: true });
-                                return;
-                            }
-                            const parsedEmail = (yield (0, mailparser_1.simpleParser)(emailBuffer));
-                            if (imapInternalDate) {
-                                parsedEmail.internalDate = imapInternalDate;
-                            }
-                            yield this.handleParsedEmail(parsedEmail);
-                            resolve({ uid: messageUid, ok: true });
-                        }
-                        catch (error) {
-                            console.error(`❌ Error processing email #${seqno} (UID: ${messageUid}):`, error);
-                            resolve({ uid: messageUid, ok: false });
-                        }
-                    }));
+                    return;
+                }
+                if (msgEnded && (!hasBody || bodyEnded)) {
+                    settled = true;
+                    resolve({
+                        uid: messageUid,
+                        internalDate: imapInternalDate,
+                        rawBuffer: hasBody ? Buffer.concat(chunks) : null,
+                    });
+                }
+            };
+            msg.once("attributes", (attrs) => {
+                if (attrs === null || attrs === void 0 ? void 0 : attrs.uid) {
+                    messageUid = Number(attrs.uid);
+                }
+                if (attrs === null || attrs === void 0 ? void 0 : attrs.date) {
+                    imapInternalDate = new Date(attrs.date);
+                }
+            });
+            msg.on("body", (stream) => {
+                hasBody = true;
+                stream.on("data", (chunk) => {
+                    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
                 });
-                msg.once("error", (err) => {
-                    console.error(`❌ Message stream error #${seqno} (UID: ${messageUid}):`, err);
-                    resolve({ uid: messageUid, ok: false });
-                });
-                msg.once("end", () => {
-                    if (!hasBody) {
-                        resolve({ uid: messageUid, ok: true });
-                    }
+                stream.once("error", (streamErr) => tryResolve(streamErr));
+                stream.once("end", () => {
+                    bodyEnded = true;
+                    tryResolve();
                 });
             });
+            msg.once("error", (err) => {
+                console.error(`❌ Message stream error #${seqno} (UID: ${messageUid}):`, err);
+                tryResolve(err);
+            });
+            msg.once("end", () => {
+                msgEnded = true;
+                tryResolve();
+            });
+        });
+    }
+    processCapturedEmail(captured, seqno) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const { uid: messageUid, internalDate: imapInternalDate, rawBuffer, error } = captured;
+            if (error || !rawBuffer || rawBuffer.length === 0) {
+                console.error(`❌ Incomplete email payload for #${seqno} (UID: ${messageUid}) — will retry`, error || "empty body");
+                return { uid: messageUid, ok: false };
+            }
+            try {
+                if (imapInternalDate && this.isBeforeStartCutoff(imapInternalDate)) {
+                    console.log(`⏭️ Skipping back email #${seqno} (UID: ${messageUid}, date: ${imapInternalDate.toISOString()})`);
+                    return { uid: messageUid, ok: true };
+                }
+                const parsedEmail = (yield (0, mailparser_1.simpleParser)(rawBuffer));
+                if (imapInternalDate) {
+                    parsedEmail.internalDate = imapInternalDate;
+                }
+                yield this.handleParsedEmail(parsedEmail);
+                return { uid: messageUid, ok: true };
+            }
+            catch (err) {
+                console.error(`❌ Error processing email #${seqno} (UID: ${messageUid}):`, err);
+                return { uid: messageUid, ok: false };
+            }
         });
     }
     isDuplicateMessageId(messageId) {
@@ -611,13 +668,8 @@ class SimpleEmailTicketSystem {
     }
     handleParsedEmail(email) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f, _g, _h;
+            var _a, _b, _c, _d, _e, _f, _g, _h, _j;
             try {
-                const messageId = email.messageId;
-                if (yield this.isDuplicateMessageId(messageId)) {
-                    console.log(`⏭️ Skipping duplicate email with Message-ID: ${messageId}`);
-                    return;
-                }
                 const effectiveEmailDate = email.internalDate || email.date;
                 if (this.isBeforeStartCutoff(effectiveEmailDate)) {
                     console.log(`⏭️ Skipping historical email before ${(_a = this.startFromDate) === null || _a === void 0 ? void 0 : _a.toISOString()} (received: ${effectiveEmailDate === null || effectiveEmailDate === void 0 ? void 0 : effectiveEmailDate.toISOString()})`);
@@ -636,6 +688,7 @@ class SimpleEmailTicketSystem {
                     console.log(`⏭️ Skipping email from non-whitelisted sender: ${senderEmail}`);
                     return;
                 }
+                const messageId = email.messageId;
                 const senderName = ((_h = (_g = (_f = email.from) === null || _f === void 0 ? void 0 : _f.value) === null || _g === void 0 ? void 0 : _g[0]) === null || _h === void 0 ? void 0 : _h.name) ||
                     senderEmail.split("@")[0] ||
                     "Unknown Sender";
@@ -653,31 +706,45 @@ class SimpleEmailTicketSystem {
                     ...referencesList,
                 ].filter((id) => Boolean(id));
                 const threadId = referencesList[0] || email.inReplyTo || messageId;
-                const tempRef = (0, GenerateTicket_1.generateTicketNumber)(Date.now());
-                // Run DB thread lookup, base64 inline uploads, and attachment uploads in parallel
-                const [existingTicket, base64Result, attachmentResult] = yield Promise.all([
+                // Batch duplicate check, existing ticket lookup, and customer lookup in one DB roundtrip
+                const [isDuplicate, existingTicket, customer] = yield Promise.all([
+                    this.isDuplicateMessageId(messageId),
                     this.findExistingTicket(candidateThreadIds, subject),
-                    body.includes("data:image")
-                        ? (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(body, tempRef)
-                        : Promise.resolve(null),
-                    this.processEmailAttachments(email),
+                    this.findCustomer(senderEmail),
                 ]);
-                if (base64Result) {
-                    body = base64Result.html;
+                if (isDuplicate) {
+                    console.log(`⏭️ Skipping duplicate email with Message-ID: ${messageId}`);
+                    return;
                 }
-                const { attachments, cidUrlMap } = attachmentResult;
-                console.log(`📎 Found ${attachments.length} attachment(s)`);
-                // Replace cid: inline image references with uploaded Backblaze URLs
-                for (const [cid, url] of Object.entries(cidUrlMap)) {
-                    const escapedCid = cid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                    body = body.replace(new RegExp(`cid:${escapedCid}`, "gi"), url);
+                const hasBase64Images = body.includes("data:image");
+                const hasRawAttachments = Boolean((_j = email.attachments) === null || _j === void 0 ? void 0 : _j.length);
+                let attachments = [];
+                if (hasBase64Images || hasRawAttachments) {
+                    const tempRef = (0, GenerateTicket_1.generateTicketNumber)(Date.now());
+                    const [base64Result, attachmentResult] = yield Promise.all([
+                        hasBase64Images
+                            ? (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(body, tempRef)
+                            : Promise.resolve(null),
+                        hasRawAttachments
+                            ? this.processEmailAttachments(email)
+                            : Promise.resolve({ attachments: [], cidUrlMap: {} }),
+                    ]);
+                    if (base64Result) {
+                        body = base64Result.html;
+                    }
+                    attachments = attachmentResult.attachments;
+                    console.log(`📎 Found ${attachments.length} attachment(s)`);
+                    // Replace cid: inline image references with uploaded Backblaze URLs
+                    for (const [cid, url] of Object.entries(attachmentResult.cidUrlMap)) {
+                        const escapedCid = cid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                        body = body.replace(new RegExp(`cid:${escapedCid}`, "gi"), url);
+                    }
                 }
                 if (existingTicket) {
                     console.log(`✅ Adding reply to existing ticket #${existingTicket.ticket_number}`);
                     yield this.createCommentFromEmail(existingTicket, senderEmail, body, bodyText, messageId, attachments);
                     return;
                 }
-                const customer = yield this.findCustomer(senderEmail);
                 const ticket = yield this.createTicket(customer, subject, body, bodyText, senderEmail, messageId, threadId || "", email, senderName, attachments);
                 console.log(`🎫 Ticket created: #${ticket.ticket_number} for ${customer
                     ? `${customer.first_name} ${customer.last_name}`
@@ -909,39 +976,46 @@ class SimpleEmailTicketSystem {
                     attachment_urls,
                 },
             });
-            const updatedTicket = yield prisma.tickets.update({
-                where: { id: createdTicket.id },
-                data: {
-                    ticket_number: (0, GenerateTicket_1.generateTicketNumber)(createdTicket.id),
-                },
-            });
+            const finalTicketNumber = (0, GenerateTicket_1.generateTicketNumber)(createdTicket.id);
+            const ticketCreatedAt = createdTicket.created_at || new Date();
             const postCreateTasks = [
-                (0, ticketController_controller_1.generateSLAHistory)(updatedTicket.id, slaPriorityId, updatedTicket.created_at || new Date()).catch((slaError) => console.error("Error generating SLA history:", slaError)),
+                prisma.tickets.update({
+                    where: { id: createdTicket.id },
+                    data: {
+                        ticket_number: finalTicketNumber,
+                    },
+                }),
+                (0, ticketController_controller_1.generateSLAHistory)(createdTicket.id, slaPriorityId, ticketCreatedAt).catch((slaError) => console.error("Error generating SLA history:", slaError)),
             ];
+            if ((_b = (_a = fullEmail === null || fullEmail === void 0 ? void 0 : fullEmail.cc) === null || _a === void 0 ? void 0 : _a.value) === null || _b === void 0 ? void 0 : _b.length) {
+                postCreateTasks.push(this.syncTicketCCs(createdTicket.id, fullEmail.cc.value, senderEmail));
+            }
+            if (attachments && attachments.length > 0) {
+                postCreateTasks.push(this.saveTicketAttachments(createdTicket.id, attachments));
+            }
+            const [updatedTicket] = yield Promise.all(postCreateTasks);
             if (this.autoReplyEnabled) {
-                postCreateTasks.push((0, sendCreatedResponse_1.sendTicketCreatedEmail)({
+                // Dispatch auto-reply SMTP confirmation asynchronously so ticket creation completes immediately
+                void (0, sendCreatedResponse_1.sendTicketCreatedEmail)({
                     ticketId: updatedTicket.id,
                     requesterEmail: (customer === null || customer === void 0 ? void 0 : customer.email) || senderEmail,
                     ticketNumber: updatedTicket.ticket_number,
                     requesterName: senderNames || "",
                     subject: updatedTicket.subject,
                     originalMessageId: emailMessageId,
-                }).then((systemMessageId) => __awaiter(this, void 0, void 0, function* () {
+                })
+                    .then((systemMessageId) => __awaiter(this, void 0, void 0, function* () {
                     if (systemMessageId) {
                         yield prisma.tickets.update({
                             where: { id: updatedTicket.id },
                             data: { email_thread_id: systemMessageId },
                         });
                     }
-                })));
+                }))
+                    .catch((err) => {
+                    console.error("❌ Error sending background auto-reply email:", err);
+                });
             }
-            if ((_b = (_a = fullEmail === null || fullEmail === void 0 ? void 0 : fullEmail.cc) === null || _a === void 0 ? void 0 : _a.value) === null || _b === void 0 ? void 0 : _b.length) {
-                postCreateTasks.push(this.syncTicketCCs(updatedTicket.id, fullEmail.cc.value, senderEmail));
-            }
-            if (attachments && attachments.length > 0) {
-                postCreateTasks.push(this.saveTicketAttachments(updatedTicket.id, attachments));
-            }
-            yield Promise.all(postCreateTasks);
             return updatedTicket;
         });
     }

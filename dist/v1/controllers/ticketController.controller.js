@@ -2393,7 +2393,13 @@ exports.ticketController = {
                     new_comment_text = result.html;
                 }
                 let additionalEmails = [];
-                const new_is_internal = is_internal == "true" ? true : false;
+                const new_is_internal = is_internal === true ||
+                    String(is_internal).toLowerCase() === "true";
+                const resolvedCommentType = typeof comment_type === "string" && comment_type.trim()
+                    ? comment_type.trim()
+                    : new_is_internal
+                        ? "internal"
+                        : "public";
                 let validatedMentionedUsers = [];
                 const mentionedUser = mentioned_users && JSON.parse(mentioned_users);
                 if ((mentionedUser === null || mentionedUser === void 0 ? void 0 : mentionedUser.length) > 0) {
@@ -2426,7 +2432,7 @@ exports.ticketController = {
                         ticket_id: Number(ticket_id),
                         user_id: user_id ? Number(user_id) : undefined,
                         comment_text: new_comment_text,
-                        comment_type,
+                        comment_type: resolvedCommentType,
                         is_internal: new_is_internal,
                         mentioned_users: validatedMentionedUsers.length > 0
                             ? JSON.stringify(validatedMentionedUsers)
@@ -2450,7 +2456,7 @@ exports.ticketController = {
                     var _a, _b;
                     try {
                         // 📧 Email (async)
-                        sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(ticket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: is_internal }), additionalEmails).catch(console.error);
+                        sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(ticket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: new_is_internal }), additionalEmails).catch(console.error);
                         // ⏱ SLA & ticket update (async)
                         // const countComment = await prisma.ticket_comments.count()
                         // After successfully creating the comment and before ticket update
