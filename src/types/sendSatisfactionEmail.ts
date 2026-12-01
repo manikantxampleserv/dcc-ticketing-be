@@ -1,6 +1,7 @@
 // mailer/sendSatisfactionEmail.ts
 import jwt from "jsonwebtoken";
 import nodemailer from "nodemailer";
+import { isEmailAllowed } from "../utils/emailWhitelist";
 
 const JWT_SECRET = process.env.JWT_SECRET as string;
 const BASE_URL =
@@ -37,6 +38,13 @@ export const sendSatisfactionEmail = async ({
   if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
     console.log(
       `🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping satisfaction email for #${ticketNumber}`,
+    );
+    return;
+  }
+
+  if (!requesterEmail || !isEmailAllowed(requesterEmail)) {
+    console.log(
+      `⏭️ Skipping satisfaction email for #${ticketNumber}: ${requesterEmail || "missing"} is not in ALLOWED_TICKET_EMAILS`,
     );
     return;
   }
@@ -79,9 +87,17 @@ export const sendSatisfactionEmail = async ({
     <p style="font-size:12px;color:#666">This is a one-click link to record your response.</p>
   `;
 
+  const fromAddress =
+    process.env.MAIL_FROM ||
+    (process.env.SMTP_USERNAME
+      ? `"Doubleclick Consulting Limited" <${process.env.SMTP_USERNAME}>`
+      : undefined);
+
   await transporter.sendMail({
-    to: `Doubleclick Consulting Limited <${requesterEmail}>`,
-    from: process.env.MAIL_FROM,
+    to: requesterName
+      ? `"${requesterName.replace(/"/g, "")}" <${requesterEmail}>`
+      : requesterEmail,
+    from: fromAddress,
     // cc: ["shreyansh.tripathi@ampleserv.com", "anil.kumar@ampleserv.com"],
     subject: `Ticket #${ticketNumber} resolved — quick feedback`,
     html,

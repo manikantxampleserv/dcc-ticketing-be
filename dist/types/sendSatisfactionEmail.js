@@ -16,6 +16,7 @@ exports.sendSatisfactionEmail = void 0;
 // mailer/sendSatisfactionEmail.ts
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const nodemailer_1 = __importDefault(require("nodemailer"));
+const emailWhitelist_1 = require("../utils/emailWhitelist");
 const JWT_SECRET = process.env.JWT_SECRET;
 const BASE_URL = process.env.PUBLIC_BASE_URL ||
     "https://ticketing_app_api.dcctz.com/api/v1";
@@ -27,6 +28,10 @@ function signFeedbackToken({ ticketId, email, }) {
 const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* ({ body = "", ticketId, ticketNumber, requesterEmail, requesterName, }) {
     if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
         console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping satisfaction email for #${ticketNumber}`);
+        return;
+    }
+    if (!requesterEmail || !(0, emailWhitelist_1.isEmailAllowed)(requesterEmail)) {
+        console.log(`⏭️ Skipping satisfaction email for #${ticketNumber}: ${requesterEmail || "missing"} is not in ALLOWED_TICKET_EMAILS`);
         return;
     }
     const token = signFeedbackToken({ ticketId, email: requesterEmail });
@@ -60,9 +65,15 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
     </p>
     <p style="font-size:12px;color:#666">This is a one-click link to record your response.</p>
   `;
+    const fromAddress = process.env.MAIL_FROM ||
+        (process.env.SMTP_USERNAME
+            ? `"Doubleclick Consulting Limited" <${process.env.SMTP_USERNAME}>`
+            : undefined);
     yield transporter.sendMail({
-        to: `Doubleclick Consulting Limited <${requesterEmail}>`,
-        from: process.env.MAIL_FROM,
+        to: requesterName
+            ? `"${requesterName.replace(/"/g, "")}" <${requesterEmail}>`
+            : requesterEmail,
+        from: fromAddress,
         // cc: ["shreyansh.tripathi@ampleserv.com", "anil.kumar@ampleserv.com"],
         subject: `Ticket #${ticketNumber} resolved — quick feedback`,
         html,

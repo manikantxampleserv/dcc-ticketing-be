@@ -1,6 +1,10 @@
 // Email service for sending comments
 import { PrismaClient } from "@prisma/client";
 import nodemailer from "nodemailer";
+import {
+  filterAllowedEmails,
+  normalizeUniqueEmails,
+} from "../utils/emailWhitelist";
 const prisma = new PrismaClient();
 
 interface EmailConfigurationRecord {
@@ -49,26 +53,28 @@ class EmailService {
       const smtpPort =
         configuredPort && configuredPort !== 993 && configuredPort !== 143
           ? configuredPort
-          : 587;
+          : isGmailService
+            ? 465
+            : 587;
 
       if (isGmailService) {
-        // ✅ Gmail-specific configuration - FIXED: createTransport
+        // ✅ Gmail-specific configuration - use direct SSL 465 when available for faster handshake
         this.transporter = nodemailer.createTransport({
-          service: "gmail",
-          host: emailConfiguration.smtp_server || process.env.MAIL_HOST,
+          host: emailConfiguration.smtp_server || process.env.MAIL_HOST || "smtp.gmail.com",
           port: smtpPort,
+          secure: smtpPort === 465,
           auth: {
             user: emailConfiguration.username! || process.env.SMTP_USERNAME,
             pass: emailConfiguration.password! || process.env.SMTP_PASSWORD,
           },
           pool: true,
           maxConnections: 5,
-          maxMessages: 100,
+          maxMessages: Infinity,
           rateDelta: 20000,
           rateLimit: 10,
           socketTimeout: 60000,
-          connectionTimeout: 60000,
-          greetingTimeout: 30000,
+          connectionTimeout: 15000,
+          greetingTimeout: 10000,
           tls: {
             rejectUnauthorized: false,
             minVersion: "TLSv1.2",
@@ -92,18 +98,16 @@ class EmailService {
           },
           pool: true,
           maxConnections: 5,
-          maxMessages: 100,
+          maxMessages: Infinity,
           socketTimeout: 60000,
-          connectionTimeout: 60000,
-          greetingTimeout: 30000,
+          connectionTimeout: 15000,
+          greetingTimeout: 10000,
         });
       }
 
-      // ✅ Test the connection with null check
       if (this.transporter) {
-        await this.transporter.verify();
         console.log(
-          `✅ Email transporter initialized successfully for logInst: ${this.logInst}`,
+          `✅ Email transporter initialized successfully for logInst: ${this.logInst} (port ${smtpPort})`,
         );
       }
     } catch (error) {
@@ -166,6 +170,26 @@ class EmailService {
     }
   }
 
+  private partitionTicketCCs(ccList: any[] = []): {
+    userCcEmails: string[];
+    externalCcEmails: string[];
+  } {
+    const userEmails: Array<string | null | undefined> = [];
+    const externalEmails: Array<string | null | undefined> = [];
+
+    for (const cc of ccList) {
+      const userEmail = cc?.email || cc?.user_of_ticket_cc?.email;
+      const externalEmail = cc?.other_emails || cc?.others_of_ticket_cc;
+      if (userEmail) userEmails.push(userEmail);
+      if (externalEmail) externalEmails.push(externalEmail);
+    }
+
+    return {
+      userCcEmails: normalizeUniqueEmails(userEmails),
+      externalCcEmails: normalizeUniqueEmails(externalEmails),
+    };
+  }
+
   async sendCommentEmailToCustomer(
     ticket: any,
     comment: any,
@@ -182,9 +206,44 @@ class EmailService {
       const disableCustomerEmails =
         process.env.DISABLE_CUSTOMER_EMAILS === "true";
 
-      if (disableCustomerEmails && !isInternal) {
+      const assignedEmail = ticket?.agents_user?.email;
+      const { userCcEmails, externalCcEmails } = this.partitionTicketCCs(
+        ticket?.cc_of_ticket || [],
+      );
+
+      // Users (assigned agent, @mentioned/tagged users, and CC users) always receive email without whitelist restriction
+      const userToEmails = normalizeUniqueEmails([
+        assignedEmail,
+        ...(additionalEmails || []),
+      ]);
+
+      // Customer emails and external CCs apply only on public updates and are bound by ALLOWED_TICKET_EMAILS
+      const includeCustomerRecipients = !isInternal && !disableCustomerEmails;
+      const allowedCustomerEmails = includeCustomerRecipients
+        ? filterAllowedEmails([ticket?.customer_email, ticket?.customers?.email])
+        : [];
+      const allowedExternalCcEmails = includeCustomerRecipients
+        ? filterAllowedEmails(externalCcEmails)
+        : [];
+
+      let toEmails = normalizeUniqueEmails([
+        ...allowedCustomerEmails,
+        ...userToEmails,
+      ]);
+
+      let ccEmails = normalizeUniqueEmails([
+        ...userCcEmails,
+        ...allowedExternalCcEmails,
+      ]).filter((email) => !toEmails.includes(email));
+
+      if (toEmails.length === 0 && ccEmails.length > 0) {
+        toEmails = ccEmails;
+        ccEmails = [];
+      }
+
+      if (toEmails.length === 0) {
         console.log(
-          `🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping customer reply email for ticket #${ticket.ticket_number}`,
+          `⏭️ Skipping email for ticket #${ticket.ticket_number}: no eligible user or allowed customer recipients`,
         );
         return null;
       }
@@ -212,59 +271,11 @@ class EmailService {
             ? `Re: ${cleanSub}`
             : `Re: ${cleanSub} [#${ticket.ticket_number}]`;
 
-      const customerEmails = [
-        ticket.customer_email,
-        ticket.customers?.email,
-      ].filter((e): e is string => Boolean(e && typeof e === "string"));
-
-      const assignedEmail = ticket.agents_user?.email;
       const agentName = comment?.ticket_comment_users
         ? `${comment.ticket_comment_users.first_name || ""} ${comment.ticket_comment_users.last_name || ""}`.trim()
         : comment?.users
           ? `${comment.users.first_name || ""} ${comment.users.last_name || ""}`.trim()
           : "Support Team";
-
-      const customerEmailSet = new Set(
-        customerEmails.map((e) => e.trim().toLowerCase()).filter(Boolean),
-      );
-
-      const rawToEmails = isInternal
-        ? [assignedEmail, ...(additionalEmails || [])]
-        : [...customerEmails, assignedEmail, ...(additionalEmails || [])];
-
-      const toEmails = Array.from(
-        new Set(
-          rawToEmails
-            .map((e) => (typeof e === "string" ? e.trim().toLowerCase() : ""))
-            .filter(
-              (email) =>
-                Boolean(email) &&
-                (!disableCustomerEmails || !customerEmailSet.has(email)),
-            ),
-        ),
-      );
-
-      if (toEmails.length === 0) {
-        console.warn(
-          `⚠️ Skipping email for ticket #${ticket.ticket_number}: no valid recipients`,
-        );
-        return null;
-      }
-
-      const ccEmails =
-        isInternal || disableCustomerEmails
-          ? []
-          : Array.from(
-              new Set(
-                (ticket?.cc_of_ticket || [])
-                  .map((cc: any) => cc?.email || cc?.other_emails)
-                  .filter(
-                    (e: any): e is string =>
-                      Boolean(e && typeof e === "string") &&
-                      !toEmails.includes(e.trim().toLowerCase()),
-                  ),
-              ),
-            );
 
       // Unique RFC 5322 Message-ID for THIS outgoing email
       const newMessageId = `<ticket-${ticket.id}-comment-${
@@ -665,9 +676,37 @@ class EmailService {
     customerEmail: string | undefined,
   ): Promise<{ messageId: string; threadId: string } | null> {
     try {
-      if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
+      const disableCustomerEmails =
+        process.env.DISABLE_CUSTOMER_EMAILS === "true";
+
+      const { userCcEmails, externalCcEmails } = this.partitionTicketCCs(
+        ticket?.cc_of_ticket || [],
+      );
+      const userRecipients = normalizeUniqueEmails([ticket?.agents_user?.email]);
+      const allowedCustomerRecipients = disableCustomerEmails
+        ? []
+        : filterAllowedEmails([customerEmail]);
+      const allowedExternalCcRecipients = disableCustomerEmails
+        ? []
+        : filterAllowedEmails(externalCcEmails);
+
+      let allowedTo = normalizeUniqueEmails([
+        ...userRecipients,
+        ...allowedCustomerRecipients,
+      ]);
+      let allowedCc = normalizeUniqueEmails([
+        ...userCcEmails,
+        ...allowedExternalCcRecipients,
+      ]).filter((email) => !allowedTo.includes(email));
+
+      if (allowedTo.length === 0 && allowedCc.length > 0) {
+        allowedTo = allowedCc;
+        allowedCc = [];
+      }
+
+      if (allowedTo.length === 0) {
         console.log(
-          `🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping ticket creation email for #${ticket?.ticket_number}`,
+          `⏭️ Skipping ticket creation email for #${ticket?.ticket_number}: no eligible user or allowed customer recipients`,
         );
         return null;
       }
@@ -693,7 +732,7 @@ class EmailService {
 
       const mailOptions: any = {
         from: `"Support Team" <${process.env.SMTP_USERNAME}>`,
-        to: [ticket?.agents_user?.email, customerEmail],
+        to: allowedTo,
         subject,
         html: htmlContent,
         messageId: newMessageId,
@@ -705,11 +744,9 @@ class EmailService {
         },
       };
 
-      // If ticket has CC users, include them
-      if (ticket?.cc_of_ticket && ticket.cc_of_ticket.length > 0) {
-        mailOptions.cc = ticket.cc_of_ticket
-          .map((cc: any) => cc.email)
-          .join(",");
+      // If ticket has CC users in ALLOWED_TICKET_EMAILS, include them
+      if (allowedCc.length > 0) {
+        mailOptions.cc = allowedCc;
       }
 
       await this.transporter.sendMail(mailOptions);

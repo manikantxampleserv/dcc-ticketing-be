@@ -15,6 +15,7 @@ import { sendSatisfactionEmail } from "types/sendSatisfactionEmail";
 import notificationService from "../services/notification";
 import { BusinessHoursAwareSLAMonitoringService } from "utils/SLAMonitoringService";
 import { replaceBase64ImagesWithUrls } from "types/emailImageExtractor";
+import { emitTicketCreated, emitTicketUpdated } from "../../utils/realtime";
 
 const prisma = new PrismaClient();
 
@@ -205,38 +206,38 @@ const createSLAHistoryEntries = async (
     businessConfig,
   );
 
-  // Create SLA history entries with consistent naming
-  await prisma.sla_history.createMany({
-    data: [
-      {
-        ticket_id: ticketId,
-        sla_type: "Response", // lowercase for consistency
-        target_time: responseDeadline,
-        status: "Pending", // lowercase for consistency
+  // Create SLA history entries and update ticket deadline concurrently
+  await Promise.all([
+    prisma.sla_history.createMany({
+      data: [
+        {
+          ticket_id: ticketId,
+          sla_type: "Response", // lowercase for consistency
+          target_time: responseDeadline,
+          status: "Pending", // lowercase for consistency
+        },
+        {
+          ticket_id: ticketId,
+          sla_type: "Resolution", // lowercase for consistency
+          target_time: resolutionDeadline,
+          status: "Pending", // lowercase for consistency
+        },
+        // {
+        //   ticket_id: ticketId,
+        //   sla_type: "escalation", // Re-added escalation tracking
+        //   target_time: escalationDeadline,
+        //   status: "pending",
+        // },
+      ],
+    }),
+    prisma.tickets.update({
+      where: { id: ticketId },
+      data: {
+        sla_deadline: resolutionDeadline,
+        sla_status: "Within",
       },
-      {
-        ticket_id: ticketId,
-        sla_type: "Resolution", // lowercase for consistency
-        target_time: resolutionDeadline,
-        status: "Pending", // lowercase for consistency
-      },
-      // {
-      //   ticket_id: ticketId,
-      //   sla_type: "escalation", // Re-added escalation tracking
-      //   target_time: escalationDeadline,
-      //   status: "pending",
-      // },
-    ],
-  });
-
-  // Update main ticket with SLA deadline
-  await prisma.tickets.update({
-    where: { id: ticketId },
-    data: {
-      sla_deadline: resolutionDeadline,
-      sla_status: "Within",
-    },
-  });
+    }),
+  ]);
 
   // console.log(
   //   `✅ Generated business-hours-aware SLA history for ticket ${ticketId}:`,
@@ -250,6 +251,9 @@ const createSLAHistoryEntries = async (
   // );
 };
 
+const slaConfigCache = new Map<number, { data: any; fetchedAt: number }>();
+const SLA_CONFIG_CACHE_TTL_MS = 60 * 1000;
+
 export const generateSLAHistory = async (
   ticketId: number,
   priority: number,
@@ -257,14 +261,27 @@ export const generateSLAHistory = async (
   createdAt: Date,
 ): Promise<void> => {
   try {
+    const priorityId = Number(priority);
+    const now = Date.now();
+    const cached = slaConfigCache.get(priorityId);
+    let slaConfig =
+      cached && now - cached.fetchedAt < SLA_CONFIG_CACHE_TTL_MS
+        ? cached.data
+        : null;
+
     // Get SLA configuration
-    const slaConfig = await prisma.sla_configurations.findFirst({
-      where: {
-        id: Number(priority),
-        // customer_tier: customerTier,
-        // is_active: true,
-      },
-    });
+    if (!slaConfig) {
+      slaConfig = await prisma.sla_configurations.findFirst({
+        where: {
+          id: priorityId,
+          // customer_tier: customerTier,
+          // is_active: true,
+        },
+      });
+      if (slaConfig) {
+        slaConfigCache.set(priorityId, { data: slaConfig, fetchedAt: now });
+      }
+    }
 
     // if (!slaConfig) {
     //   // Create default configuration if none exists
@@ -341,7 +358,7 @@ export const ticketController = {
       }
       const attachment_urls = avatarUrl ? JSON.stringify([avatarUrl]) : "";
 
-      const tickets = await prisma.tickets.create({
+      const createdTicket = await prisma.tickets.create({
         data: {
           ticket_number,
           customer_id,
@@ -369,61 +386,41 @@ export const ticketController = {
           merged_into_ticket_id,
           support_level_id,
         },
-        include: {
-          users: true,
-          other_tickets: true,
-          customers: true,
-          tickets: true,
-          categories: true,
-          agents_user: true,
-          sla_priority: true,
+        select: {
+          id: true,
+          created_at: true,
         },
       });
-      const ticket = await prisma.tickets.update({
-        where: { id: tickets.id },
-        data: {
-          ticket_number: generateTicketNumber(tickets.id),
-        },
-        include: {
-          users: true,
-          other_tickets: true,
-          customers: {
-            include: {
-              companies: true,
-            },
+
+      const [ticket] = await Promise.all([
+        prisma.tickets.update({
+          where: { id: createdTicket.id },
+          data: {
+            ticket_number: generateTicketNumber(createdTicket.id),
           },
-          tickets: true,
-          categories: true,
-          agents_user: true,
-          sla_priority: true,
-          ticket_sla_history: true,
-          //   sla_history: {
-          //     orderBy: { created_at: "desc" },
-          //   },
-        },
-      });
-      // await notificationService.notify(
-      //   "new_ticket",
-      //   [Number(assigned_agent_id)],
-      //   {
-      //     ticketId: ticket.id,
-      //     ticketNumber: ticket.ticket_number,
-      //     subject: ticket.subject,
-      //     priority: "Medium",
-      //     customerName:
-      //       ticket.customer_name ||
-      //       ticket?.customers?.first_name + " " + ticket?.customers?.last_name,
-      //   }
-      // );
-      try {
-        await generateSLAHistory(
-          ticket.id,
+          include: {
+            users: true,
+            other_tickets: true,
+            customers: {
+              include: {
+                companies: true,
+              },
+            },
+            tickets: true,
+            categories: true,
+            agents_user: true,
+            sla_priority: true,
+            ticket_sla_history: true,
+          },
+        }),
+        generateSLAHistory(
+          createdTicket.id,
           priority,
-          ticket.created_at || new Date(),
-        );
-      } catch (slaError) {
-        console.error("Error generating SLA history:", slaError);
-      }
+          createdTicket.created_at || new Date(),
+        ).catch((slaError) => {
+          console.error("Error generating SLA history:", slaError);
+        }),
+      ]);
 
       // const emailIds = await EmailService.sendTicketCreationEmailToCustomer(
       //   ticket,
@@ -458,6 +455,7 @@ export const ticketController = {
         serializeTicket(ticket, true),
         201,
       );
+      emitTicketCreated(ticket);
     } catch (error: any) {
       console.error(error);
       res.error(error.message);
@@ -812,20 +810,22 @@ export const ticketController = {
             },
           }),
         ]);
-        // await sendSatisfactionEmail({
-        //   body: "Resolved",
-        //   ticketId: updatedTicket.id,
-        //   requesterEmail:
-        //     // updatedTicket?.customer_email ||
-        //     updatedTicket?.customers?.email || "",
-        //   ticketNumber: updatedTicket.ticket_number,
-        //   requesterName:
-        //     updatedTicket?.customer_name ||
-        //     updatedTicket?.customers?.first_name +
-        //       " " +
-        //       updatedTicket?.customers?.last_name ||
-        //     "",
-        // });
+        if (newStatus === "Resolved") {
+          await sendSatisfactionEmail({
+            body: "Resolved",
+            ticketId: updatedTicket.id,
+            requesterEmail:
+              updatedTicket?.customer_email ||
+              updatedTicket?.customers?.email ||
+              "",
+            ticketNumber: updatedTicket.ticket_number,
+            requesterName:
+              updatedTicket?.customer_name ||
+              `${updatedTicket?.customers?.first_name || ""} ${updatedTicket?.customers?.last_name || ""}`.trim(),
+          }).catch((satErr) =>
+            console.error("❌ Error sending satisfaction email:", satErr),
+          );
+        }
         // Mark resolution SLA as completed (monitoring service will determine if breached)
         await ticketController.handleSLACompletion(id, req.body.status);
 
@@ -873,6 +873,7 @@ export const ticketController = {
         serializeTicket(ticket, true),
         200,
       );
+      emitTicketUpdated(ticket, "status_updated");
     } catch (error: any) {
       console.error(error);
       res.error(error.message);
@@ -1151,6 +1152,7 @@ export const ticketController = {
         message: message,
         data: serializeTicket(updatedTicket, true),
       });
+      emitTicketUpdated(updatedTicket, "actions_updated");
     } catch (err: any) {
       console.error("actionsTicket error:", err);
       if (err.code === "P2025") {
@@ -1233,6 +1235,7 @@ export const ticketController = {
         message: "Ticket merged successfully.",
         data: serializeTicket(updatedTicket, true),
       });
+      emitTicketUpdated(updatedTicket, "merged");
     } catch (err: any) {
       console.error("mergeTicket error:", err);
       // Distinguish Prisma not found error
@@ -1380,6 +1383,8 @@ export const ticketController = {
       //   }
       // }
 
+      const addedUserEmails: string[] = [];
+
       // Additions
       if (toAdd.length > 0) {
         // Prevent duplicates
@@ -1393,6 +1398,10 @@ export const ticketController = {
           const user = await prisma.users.findUnique({
             where: { id: uid },
           });
+
+          if (user?.email) {
+            addedUserEmails.push(user.email);
+          }
 
           txOps.push(
             prisma.cc_of_ticket.create({
@@ -1458,7 +1467,9 @@ export const ticketController = {
       }
 
       // Run all operations in one transaction
-      await prisma.$transaction(txOps);
+      if (txOps.length > 0) {
+        await prisma.$transaction(txOps);
+      }
 
       await prisma.tickets.update({
         where: { id: ticketId },
@@ -1471,6 +1482,7 @@ export const ticketController = {
       const finalTicket = await prisma.tickets.findUnique({
         where: { id: ticketId },
         include: {
+          agents_user: true,
           cc_of_ticket: {
             include: {
               user_of_ticket_cc: {
@@ -1487,18 +1499,24 @@ export const ticketController = {
         },
       });
 
-      // Notify customers
-      await EmailService.sendCommentEmailToCustomer(
-        finalTicket,
-        { mailInternal: true },
-        [],
-      );
+      // Notify newly added CC users (always allowed for users; customer boundation does not apply)
+      if (addedUserEmails.length > 0) {
+        await EmailService.sendCommentEmailToCustomer(
+          finalTicket,
+          {
+            comment_text: "You have been added to CC on this ticket.",
+            mailInternal: true,
+          },
+          addedUserEmails,
+        );
+      }
 
       res.success(
         "Ticket updated successfully",
         serializeTicket(finalTicket, true),
         200,
       );
+      emitTicketUpdated(finalTicket, "cc_updated");
     } catch (error: any) {
       console.error(error);
       res.error(error.message);
@@ -1637,6 +1655,8 @@ export const ticketController = {
         await prisma.tickets.delete({ where: { id: ticketId } });
         await deleteFilesFromBackblaze(filesToDelete);
 
+        emitTicketUpdated(ticketId, "deleted");
+
         res.success(`Ticket with id ${id} deleted successfully`, 200);
         return;
       }
@@ -1674,6 +1694,8 @@ export const ticketController = {
           where: { id: { in: numericIds } },
         });
         await deleteFilesFromBackblaze(filesToDelete);
+
+        existingTickets.forEach((t) => emitTicketUpdated(t.id, "deleted"));
 
         res.success(
           `${deletedTickets.count} tickets deleted successfully`,
@@ -2841,6 +2863,7 @@ export const ticketController = {
       });
 
       res.success("Comment created successfully", comment, 201);
+      emitTicketUpdated(ticket, "comment_created");
       // ───────────────── BACKGROUND TASKS ─────────────────
 
       setImmediate(async () => {

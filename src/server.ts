@@ -264,56 +264,98 @@
 // // Start the server
 // startServer();
 
+import { createServer } from "http";
+import { Server as SocketIOServer } from "socket.io";
 import { main } from "./types/email";
 import { createApp } from "./app";
 import logger from "./config/logger";
 import dotenv from "dotenv";
 dotenv.config({ quiet: true });
 import slaMonitor from "../src/types/slaMonitorService";
+import notificationService from "./v1/services/notification";
+import { setSocketIO } from "./utils/realtime";
 // import { SimpleEmailTicketSystem } from "../src/types/email";
 
 export const startServer = async () => {
   try {
     const app = createApp();
-    const port = process.env.PORT || 8000;
-    const server = app.listen(port, async () => {
-      logger.success(`Server running at http://localhost:${port}`);
+    const httpServer = createServer(app);
+    const allowedOrigins = [
+      "https://ticketing.dcctz.com",
+      "https://ticketing_live.dcctz.com",
+      "http://192.168.29.127:3000",
+      "http://localhost:5174",
+      "http://localhost:5173",
+      "http://localhost:5175",
+      "http://localhost:5176",
+      "http://localhost:4173",
+      "http://127.0.0.1:5174",
+      "http://127.0.0.1:5173",
+      "http://127.0.0.1:4173",
+      ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
+    ];
 
-      try {
-        // // Start services
-        // const emailSystem = new SimpleEmailTicketSystem();
-        // emailSystem.start().then(() => console.log("📧 Email system started"));
-
-        // slaMonitor.start(5);
-
-        // // Graceful shutdown
-        // process.on("SIGINT", () => {
-        //   console.log("\n🔄 Shutting down...");
-        //   emailSystem.stop();
-        //   slaMonitor.stop();
-        //   process.exit(0);
-        // });
-        logger.info("Starting email ticket system...");
-        await main();
-        logger.success("Email ticket system started successfully");
-      } catch (emailError) {
-        logger.error("Failed to start email system:", emailError);
-      }
+    const io = new SocketIOServer(httpServer, {
+      cors: {
+        origin: allowedOrigins,
+        methods: ["GET", "POST"],
+        credentials: true,
+      },
+      transports: ["polling", "websocket"],
+      pingTimeout: 60000,
+      pingInterval: 25000,
     });
 
-    server.on("error", (error) => {
-      logger.error("Server error:", error);
-    });
+    io.on("connection", (socket) => {
+      logger.info(`✅ Socket client connected: ${socket.id}`);
 
-    process.on("SIGINT", async () => {
-      logger.info("Shutting down gracefully...");
-      server.close(() => {
-        logger.info("HTTP server closed");
+      socket.on("join", (userId: number) => {
+        if (!userId) return;
+        const room = `user_${userId}`;
+        socket.join(room);
+        socket.emit("joined", { userId, room, socketId: socket.id });
       });
-      process.exit(0);
+
+      socket.on("leave", (userId: number) => {
+        if (!userId) return;
+        socket.leave(`user_${userId}`);
+      });
+
+      socket.on("disconnect", (reason) => {
+        logger.info(`❌ Socket client disconnected: ${socket.id} (${reason})`);
+      });
     });
-  } catch (error) {
-    logger.error("Failed to start server:", error);
-    process.exit(1);
-  }
-};
+
+    setSocketIO(io);
+    notificationService.setSocketIO(io);
+
+    const port = process.env.PORT || 8000;
+      httpServer.listen(port, async () => {
+        logger.success(`Server running at http://localhost:${port}`);
+
+        try {
+          logger.info("Starting email ticket system...");
+          await main();
+          logger.success("Email ticket system started successfully");
+        } catch (emailError) {
+          logger.error("Failed to start email system:", emailError);
+        }
+      });
+
+        httpServer.on("error", (error) => {
+          logger.error("Server error:", error);
+        });
+
+        process.on("SIGINT", async () => {
+          logger.info("Shutting down gracefully...");
+            io.close();
+            httpServer.close(() => {
+              logger.info("HTTP server closed");
+            });
+            process.exit(0);
+          });
+        } catch (error) {
+          logger.error("Failed to start server:", error);
+          process.exit(1);
+        }
+      };

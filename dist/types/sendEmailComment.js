@@ -15,6 +15,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 // Email service for sending comments
 const client_1 = require("@prisma/client");
 const nodemailer_1 = __importDefault(require("nodemailer"));
+const emailWhitelist_1 = require("../utils/emailWhitelist");
 const prisma = new client_1.PrismaClient();
 class EmailService {
     constructor(logInst = 1) {
@@ -42,25 +43,27 @@ class EmailService {
                 const configuredPort = emailConfiguration.smtp_port;
                 const smtpPort = configuredPort && configuredPort !== 993 && configuredPort !== 143
                     ? configuredPort
-                    : 587;
+                    : isGmailService
+                        ? 465
+                        : 587;
                 if (isGmailService) {
-                    // ✅ Gmail-specific configuration - FIXED: createTransport
+                    // ✅ Gmail-specific configuration - use direct SSL 465 when available for faster handshake
                     this.transporter = nodemailer_1.default.createTransport({
-                        service: "gmail",
-                        host: emailConfiguration.smtp_server || process.env.MAIL_HOST,
+                        host: emailConfiguration.smtp_server || process.env.MAIL_HOST || "smtp.gmail.com",
                         port: smtpPort,
+                        secure: smtpPort === 465,
                         auth: {
                             user: emailConfiguration.username || process.env.SMTP_USERNAME,
                             pass: emailConfiguration.password || process.env.SMTP_PASSWORD,
                         },
                         pool: true,
                         maxConnections: 5,
-                        maxMessages: 100,
+                        maxMessages: Infinity,
                         rateDelta: 20000,
                         rateLimit: 10,
                         socketTimeout: 60000,
-                        connectionTimeout: 60000,
-                        greetingTimeout: 30000,
+                        connectionTimeout: 15000,
+                        greetingTimeout: 10000,
                         tls: {
                             rejectUnauthorized: false,
                             minVersion: "TLSv1.2",
@@ -84,16 +87,14 @@ class EmailService {
                         },
                         pool: true,
                         maxConnections: 5,
-                        maxMessages: 100,
+                        maxMessages: Infinity,
                         socketTimeout: 60000,
-                        connectionTimeout: 60000,
-                        greetingTimeout: 30000,
+                        connectionTimeout: 15000,
+                        greetingTimeout: 10000,
                     });
                 }
-                // ✅ Test the connection with null check
                 if (this.transporter) {
-                    yield this.transporter.verify();
-                    console.log(`✅ Email transporter initialized successfully for logInst: ${this.logInst}`);
+                    console.log(`✅ Email transporter initialized successfully for logInst: ${this.logInst} (port ${smtpPort})`);
                 }
             }
             catch (error) {
@@ -144,6 +145,23 @@ class EmailService {
             }
         });
     }
+    partitionTicketCCs(ccList = []) {
+        var _a;
+        const userEmails = [];
+        const externalEmails = [];
+        for (const cc of ccList) {
+            const userEmail = (cc === null || cc === void 0 ? void 0 : cc.email) || ((_a = cc === null || cc === void 0 ? void 0 : cc.user_of_ticket_cc) === null || _a === void 0 ? void 0 : _a.email);
+            const externalEmail = (cc === null || cc === void 0 ? void 0 : cc.other_emails) || (cc === null || cc === void 0 ? void 0 : cc.others_of_ticket_cc);
+            if (userEmail)
+                userEmails.push(userEmail);
+            if (externalEmail)
+                externalEmails.push(externalEmail);
+        }
+        return {
+            userCcEmails: (0, emailWhitelist_1.normalizeUniqueEmails)(userEmails),
+            externalCcEmails: (0, emailWhitelist_1.normalizeUniqueEmails)(externalEmails),
+        };
+    }
     sendCommentEmailToCustomer(ticket, comment, additionalEmails) {
         return __awaiter(this, void 0, void 0, function* () {
             var _a, _b;
@@ -155,8 +173,35 @@ class EmailService {
                         (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === "true" ||
                         ((comment === null || comment === void 0 ? void 0 : comment.mailInternal) === undefined && (comment === null || comment === void 0 ? void 0 : comment.is_internal) === true);
                 const disableCustomerEmails = process.env.DISABLE_CUSTOMER_EMAILS === "true";
-                if (disableCustomerEmails && !isInternal) {
-                    console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping customer reply email for ticket #${ticket.ticket_number}`);
+                const assignedEmail = (_a = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _a === void 0 ? void 0 : _a.email;
+                const { userCcEmails, externalCcEmails } = this.partitionTicketCCs((ticket === null || ticket === void 0 ? void 0 : ticket.cc_of_ticket) || []);
+                // Users (assigned agent, @mentioned/tagged users, and CC users) always receive email without whitelist restriction
+                const userToEmails = (0, emailWhitelist_1.normalizeUniqueEmails)([
+                    assignedEmail,
+                    ...(additionalEmails || []),
+                ]);
+                // Customer emails and external CCs apply only on public updates and are bound by ALLOWED_TICKET_EMAILS
+                const includeCustomerRecipients = !isInternal && !disableCustomerEmails;
+                const allowedCustomerEmails = includeCustomerRecipients
+                    ? (0, emailWhitelist_1.filterAllowedEmails)([ticket === null || ticket === void 0 ? void 0 : ticket.customer_email, (_b = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _b === void 0 ? void 0 : _b.email])
+                    : [];
+                const allowedExternalCcEmails = includeCustomerRecipients
+                    ? (0, emailWhitelist_1.filterAllowedEmails)(externalCcEmails)
+                    : [];
+                let toEmails = (0, emailWhitelist_1.normalizeUniqueEmails)([
+                    ...allowedCustomerEmails,
+                    ...userToEmails,
+                ]);
+                let ccEmails = (0, emailWhitelist_1.normalizeUniqueEmails)([
+                    ...userCcEmails,
+                    ...allowedExternalCcEmails,
+                ]).filter((email) => !toEmails.includes(email));
+                if (toEmails.length === 0 && ccEmails.length > 0) {
+                    toEmails = ccEmails;
+                    ccEmails = [];
+                }
+                if (toEmails.length === 0) {
+                    console.log(`⏭️ Skipping email for ticket #${ticket.ticket_number}: no eligible user or allowed customer recipients`);
                     return null;
                 }
                 yield this.ensureTransporter();
@@ -177,34 +222,11 @@ class EmailService {
                     : cleanSub.includes(`[#${ticket.ticket_number}]`)
                         ? `Re: ${cleanSub}`
                         : `Re: ${cleanSub} [#${ticket.ticket_number}]`;
-                const customerEmails = [
-                    ticket.customer_email,
-                    (_a = ticket.customers) === null || _a === void 0 ? void 0 : _a.email,
-                ].filter((e) => Boolean(e && typeof e === "string"));
-                const assignedEmail = (_b = ticket.agents_user) === null || _b === void 0 ? void 0 : _b.email;
                 const agentName = (comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users)
                     ? `${comment.ticket_comment_users.first_name || ""} ${comment.ticket_comment_users.last_name || ""}`.trim()
                     : (comment === null || comment === void 0 ? void 0 : comment.users)
                         ? `${comment.users.first_name || ""} ${comment.users.last_name || ""}`.trim()
                         : "Support Team";
-                const customerEmailSet = new Set(customerEmails.map((e) => e.trim().toLowerCase()).filter(Boolean));
-                const rawToEmails = isInternal
-                    ? [assignedEmail, ...(additionalEmails || [])]
-                    : [...customerEmails, assignedEmail, ...(additionalEmails || [])];
-                const toEmails = Array.from(new Set(rawToEmails
-                    .map((e) => (typeof e === "string" ? e.trim().toLowerCase() : ""))
-                    .filter((email) => Boolean(email) &&
-                    (!disableCustomerEmails || !customerEmailSet.has(email)))));
-                if (toEmails.length === 0) {
-                    console.warn(`⚠️ Skipping email for ticket #${ticket.ticket_number}: no valid recipients`);
-                    return null;
-                }
-                const ccEmails = isInternal || disableCustomerEmails
-                    ? []
-                    : Array.from(new Set(((ticket === null || ticket === void 0 ? void 0 : ticket.cc_of_ticket) || [])
-                        .map((cc) => (cc === null || cc === void 0 ? void 0 : cc.email) || (cc === null || cc === void 0 ? void 0 : cc.other_emails))
-                        .filter((e) => Boolean(e && typeof e === "string") &&
-                        !toEmails.includes(e.trim().toLowerCase()))));
                 // Unique RFC 5322 Message-ID for THIS outgoing email
                 const newMessageId = `<ticket-${ticket.id}-comment-${(comment === null || comment === void 0 ? void 0 : comment.id) || "sys"}-${Date.now()}@${domain}>`;
                 const commentMsgIds = Array.isArray(ticket.ticket_comments)
@@ -533,8 +555,29 @@ class EmailService {
         return __awaiter(this, void 0, void 0, function* () {
             var _a;
             try {
-                if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
-                    console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping ticket creation email for #${ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number}`);
+                const disableCustomerEmails = process.env.DISABLE_CUSTOMER_EMAILS === "true";
+                const { userCcEmails, externalCcEmails } = this.partitionTicketCCs((ticket === null || ticket === void 0 ? void 0 : ticket.cc_of_ticket) || []);
+                const userRecipients = (0, emailWhitelist_1.normalizeUniqueEmails)([(_a = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _a === void 0 ? void 0 : _a.email]);
+                const allowedCustomerRecipients = disableCustomerEmails
+                    ? []
+                    : (0, emailWhitelist_1.filterAllowedEmails)([customerEmail]);
+                const allowedExternalCcRecipients = disableCustomerEmails
+                    ? []
+                    : (0, emailWhitelist_1.filterAllowedEmails)(externalCcEmails);
+                let allowedTo = (0, emailWhitelist_1.normalizeUniqueEmails)([
+                    ...userRecipients,
+                    ...allowedCustomerRecipients,
+                ]);
+                let allowedCc = (0, emailWhitelist_1.normalizeUniqueEmails)([
+                    ...userCcEmails,
+                    ...allowedExternalCcRecipients,
+                ]).filter((email) => !allowedTo.includes(email));
+                if (allowedTo.length === 0 && allowedCc.length > 0) {
+                    allowedTo = allowedCc;
+                    allowedCc = [];
+                }
+                if (allowedTo.length === 0) {
+                    console.log(`⏭️ Skipping ticket creation email for #${ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number}: no eligible user or allowed customer recipients`);
                     return null;
                 }
                 // ✅ Ensure transporter is initialized
@@ -551,7 +594,7 @@ class EmailService {
                 const htmlContent = yield this.ticketCreationEmailTemplate(ticket);
                 const mailOptions = {
                     from: `"Support Team" <${process.env.SMTP_USERNAME}>`,
-                    to: [(_a = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _a === void 0 ? void 0 : _a.email, customerEmail],
+                    to: allowedTo,
                     subject,
                     html: htmlContent,
                     messageId: newMessageId,
@@ -562,11 +605,9 @@ class EmailService {
                         "X-Original-Message-ID": newMessageId,
                     },
                 };
-                // If ticket has CC users, include them
-                if ((ticket === null || ticket === void 0 ? void 0 : ticket.cc_of_ticket) && ticket.cc_of_ticket.length > 0) {
-                    mailOptions.cc = ticket.cc_of_ticket
-                        .map((cc) => cc.email)
-                        .join(",");
+                // If ticket has CC users in ALLOWED_TICKET_EMAILS, include them
+                if (allowedCc.length > 0) {
+                    mailOptions.cc = allowedCc;
                 }
                 yield this.transporter.sendMail(mailOptions);
                 console.log(`✅ Ticket creation email sent to ${customerEmail} for ticket #${ticket.ticket_number}`);

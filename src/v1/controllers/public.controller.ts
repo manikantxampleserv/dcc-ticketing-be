@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import emailService from "types/sendEmailComment";
+import { emitTicketUpdated } from "../../utils/realtime";
 
 const jwt = require("jsonwebtoken");
 const prisma = new PrismaClient();
@@ -149,6 +150,8 @@ The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket
         });
       }
     });
+
+    emitTicketUpdated(ticketId, "customer_feedback");
 
     // Thank-you page with optional comment form
     res.send(`

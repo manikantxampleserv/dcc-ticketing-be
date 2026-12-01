@@ -234,30 +234,68 @@ exports.startServer = void 0;
 // };
 // // Start the server
 // startServer();
+const http_1 = require("http");
+const socket_io_1 = require("socket.io");
 const email_1 = require("./types/email");
 const app_1 = require("./app");
 const logger_1 = __importDefault(require("./config/logger"));
 const dotenv_1 = __importDefault(require("dotenv"));
 dotenv_1.default.config({ quiet: true });
+const notification_1 = __importDefault(require("./v1/services/notification"));
+const realtime_1 = require("./utils/realtime");
 // import { SimpleEmailTicketSystem } from "./types/email.js";
 const startServer = () => __awaiter(void 0, void 0, void 0, function* () {
     try {
         const app = (0, app_1.createApp)();
+        const httpServer = (0, http_1.createServer)(app);
+        const allowedOrigins = [
+            "https://ticketing.dcctz.com",
+            "https://ticketing_live.dcctz.com",
+            "http://192.168.29.127:3000",
+            "http://localhost:5174",
+            "http://localhost:5173",
+            "http://localhost:5175",
+            "http://localhost:5176",
+            "http://localhost:4173",
+            "http://127.0.0.1:5174",
+            "http://127.0.0.1:5173",
+            "http://127.0.0.1:4173",
+            ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
+        ];
+        const io = new socket_io_1.Server(httpServer, {
+            cors: {
+                origin: allowedOrigins,
+                methods: ["GET", "POST"],
+                credentials: true,
+            },
+            transports: ["polling", "websocket"],
+            pingTimeout: 60000,
+            pingInterval: 25000,
+        });
+        io.on("connection", (socket) => {
+            logger_1.default.info(`✅ Socket client connected: ${socket.id}`);
+            socket.on("join", (userId) => {
+                if (!userId)
+                    return;
+                const room = `user_${userId}`;
+                socket.join(room);
+                socket.emit("joined", { userId, room, socketId: socket.id });
+            });
+            socket.on("leave", (userId) => {
+                if (!userId)
+                    return;
+                socket.leave(`user_${userId}`);
+            });
+            socket.on("disconnect", (reason) => {
+                logger_1.default.info(`❌ Socket client disconnected: ${socket.id} (${reason})`);
+            });
+        });
+        (0, realtime_1.setSocketIO)(io);
+        notification_1.default.setSocketIO(io);
         const port = process.env.PORT || 8000;
-        const server = app.listen(port, () => __awaiter(void 0, void 0, void 0, function* () {
+        httpServer.listen(port, () => __awaiter(void 0, void 0, void 0, function* () {
             logger_1.default.success(`Server running at http://localhost:${port}`);
             try {
-                // // Start services
-                // const emailSystem = new SimpleEmailTicketSystem();
-                // emailSystem.start().then(() => console.log("📧 Email system started"));
-                // slaMonitor.start(5);
-                // // Graceful shutdown
-                // process.on("SIGINT", () => {
-                //   console.log("\n🔄 Shutting down...");
-                //   emailSystem.stop();
-                //   slaMonitor.stop();
-                //   process.exit(0);
-                // });
                 logger_1.default.info("Starting email ticket system...");
                 yield (0, email_1.main)();
                 logger_1.default.success("Email ticket system started successfully");
@@ -266,12 +304,13 @@ const startServer = () => __awaiter(void 0, void 0, void 0, function* () {
                 logger_1.default.error("Failed to start email system:", emailError);
             }
         }));
-        server.on("error", (error) => {
+        httpServer.on("error", (error) => {
             logger_1.default.error("Server error:", error);
         });
         process.on("SIGINT", () => __awaiter(void 0, void 0, void 0, function* () {
             logger_1.default.info("Shutting down gracefully...");
-            server.close(() => {
+            io.close();
+            httpServer.close(() => {
                 logger_1.default.info("HTTP server closed");
             });
             process.exit(0);

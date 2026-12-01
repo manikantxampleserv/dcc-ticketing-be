@@ -15,6 +15,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.getFeedback = getFeedback;
 const client_1 = require("@prisma/client");
 const sendEmailComment_1 = __importDefault(require("../../types/sendEmailComment"));
+const realtime_1 = require("../../utils/realtime");
 const jwt = require("jsonwebtoken");
 const prisma = new client_1.PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -142,6 +143,7 @@ The ticket remains assigned to Agent ${(_h = ticket === null || ticket === void 
                     });
                 }
             }));
+            (0, realtime_1.emitTicketUpdated)(ticketId, "customer_feedback");
             // Thank-you page with optional comment form
             res.send(`
 <!DOCTYPE html>

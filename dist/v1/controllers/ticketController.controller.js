@@ -19,9 +19,11 @@ const GenerateTicket_1 = require("../../utils/GenerateTicket");
 const sendEmailComment_1 = __importDefault(require("../../types/sendEmailComment"));
 const blackbaze_1 = require("../../utils/blackbaze");
 const pagination_1 = require("../../utils/pagination");
+const sendSatisfactionEmail_1 = require("../../types/sendSatisfactionEmail");
 const notification_1 = __importDefault(require("../services/notification"));
 const SLAMonitoringService_1 = require("../../utils/SLAMonitoringService");
 const emailImageExtractor_1 = require("../../types/emailImageExtractor");
+const realtime_1 = require("../../utils/realtime");
 const prisma = new client_1.PrismaClient();
 const serializeTicket = (ticket, includeDates = false) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s;
@@ -143,37 +145,38 @@ const createSLAHistoryEntries = (ticketId, slaConfig, createdAt) => __awaiter(vo
     // Calculate escalation deadline (50% of resolution time)
     const escalationHours = slaConfig.resolution_time_hours * 0.5;
     const escalationDeadline = BussinessHoursSLACalculation_1.BusinessHoursSLACalculator.calculateSLADeadline(createdAt, escalationHours, businessConfig);
-    // Create SLA history entries with consistent naming
-    yield prisma.sla_history.createMany({
-        data: [
-            {
-                ticket_id: ticketId,
-                sla_type: "Response", // lowercase for consistency
-                target_time: responseDeadline,
-                status: "Pending", // lowercase for consistency
+    // Create SLA history entries and update ticket deadline concurrently
+    yield Promise.all([
+        prisma.sla_history.createMany({
+            data: [
+                {
+                    ticket_id: ticketId,
+                    sla_type: "Response", // lowercase for consistency
+                    target_time: responseDeadline,
+                    status: "Pending", // lowercase for consistency
+                },
+                {
+                    ticket_id: ticketId,
+                    sla_type: "Resolution", // lowercase for consistency
+                    target_time: resolutionDeadline,
+                    status: "Pending", // lowercase for consistency
+                },
+                // {
+                //   ticket_id: ticketId,
+                //   sla_type: "escalation", // Re-added escalation tracking
+                //   target_time: escalationDeadline,
+                //   status: "pending",
+                // },
+            ],
+        }),
+        prisma.tickets.update({
+            where: { id: ticketId },
+            data: {
+                sla_deadline: resolutionDeadline,
+                sla_status: "Within",
             },
-            {
-                ticket_id: ticketId,
-                sla_type: "Resolution", // lowercase for consistency
-                target_time: resolutionDeadline,
-                status: "Pending", // lowercase for consistency
-            },
-            // {
-            //   ticket_id: ticketId,
-            //   sla_type: "escalation", // Re-added escalation tracking
-            //   target_time: escalationDeadline,
-            //   status: "pending",
-            // },
-        ],
-    });
-    // Update main ticket with SLA deadline
-    yield prisma.tickets.update({
-        where: { id: ticketId },
-        data: {
-            sla_deadline: resolutionDeadline,
-            sla_status: "Within",
-        },
-    });
+        }),
+    ]);
     // console.log(
     //   `✅ Generated business-hours-aware SLA history for ticket ${ticketId}:`,
     //   {
@@ -185,18 +188,31 @@ const createSLAHistoryEntries = (ticketId, slaConfig, createdAt) => __awaiter(vo
     //   }
     // );
 });
+const slaConfigCache = new Map();
+const SLA_CONFIG_CACHE_TTL_MS = 60 * 1000;
 const generateSLAHistory = (ticketId, priority, 
 // customerTier: string,
 createdAt) => __awaiter(void 0, void 0, void 0, function* () {
     try {
+        const priorityId = Number(priority);
+        const now = Date.now();
+        const cached = slaConfigCache.get(priorityId);
+        let slaConfig = cached && now - cached.fetchedAt < SLA_CONFIG_CACHE_TTL_MS
+            ? cached.data
+            : null;
         // Get SLA configuration
-        const slaConfig = yield prisma.sla_configurations.findFirst({
-            where: {
-                id: Number(priority),
-                // customer_tier: customerTier,
-                // is_active: true,
-            },
-        });
+        if (!slaConfig) {
+            slaConfig = yield prisma.sla_configurations.findFirst({
+                where: {
+                    id: priorityId,
+                    // customer_tier: customerTier,
+                    // is_active: true,
+                },
+            });
+            if (slaConfig) {
+                slaConfigCache.set(priorityId, { data: slaConfig, fetchedAt: now });
+            }
+        }
         // if (!slaConfig) {
         //   // Create default configuration if none exists
         //   console.warn(
@@ -238,7 +254,7 @@ exports.ticketController = {
                     avatarUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
                 }
                 const attachment_urls = avatarUrl ? JSON.stringify([avatarUrl]) : "";
-                const tickets = yield prisma.tickets.create({
+                const createdTicket = yield prisma.tickets.create({
                     data: {
                         ticket_number,
                         customer_id,
@@ -266,58 +282,36 @@ exports.ticketController = {
                         merged_into_ticket_id,
                         support_level_id,
                     },
-                    include: {
-                        users: true,
-                        other_tickets: true,
-                        customers: true,
-                        tickets: true,
-                        categories: true,
-                        agents_user: true,
-                        sla_priority: true,
+                    select: {
+                        id: true,
+                        created_at: true,
                     },
                 });
-                const ticket = yield prisma.tickets.update({
-                    where: { id: tickets.id },
-                    data: {
-                        ticket_number: (0, GenerateTicket_1.generateTicketNumber)(tickets.id),
-                    },
-                    include: {
-                        users: true,
-                        other_tickets: true,
-                        customers: {
-                            include: {
-                                companies: true,
-                            },
+                const [ticket] = yield Promise.all([
+                    prisma.tickets.update({
+                        where: { id: createdTicket.id },
+                        data: {
+                            ticket_number: (0, GenerateTicket_1.generateTicketNumber)(createdTicket.id),
                         },
-                        tickets: true,
-                        categories: true,
-                        agents_user: true,
-                        sla_priority: true,
-                        ticket_sla_history: true,
-                        //   sla_history: {
-                        //     orderBy: { created_at: "desc" },
-                        //   },
-                    },
-                });
-                // await notificationService.notify(
-                //   "new_ticket",
-                //   [Number(assigned_agent_id)],
-                //   {
-                //     ticketId: ticket.id,
-                //     ticketNumber: ticket.ticket_number,
-                //     subject: ticket.subject,
-                //     priority: "Medium",
-                //     customerName:
-                //       ticket.customer_name ||
-                //       ticket?.customers?.first_name + " " + ticket?.customers?.last_name,
-                //   }
-                // );
-                try {
-                    yield (0, exports.generateSLAHistory)(ticket.id, priority, ticket.created_at || new Date());
-                }
-                catch (slaError) {
-                    console.error("Error generating SLA history:", slaError);
-                }
+                        include: {
+                            users: true,
+                            other_tickets: true,
+                            customers: {
+                                include: {
+                                    companies: true,
+                                },
+                            },
+                            tickets: true,
+                            categories: true,
+                            agents_user: true,
+                            sla_priority: true,
+                            ticket_sla_history: true,
+                        },
+                    }),
+                    (0, exports.generateSLAHistory)(createdTicket.id, priority, createdTicket.created_at || new Date()).catch((slaError) => {
+                        console.error("Error generating SLA history:", slaError);
+                    }),
+                ]);
                 // const emailIds = await EmailService.sendTicketCreationEmailToCustomer(
                 //   ticket,
                 //   ticket?.agents_user?.email
@@ -347,6 +341,7 @@ exports.ticketController = {
                 //   },
                 // });
                 res.success("Ticket created successfully", serializeTicket(ticket, true), 201);
+                (0, realtime_1.emitTicketCreated)(ticket);
             }
             catch (error) {
                 console.error(error);
@@ -516,7 +511,7 @@ exports.ticketController = {
     // },
     updateTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f, _g, _h;
+            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
             try {
                 const id = Number(req.params.id);
                 const reason = req.body.reason || "";
@@ -675,35 +670,33 @@ exports.ticketController = {
                             },
                         }),
                     ]);
-                    // await sendSatisfactionEmail({
-                    //   body: "Resolved",
-                    //   ticketId: updatedTicket.id,
-                    //   requesterEmail:
-                    //     // updatedTicket?.customer_email ||
-                    //     updatedTicket?.customers?.email || "",
-                    //   ticketNumber: updatedTicket.ticket_number,
-                    //   requesterName:
-                    //     updatedTicket?.customer_name ||
-                    //     updatedTicket?.customers?.first_name +
-                    //       " " +
-                    //       updatedTicket?.customers?.last_name ||
-                    //     "",
-                    // });
+                    if (newStatus === "Resolved") {
+                        yield (0, sendSatisfactionEmail_1.sendSatisfactionEmail)({
+                            body: "Resolved",
+                            ticketId: updatedTicket.id,
+                            requesterEmail: (updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customer_email) ||
+                                ((_c = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _c === void 0 ? void 0 : _c.email) ||
+                                "",
+                            ticketNumber: updatedTicket.ticket_number,
+                            requesterName: (updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customer_name) ||
+                                `${((_d = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _d === void 0 ? void 0 : _d.first_name) || ""} ${((_e = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _e === void 0 ? void 0 : _e.last_name) || ""}`.trim(),
+                        }).catch((satErr) => console.error("❌ Error sending satisfaction email:", satErr));
+                    }
                     // Mark resolution SLA as completed (monitoring service will determine if breached)
                     yield exports.ticketController.handleSLACompletion(id, req.body.status);
                     yield sendEmailComment_1.default.sendCommentEmailToCustomer(updatedTicket, Object.assign(Object.assign({}, comment), { mailInternal: true }), []);
                     ticket = updatedTicket;
                 }
-                console.log("dataToUpdate.time_spent_minutes", dataToUpdate.time_spent_minutes, ticket === null || ticket === void 0 ? void 0 : ticket.customers, Number(((_c = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _c === void 0 ? void 0 : _c.l1_support_used_hours) || 0), Number((_d = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _d === void 0 ? void 0 : _d.l1_support_used_hours), Number(((_e = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _e === void 0 ? void 0 : _e.l1_support_used_hours) || 0) +
+                console.log("dataToUpdate.time_spent_minutes", dataToUpdate.time_spent_minutes, ticket === null || ticket === void 0 ? void 0 : ticket.customers, Number(((_f = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _f === void 0 ? void 0 : _f.l1_support_used_hours) || 0), Number((_g = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _g === void 0 ? void 0 : _g.l1_support_used_hours), Number(((_h = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _h === void 0 ? void 0 : _h.l1_support_used_hours) || 0) +
                     dataToUpdate.time_spent_minutes, elapsedSec);
                 if ((ticket === null || ticket === void 0 ? void 0 : ticket.customers) &&
-                    ((_f = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _f === void 0 ? void 0 : _f.l1_support_applicable) == "true" &&
+                    ((_j = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _j === void 0 ? void 0 : _j.l1_support_applicable) == "true" &&
                     (ticket === null || ticket === void 0 ? void 0 : ticket.support_level_id) == "L1") {
-                    const existingHours = Number(((_g = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _g === void 0 ? void 0 : _g.l1_support_used_hours) || 0);
+                    const existingHours = Number(((_k = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _k === void 0 ? void 0 : _k.l1_support_used_hours) || 0);
                     const spentSeconds = Number(elapsedSec || 0);
                     const spentHours = spentSeconds / 3600;
                     yield prisma.customers.update({
-                        where: { id: (_h = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _h === void 0 ? void 0 : _h.id },
+                        where: { id: (_l = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _l === void 0 ? void 0 : _l.id },
                         data: {
                             l1_support_used_hours: (existingHours + spentHours)
                                 .toFixed(2)
@@ -712,6 +705,7 @@ exports.ticketController = {
                     });
                 }
                 res.success("Ticket updated successfully", serializeTicket(ticket, true), 200);
+                (0, realtime_1.emitTicketUpdated)(ticket, "status_updated");
             }
             catch (error) {
                 console.error(error);
@@ -946,6 +940,7 @@ exports.ticketController = {
                     message: message,
                     data: serializeTicket(updatedTicket, true),
                 });
+                (0, realtime_1.emitTicketUpdated)(updatedTicket, "actions_updated");
             }
             catch (err) {
                 console.error("actionsTicket error:", err);
@@ -1028,6 +1023,7 @@ exports.ticketController = {
                     message: "Ticket merged successfully.",
                     data: serializeTicket(updatedTicket, true),
                 });
+                (0, realtime_1.emitTicketUpdated)(updatedTicket, "merged");
             }
             catch (err) {
                 console.error("mergeTicket error:", err);
@@ -1153,6 +1149,7 @@ exports.ticketController = {
                 //     );
                 //   }
                 // }
+                const addedUserEmails = [];
                 // Additions
                 if (toAdd.length > 0) {
                     // Prevent duplicates
@@ -1163,6 +1160,9 @@ exports.ticketController = {
                         const user = yield prisma.users.findUnique({
                             where: { id: uid },
                         });
+                        if (user === null || user === void 0 ? void 0 : user.email) {
+                            addedUserEmails.push(user.email);
+                        }
                         txOps.push(prisma.cc_of_ticket.create({
                             data: {
                                 ticket_id: ticketId,
@@ -1211,7 +1211,9 @@ exports.ticketController = {
                     }
                 }
                 // Run all operations in one transaction
-                yield prisma.$transaction(txOps);
+                if (txOps.length > 0) {
+                    yield prisma.$transaction(txOps);
+                }
                 yield prisma.tickets.update({
                     where: { id: ticketId },
                     data: {
@@ -1222,6 +1224,7 @@ exports.ticketController = {
                 const finalTicket = yield prisma.tickets.findUnique({
                     where: { id: ticketId },
                     include: {
+                        agents_user: true,
                         cc_of_ticket: {
                             include: {
                                 user_of_ticket_cc: {
@@ -1237,9 +1240,15 @@ exports.ticketController = {
                         customers: true,
                     },
                 });
-                // Notify customers
-                yield sendEmailComment_1.default.sendCommentEmailToCustomer(finalTicket, { mailInternal: true }, []);
+                // Notify newly added CC users (always allowed for users; customer boundation does not apply)
+                if (addedUserEmails.length > 0) {
+                    yield sendEmailComment_1.default.sendCommentEmailToCustomer(finalTicket, {
+                        comment_text: "You have been added to CC on this ticket.",
+                        mailInternal: true,
+                    }, addedUserEmails);
+                }
                 res.success("Ticket updated successfully", serializeTicket(finalTicket, true), 200);
+                (0, realtime_1.emitTicketUpdated)(finalTicket, "cc_updated");
             }
             catch (error) {
                 console.error(error);
@@ -1374,6 +1383,7 @@ exports.ticketController = {
                     const filesToDelete = (0, blackbaze_1.collectTicketFilesFromRecords)([ticket]);
                     yield prisma.tickets.delete({ where: { id: ticketId } });
                     yield (0, blackbaze_1.deleteFilesFromBackblaze)(filesToDelete);
+                    (0, realtime_1.emitTicketUpdated)(ticketId, "deleted");
                     res.success(`Ticket with id ${id} deleted successfully`, 200);
                     return;
                 }
@@ -1406,6 +1416,7 @@ exports.ticketController = {
                         where: { id: { in: numericIds } },
                     });
                     yield (0, blackbaze_1.deleteFilesFromBackblaze)(filesToDelete);
+                    existingTickets.forEach((t) => (0, realtime_1.emitTicketUpdated)(t.id, "deleted"));
                     res.success(`${deletedTickets.count} tickets deleted successfully`, 200);
                     return;
                 }
@@ -2451,6 +2462,7 @@ exports.ticketController = {
                     },
                 });
                 res.success("Comment created successfully", comment, 201);
+                (0, realtime_1.emitTicketUpdated)(ticket, "comment_created");
                 // ───────────────── BACKGROUND TASKS ─────────────────
                 setImmediate(() => __awaiter(this, void 0, void 0, function* () {
                     var _a, _b;

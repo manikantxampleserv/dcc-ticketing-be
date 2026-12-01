@@ -16,21 +16,15 @@ exports.sendTicketCreatedEmail = void 0;
 exports.warmMailerCache = warmMailerCache;
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const client_1 = require("@prisma/client");
+const emailWhitelist_1 = require("../utils/emailWhitelist");
 const prisma = new client_1.PrismaClient();
 let cachedTransporter = null;
+let cachedTransportKey = null;
 let cachedConfig = null;
+let refreshPromise = null;
 const CONFIG_TTL_MS = 5 * 60 * 1000;
-function getMailer() {
+function refreshMailerConfig() {
     return __awaiter(this, void 0, void 0, function* () {
-        const now = Date.now();
-        if (cachedTransporter && cachedConfig && now - cachedConfig.fetchedAt < CONFIG_TTL_MS) {
-            return {
-                transporter: cachedTransporter,
-                fromEmail: cachedConfig.fromEmail,
-                fromName: cachedConfig.fromName,
-                autoReplyMessage: cachedConfig.autoReplyMessage,
-            };
-        }
         const dbConfig = yield prisma.email_configurations.findFirst({
             where: { log_inst: 1, is_active: { not: false } },
             select: {
@@ -43,30 +37,52 @@ function getMailer() {
                 auto_reply_message: true,
             },
         });
-        const host = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.smtp_server) || process.env.SMTP_HOST || process.env.MAIL_HOST;
+        const host = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.smtp_server) || process.env.SMTP_HOST || process.env.MAIL_HOST || "";
         const configuredPort = dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.smtp_port;
-        const port = configuredPort && configuredPort !== 993 && configuredPort !== 143 ? configuredPort : 587;
+        const envSmtpPort = process.env.SMTP_PORT ? parseInt(process.env.SMTP_PORT, 10) : NaN;
+        const isImapPort = configuredPort === 993 || configuredPort === 143;
+        // Prefer direct TLS (465) on Gmail when DB stores IMAP port 993, saving STARTTLS roundtrips (~1s faster)
+        const port = configuredPort && !isImapPort
+            ? configuredPort
+            : host.toLowerCase() === "smtp.gmail.com"
+                ? 465
+                : !isNaN(envSmtpPort) && envSmtpPort !== 993 && envSmtpPort !== 143
+                    ? envSmtpPort
+                    : 587;
         const user = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.username) || process.env.SMTP_USERNAME || "";
         const pass = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.password) || process.env.SMTP_PASSWORD || "";
         const fromEmail = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.from_email) || process.env.SMTP_FROM_EMAIL || user;
         const fromName = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.from_name) || "Doubleclick Consulting Limited";
-        cachedTransporter = nodemailer_1.default.createTransport({
-            host,
-            port,
-            secure: port === 465,
-            pool: true,
-            maxConnections: 5,
-            maxMessages: 100,
-            auth: { user, pass },
-            tls: {
-                rejectUnauthorized: false,
-            },
-        });
+        const transportKey = `${host}:${port}:${user}:${pass}`;
+        if (!cachedTransporter || cachedTransportKey !== transportKey) {
+            if (cachedTransporter) {
+                try {
+                    cachedTransporter.close();
+                }
+                catch (_a) { }
+            }
+            cachedTransporter = nodemailer_1.default.createTransport({
+                host,
+                port,
+                secure: port === 465,
+                pool: true,
+                maxConnections: 5,
+                maxMessages: Infinity,
+                connectionTimeout: 15000,
+                greetingTimeout: 10000,
+                socketTimeout: 60000,
+                auth: { user, pass },
+                tls: {
+                    rejectUnauthorized: false,
+                },
+            });
+            cachedTransportKey = transportKey;
+        }
         cachedConfig = {
             fromEmail,
             fromName,
             autoReplyMessage: (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.auto_reply_message) || null,
-            fetchedAt: now,
+            fetchedAt: Date.now(),
         };
         return {
             transporter: cachedTransporter,
@@ -74,6 +90,29 @@ function getMailer() {
             fromName,
             autoReplyMessage: cachedConfig.autoReplyMessage,
         };
+    });
+}
+function getMailer() {
+    return __awaiter(this, void 0, void 0, function* () {
+        const now = Date.now();
+        if (cachedTransporter && cachedConfig) {
+            // Return existing warm pooled transporter immediately; refresh config asynchronously if stale
+            if (now - cachedConfig.fetchedAt >= CONFIG_TTL_MS && !refreshPromise) {
+                refreshPromise = refreshMailerConfig()
+                    .catch(() => { })
+                    .finally(() => {
+                    refreshPromise = null;
+                })
+                    .then(() => undefined);
+            }
+            return {
+                transporter: cachedTransporter,
+                fromEmail: cachedConfig.fromEmail,
+                fromName: cachedConfig.fromName,
+                autoReplyMessage: cachedConfig.autoReplyMessage,
+            };
+        }
+        return yield refreshMailerConfig();
     });
 }
 function warmMailerCache() {
@@ -170,6 +209,11 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
         }
         if (!requesterEmail)
             return null;
+        if (!(0, emailWhitelist_1.isEmailAllowed)(requesterEmail)) {
+            console.log(`⏭️ Skipping auto-reply for #${ticketNumber}: ${requesterEmail} is not in ALLOWED_TICKET_EMAILS`);
+            return null;
+        }
+        const allowedCc = cc ? (0, emailWhitelist_1.filterAllowedEmails)(cc) : [];
         const { transporter, fromEmail, fromName, autoReplyMessage } = yield getMailer();
         const domain = fromEmail.includes("@")
             ? fromEmail.split("@")[1]
@@ -207,7 +251,7 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
             headers["References"] = originalMessageId;
             headers["X-Original-Message-ID"] = originalMessageId;
         }
-        const info = yield transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: requesterEmail }, (cc && cc.length > 0 ? { cc } : {})), { subject: threadedSubject, html: htmlContent, messageId: confirmationMessageId, headers }));
+        const info = yield transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: requesterEmail.trim().toLowerCase() }, (allowedCc.length > 0 ? { cc: allowedCc } : {})), { subject: threadedSubject, html: htmlContent, messageId: confirmationMessageId, headers }));
         return info.messageId || confirmationMessageId;
     }
     catch (error) {
