@@ -135,6 +135,7 @@ class SimpleEmailTicketSystem {
             if (this.isConnected || this.isConnecting) {
                 return;
             }
+            (0, env_1.loadEnv)();
             this.isStopped = false;
             this.isConnecting = true;
             this.isFetching = false;

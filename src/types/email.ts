@@ -205,6 +205,7 @@ class SimpleEmailTicketSystem {
       return;
     }
 
+    loadEnv();
     this.isStopped = false;
     this.isConnecting = true;
     this.isFetching = false;

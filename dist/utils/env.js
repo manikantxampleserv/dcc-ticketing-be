@@ -7,18 +7,17 @@ exports.loadEnv = loadEnv;
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const dotenv_1 = __importDefault(require("dotenv"));
-let envLoaded = false;
 /**
- * Loads environment variables from `.env`, checking both cwd and project root
+ * Loads environment variables from `.env`, checking cwd and project root
  * so IIS/iisnode runs work even when cwd differs from the app root.
  */
 function loadEnv() {
-    if (envLoaded)
+    if (process.env.DATABASE_URL)
         return;
-    envLoaded = true;
     const candidates = [
         path_1.default.resolve(process.cwd(), ".env"),
         path_1.default.resolve(__dirname, "../../.env"),
+        path_1.default.resolve(__dirname, "../../../.env"),
     ];
     const envPath = candidates.find((candidate) => fs_1.default.existsSync(candidate));
     if (envPath) {
