@@ -207,6 +207,8 @@ class SimpleEmailTicketSystem {
 
     this.isStopped = false;
     this.isConnecting = true;
+    this.isFetching = false;
+    this.pendingFetch = false;
 
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
@@ -277,6 +279,8 @@ class SimpleEmailTicketSystem {
         console.error("❌ IMAP connection error:", err);
         this.isConnected = false;
         this.isConnecting = false;
+        this.isFetching = false;
+        this.pendingFetch = false;
         this.lastError = err?.message || String(err);
         this.stopPolling();
         if (!settled) {
@@ -289,6 +293,8 @@ class SimpleEmailTicketSystem {
         console.log(`📪 Connection closed${hadError ? " with error" : ""}`);
         this.isConnected = false;
         this.isConnecting = false;
+        this.isFetching = false;
+        this.pendingFetch = false;
         this.stopPolling();
 
         if (this.isStopped) {
@@ -381,16 +387,38 @@ class SimpleEmailTicketSystem {
       process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
 
     try {
-      const configRecord = await prisma.email_configurations.findFirst({
-        where: this.configId
-          ? { id: this.configId }
-          : { log_inst: this.logInst },
-        select: {
-          id: true,
-          last_uid: true,
-          uid_validity: true,
-        },
-      });
+      let configRecord: {
+        id: number;
+        last_uid: number | null;
+        uid_validity: bigint | number | null;
+      } | null = null;
+
+      try {
+        configRecord = await prisma.email_configurations.findFirst({
+          where: this.configId
+            ? { id: this.configId }
+            : { log_inst: this.logInst },
+          select: {
+            id: true,
+            last_uid: true,
+            uid_validity: true,
+          },
+        });
+      } catch (prismaErr: any) {
+        // Fallback for production if @prisma/client wasn't regenerated after schema changes
+        console.warn(
+          "⚠️ Prisma select(last_uid) failed, falling back to raw SQL:",
+          prismaErr?.message || prismaErr,
+        );
+        const rows = this.configId
+          ? await prisma.$queryRaw<
+              Array<{ id: number; last_uid: number | null; uid_validity: bigint | number | null }>
+            >`SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE id = ${this.configId}`
+          : await prisma.$queryRaw<
+              Array<{ id: number; last_uid: number | null; uid_validity: bigint | number | null }>
+            >`SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE log_inst = ${this.logInst}`;
+        configRecord = rows?.[0] || null;
+      }
 
       if (configRecord?.id) {
         this.configId = configRecord.id;
@@ -399,7 +427,7 @@ class SimpleEmailTicketSystem {
       this.uidValidity = Number(configRecord?.uid_validity || 0);
 
       if (configRecord?.last_uid && configRecord.last_uid > 0) {
-        this.lastUid = configRecord.last_uid;
+        this.lastUid = Number(configRecord.last_uid);
         console.log(
           `📥 Loaded lastUid from email_configurations: ${this.lastUid} (uidValidity: ${this.uidValidity})`,
         );
@@ -423,8 +451,9 @@ class SimpleEmailTicketSystem {
           "📥 No lastUid in email_configurations, will sync to latest inbox UID (no back emails)",
         );
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error("❌ Error loading lastUid from email_configurations:", err);
+      this.lastError = `loadLastUid: ${err?.message || err}`;
       this.lastUid = 0;
       this.uidValidity = 0;
     }
@@ -434,6 +463,12 @@ class SimpleEmailTicketSystem {
     newUid: number,
     newUidValidity?: number,
   ): Promise<void> {
+    // Always keep in-memory cursor up to date even if DB persistence hits an error
+    this.lastUid = newUid;
+    if (newUidValidity !== undefined) {
+      this.uidValidity = newUidValidity;
+    }
+
     try {
       const data: {
         last_uid: number;
@@ -448,27 +483,46 @@ class SimpleEmailTicketSystem {
         data.uid_validity = BigInt(newUidValidity);
       }
 
-      if (this.configId) {
-        await prisma.email_configurations.update({
-          where: { id: this.configId },
-          data,
-        });
-      } else {
-        await prisma.email_configurations.updateMany({
-          where: { log_inst: this.logInst },
-          data,
-        });
+      try {
+        if (this.configId) {
+          await prisma.email_configurations.update({
+            where: { id: this.configId },
+            data,
+          });
+        } else {
+          await prisma.email_configurations.updateMany({
+            where: { log_inst: this.logInst },
+            data,
+          });
+        }
+      } catch (prismaErr: any) {
+        // Fallback to raw SQL if @prisma/client in production lacks last_uid/uid_validity fields
+        console.warn(
+          "⚠️ Prisma update(last_uid) failed, falling back to raw SQL:",
+          prismaErr?.message || prismaErr,
+        );
+        const now = new Date();
+        const validityVal =
+          newUidValidity !== undefined ? BigInt(newUidValidity) : null;
+        if (this.configId) {
+          if (validityVal !== null) {
+            await prisma.$executeRaw`UPDATE email_configurations SET last_uid = ${newUid}, uid_validity = ${validityVal}, updated_at = ${now} WHERE id = ${this.configId}`;
+          } else {
+            await prisma.$executeRaw`UPDATE email_configurations SET last_uid = ${newUid}, updated_at = ${now} WHERE id = ${this.configId}`;
+          }
+        } else if (validityVal !== null) {
+          await prisma.$executeRaw`UPDATE email_configurations SET last_uid = ${newUid}, uid_validity = ${validityVal}, updated_at = ${now} WHERE log_inst = ${this.logInst}`;
+        } else {
+          await prisma.$executeRaw`UPDATE email_configurations SET last_uid = ${newUid}, updated_at = ${now} WHERE log_inst = ${this.logInst}`;
+        }
       }
 
-      this.lastUid = newUid;
-      if (newUidValidity !== undefined) {
-        this.uidValidity = newUidValidity;
-      }
       console.log(
         `💾 Saved lastUid to email_configurations: ${this.lastUid} (uidValidity: ${this.uidValidity})`,
       );
-    } catch (err) {
+    } catch (err: any) {
       console.error("❌ Error saving lastUid to email_configurations:", err);
+      this.lastError = `saveLastUid: ${err?.message || err}`;
     }
   }
 
@@ -591,14 +645,32 @@ class SimpleEmailTicketSystem {
 
     try {
       await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(fetchTimeout);
+          resolve();
+        };
+        const finishReject = (err: any) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(fetchTimeout);
+          reject(err);
+        };
+        const fetchTimeout = setTimeout(() => {
+          finishReject(new Error("IMAP fetch timed out after 120s"));
+        }, 120000);
+
         const handleBox = async (
           boxUidNext: number,
           boxUidValidity: number,
         ) => {
           try {
+            const skipBacklog =
+              process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
+
             if (this.uidValidity > 0 && boxUidValidity !== this.uidValidity) {
-              const skipBacklog =
-                process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
               const resetUid = skipBacklog ? Math.max(0, boxUidNext - 1) : 0;
               console.warn(
                 `⚠️ IMAP UIDVALIDITY changed (${this.uidValidity} -> ${boxUidValidity}). Setting lastUid to ${resetUid}.`,
@@ -608,15 +680,33 @@ class SimpleEmailTicketSystem {
 
             const currentUidNext = boxUidNext - 1;
 
-            if (currentUidNext <= this.lastUid) {
-              resolve();
+            if (this.lastUid === 0 && skipBacklog && currentUidNext > 0) {
+              console.log(
+                `📝 Skipping historical backlog up to UID ${currentUidNext}`,
+              );
+              await this.saveLastUid(
+                currentUidNext,
+                boxUidValidity || undefined,
+              );
+              finishResolve();
               return;
             }
 
-            const uidRange = `${this.lastUid + 1}:${currentUidNext}`;
+            if (currentUidNext <= this.lastUid) {
+              finishResolve();
+              return;
+            }
+
+            // Cap batch size so a large backlog never spikes memory or blocks polling
+            const maxBatch = 50;
+            const targetEndUid = Math.min(currentUidNext, this.lastUid + maxBatch);
+            if (targetEndUid < currentUidNext) {
+              this.pendingFetch = true;
+            }
+            const uidRange = `${this.lastUid + 1}:${targetEndUid}`;
 
             if (!this.imap) {
-              reject(new Error("IMAP disconnected"));
+              finishReject(new Error("IMAP disconnected"));
               return;
             }
 
@@ -643,13 +733,13 @@ class SimpleEmailTicketSystem {
 
             fetcher.once("error", (fetchErr) => {
               console.error("❌ Fetch error:", fetchErr);
-              reject(fetchErr);
+              finishReject(fetchErr);
             });
 
             fetcher.once("end", async () => {
               try {
                 if (messagePromises.length === 0) {
-                  resolve();
+                  finishResolve();
                   return;
                 }
 
@@ -671,8 +761,8 @@ class SimpleEmailTicketSystem {
                   }
                 }
 
-                if (allSucceeded && currentUidNext > newLastUid) {
-                  newLastUid = currentUidNext;
+                if (allSucceeded && targetEndUid > newLastUid) {
+                  newLastUid = targetEndUid;
                 }
 
                 if (newLastUid > this.lastUid) {
@@ -684,11 +774,11 @@ class SimpleEmailTicketSystem {
               } catch (endErr) {
                 console.error("❌ Error finalizing email batch:", endErr);
               } finally {
-                resolve();
+                finishResolve();
               }
             });
           } catch (innerErr) {
-            reject(innerErr);
+            finishReject(innerErr);
           }
         };
 
@@ -698,14 +788,14 @@ class SimpleEmailTicketSystem {
         }
 
         if (!this.imap) {
-          reject(new Error("IMAP not initialized"));
+          finishReject(new Error("IMAP not initialized"));
           return;
         }
 
         this.imap.openBox("INBOX", true, (err, box) => {
           if (err) {
             console.error("❌ Error opening mailbox:", err);
-            reject(err);
+            finishReject(err);
             return;
           }
           void handleBox(box.uidnext, Number(box.uidvalidity) || 0);
