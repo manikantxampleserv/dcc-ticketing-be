@@ -2,7 +2,7 @@ import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { paginate } from "../../utils/pagination";
 import { validationResult } from "express-validator";
-import { connect } from "http2";
+import { ensureCustomerExtendedColumns } from "../../utils/customerColumns";
 
 const prisma = new PrismaClient();
 
@@ -23,6 +23,11 @@ const serializeCustomer = (
   l1_support_hours: customer?.l1_support_hours,
   l1_support_used_hours: customer?.l1_support_used_hours,
   server_hosted_on: customer?.server_hosted_on,
+  server_details: customer?.server_details || "",
+  total_ticket_limit: customer?.total_ticket_limit ?? null,
+  ticket_count:
+    customer?._count?.tickets ??
+    (Array.isArray(customer?.tickets) ? customer.tickets.length : 0),
   signed_waiver_form: customer?.signed_waiver_form,
   customer_support_type: customer?.customer_support_type,
   l1_support_applicable: customer?.l1_support_applicable,
@@ -79,9 +84,20 @@ export const customerController = {
         l1_support_used_hours,
         l1_support_applicable,
         server_hosted_on,
+        server_details,
+        total_ticket_limit,
         signed_waiver_form,
         is_active,
       } = req.body;
+
+      await ensureCustomerExtendedColumns();
+
+      const parsedTicketLimit =
+        total_ticket_limit !== undefined &&
+        total_ticket_limit !== null &&
+        String(total_ticket_limit).trim() !== ""
+          ? Number(total_ticket_limit)
+          : null;
 
       const customer = await prisma.customers.create({
         data: {
@@ -95,6 +111,14 @@ export const customerController = {
           l1_support_used_hours: l1_support_used_hours?.toString(),
           l1_support_applicable: l1_support_applicable?.toString(),
           server_hosted_on: server_hosted_on?.toString(),
+          server_details:
+            server_details !== undefined && String(server_details).trim()
+              ? String(server_details).trim()
+              : null,
+          total_ticket_limit:
+            parsedTicketLimit !== null && !Number.isNaN(parsedTicketLimit)
+              ? parsedTicketLimit
+              : null,
           signed_waiver_form: signed_waiver_form?.toString(),
           job_title,
           is_active,
@@ -189,9 +213,22 @@ export const customerController = {
         l1_support_used_hours,
         l1_support_applicable,
         server_hosted_on,
+        server_details,
+        total_ticket_limit,
         signed_waiver_form,
         ...updateData
       } = req.body;
+
+      await ensureCustomerExtendedColumns();
+
+      const parsedTicketLimit =
+        total_ticket_limit !== undefined
+          ? total_ticket_limit !== null &&
+            String(total_ticket_limit).trim() !== "" &&
+            !Number.isNaN(Number(total_ticket_limit))
+            ? Number(total_ticket_limit)
+            : null
+          : undefined;
 
       // ✅ build prisma update data safely
       const prismaData: any = {
@@ -203,6 +240,16 @@ export const customerController = {
         l1_support_hours: l1_support_hours?.toString(),
         l1_support_used_hours: l1_support_used_hours?.toString(),
         server_hosted_on: server_hosted_on?.toString(),
+        ...(server_details !== undefined
+          ? {
+              server_details: String(server_details).trim()
+                ? String(server_details).trim()
+                : null,
+            }
+          : {}),
+        ...(parsedTicketLimit !== undefined
+          ? { total_ticket_limit: parsedTicketLimit }
+          : {}),
         signed_waiver_form: signed_waiver_form?.toString(),
         l1_support_applicable: l1_support_applicable?.toString(),
         updated_at: new Date(),
@@ -316,6 +363,7 @@ export const customerController = {
 
   async getAllCustomer(req: Request, res: Response): Promise<void> {
     try {
+      await ensureCustomerExtendedColumns();
       const { page = "1", limit = "10", search = "" } = req.query;
       const page_num = parseInt(page as string, 10);
       const limit_num = parseInt(limit as string, 10);
@@ -469,6 +517,94 @@ export const customerController = {
       });
     } catch (error: any) {
       console.error(error);
+      res.status(500).json({
+        success: false,
+        error: error.message || "Internal Server Error",
+      });
+    }
+  },
+
+  async getCustomerTickets(req: Request, res: Response): Promise<void> {
+    try {
+      await ensureCustomerExtendedColumns();
+      const customerId = Number(req.params.id);
+      if (isNaN(customerId)) {
+        res.status(400).json({ success: false, error: "Invalid customer ID" });
+        return;
+      }
+
+      const { status, page = "1", limit = "50" } = req.query;
+      const pageNum = Math.max(1, parseInt(page as string, 10) || 1);
+      const limitNum = Math.min(200, Math.max(1, parseInt(limit as string, 10) || 50));
+
+      const customer = await prisma.customers.findUnique({
+        where: { id: customerId },
+        include: {
+          companies: { select: { id: true, company_name: true } },
+          customer_support_type: { select: { id: true, category_name: true } },
+        },
+      });
+
+      if (!customer) {
+        res.status(404).json({ success: false, error: "Customer not found" });
+        return;
+      }
+
+      const baseWhere: any = customer.email
+        ? { OR: [{ customer_id: customerId }, { customer_email: customer.email }] }
+        : { customer_id: customerId };
+
+      const filteredWhere: any =
+        status && String(status).toLowerCase() !== "all"
+          ? { AND: [baseWhere, { status: String(status) }] }
+          : baseWhere;
+
+      const [totalCount, statusGroups, tickets] = await Promise.all([
+        prisma.tickets.count({ where: baseWhere }),
+        prisma.tickets.groupBy({
+          by: ["status"],
+          where: baseWhere,
+          _count: { status: true },
+        }),
+        prisma.tickets.findMany({
+          where: filteredWhere,
+          orderBy: { created_at: "desc" },
+          skip: (pageNum - 1) * limitNum,
+          take: limitNum,
+          select: {
+            id: true,
+            ticket_number: true,
+            subject: true,
+            status: true,
+            sla_status: true,
+            created_at: true,
+            updated_at: true,
+            sla_priority: { select: { id: true, priority: true } },
+            categories: { select: { id: true, category_name: true } },
+          },
+        }),
+      ]);
+
+      const statusSummary: Record<string, number> = {};
+      statusGroups.forEach((g) => {
+        if (g.status) {
+          statusSummary[g.status] = g._count.status;
+        }
+      });
+
+      res.status(200).json({
+        success: true,
+        message: "Customer tickets retrieved successfully",
+        data: {
+          customer: serializeCustomer(customer, true, true),
+          total_count: totalCount,
+          total_ticket_limit: customer.total_ticket_limit ?? null,
+          status_summary: statusSummary,
+          tickets,
+        },
+      });
+    } catch (error: any) {
+      console.error("Error fetching customer tickets:", error);
       res.status(500).json({
         success: false,
         error: error.message || "Internal Server Error",

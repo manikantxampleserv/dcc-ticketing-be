@@ -2,6 +2,10 @@
 import jwt from "jsonwebtoken";
 import nodemailer from "nodemailer";
 import { isEmailAllowed } from "../utils/emailWhitelist";
+import {
+  formatUserSignatureHtml,
+  getCompanySignature,
+} from "../utils/userSignature";
 
 const JWT_SECRET = process.env.JWT_SECRET as string;
 const BASE_URL =
@@ -13,6 +17,7 @@ interface FeedbackEmailProps {
   ticketNumber: string | number;
   requesterEmail: string;
   requesterName?: string;
+  companyId?: number | null;
   body: string;
 }
 
@@ -34,6 +39,7 @@ export const sendSatisfactionEmail = async ({
   ticketNumber,
   requesterEmail,
   requesterName,
+  companyId,
 }: FeedbackEmailProps): Promise<void> => {
   if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
     console.log(
@@ -64,6 +70,12 @@ export const sendSatisfactionEmail = async ({
     },
   });
 
+  const companySignature = await getCompanySignature({
+    companyId,
+    requesterEmail,
+  });
+  const companySignatureHtml = formatUserSignatureHtml(companySignature);
+
   const html =
     (body === "Resolved" ? "" : body) +
     `
@@ -85,6 +97,7 @@ export const sendSatisfactionEmail = async ({
       </a>
     </p>
     <p style="font-size:12px;color:#666">This is a one-click link to record your response.</p>
+    ${companySignatureHtml}
   `;
 
   const fromAddress =

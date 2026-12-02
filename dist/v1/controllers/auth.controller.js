@@ -21,6 +21,7 @@ const prisma_config_1 = __importDefault(require("../../utils/prisma.config"));
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const logger_1 = __importDefault(require("../../config/logger"));
+const userSignature_1 = require("../../utils/userSignature");
 function sendError(res, status, code, message, extra = {}) {
     return res.status(status).json({
         success: false,
@@ -105,17 +106,22 @@ function register(req, res) {
 }
 function login(req, res) {
     return __awaiter(this, void 0, void 0, function* () {
-        var _a;
+        var _a, _b, _c;
         try {
-            const { email, password } = req.body;
+            const rawEmail = (_a = req.body) === null || _a === void 0 ? void 0 : _a.email;
+            const email = typeof rawEmail === "string" ? rawEmail.trim() : "";
+            const password = ((_b = req.body) === null || _b === void 0 ? void 0 : _b.password) ? String(req.body.password) : "";
             logger_1.default.info(`Login attempt for email: ${email}`);
             if (!email || !password) {
                 res.status(400).json({
+                    success: false,
+                    message: "Email and password are required.",
                     error: "Missing required fields",
                     required: ["email", "password"],
                 });
                 return;
             }
+            yield (0, userSignature_1.ensureUserSignatureColumn)();
             const user = yield prisma_config_1.default.users.findUnique({
                 where: { email },
                 include: {
@@ -159,7 +165,8 @@ function login(req, res) {
                 last_name: user.last_name,
                 role_id_id: user.role_id,
                 department_id: user.department_id,
-                role_name: ((_a = user.user_role) === null || _a === void 0 ? void 0 : _a.name) || "",
+                role_name: ((_c = user.user_role) === null || _c === void 0 ? void 0 : _c.name) || "",
+                signature: user.signature || "",
             };
             const token = jsonwebtoken_1.default.sign(payload, JWT_SECRET, { expiresIn: "24h" });
             logger_1.default.success(`Login successful for user: ${user.email}`);
@@ -197,6 +204,7 @@ function getProfile(req, res) {
                 res.status(401).json({ error: "Unauthorized" });
                 return;
             }
+            yield (0, userSignature_1.ensureUserSignatureColumn)();
             const user = yield prisma_config_1.default.users.findUnique({
                 where: { id: userId },
                 select: {
@@ -209,6 +217,7 @@ function getProfile(req, res) {
                     department_id: true,
                     phone: true,
                     avatar: true,
+                    signature: true,
                     is_active: true,
                     last_login_at: true,
                     created_at: true,
@@ -272,7 +281,8 @@ function updateProfile(req, res) {
                 res.status(401).json({ error: "Unauthorized" });
                 return;
             }
-            const { first_name, last_name, phone, avatar, department_id } = req.body;
+            const { first_name, last_name, phone, avatar, department_id, signature } = req.body;
+            yield (0, userSignature_1.ensureUserSignatureColumn)();
             const existingUser = yield prisma_config_1.default.users.findUnique({
                 where: { id: userId },
             });
@@ -295,6 +305,9 @@ function updateProfile(req, res) {
                 updateData.avatar = avatar;
             if (department_id !== undefined)
                 updateData.department_id = department_id;
+            if (signature !== undefined) {
+                updateData.signature = String(signature).trim() ? String(signature).trim() : null;
+            }
             const updatedUser = yield prisma_config_1.default.users.update({
                 where: { id: userId },
                 data: updateData,
@@ -308,6 +321,7 @@ function updateProfile(req, res) {
                     department_id: true,
                     phone: true,
                     avatar: true,
+                    signature: true,
                     is_active: true,
                     last_login_at: true,
                     created_at: true,

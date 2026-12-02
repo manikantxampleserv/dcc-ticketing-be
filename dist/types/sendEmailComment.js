@@ -16,6 +16,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const client_1 = require("@prisma/client");
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const emailWhitelist_1 = require("../utils/emailWhitelist");
+const userSignature_1 = require("../utils/userSignature");
 const prisma = new client_1.PrismaClient();
 class EmailService {
     constructor(logInst = 1) {
@@ -164,7 +165,7 @@ class EmailService {
     }
     sendCommentEmailToCustomer(ticket, comment, additionalEmails) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b;
+            var _a, _b, _c, _d, _e, _f, _g, _h;
             try {
                 const isSeparatedEmail = typeof comment === "string";
                 const isInternal = isSeparatedEmail
@@ -280,6 +281,13 @@ class EmailService {
       </table>
     </div>`
                     : "";
+                const senderUserId = Number(((_c = comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users) === null || _c === void 0 ? void 0 : _c.id) ||
+                    ((_d = comment === null || comment === void 0 ? void 0 : comment.users) === null || _d === void 0 ? void 0 : _d.id) ||
+                    (comment === null || comment === void 0 ? void 0 : comment.user_id) ||
+                    (comment === null || comment === void 0 ? void 0 : comment.senderUserId) ||
+                    0);
+                const userSignature = (_h = (_f = (_e = comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users) === null || _e === void 0 ? void 0 : _e.signature) !== null && _f !== void 0 ? _f : (_g = comment === null || comment === void 0 ? void 0 : comment.users) === null || _g === void 0 ? void 0 : _g.signature) !== null && _h !== void 0 ? _h : (senderUserId ? yield (0, userSignature_1.getUserSignatureById)(senderUserId) : null);
+                const signatureHtml = (0, userSignature_1.formatUserSignatureHtml)(userSignature);
                 // Download attachments and build conversation HTML in parallel
                 const [downloadedAttachments, htmlContent] = yield Promise.all([
                     Promise.all(imageUrls.map((imageUrl, i) => __awaiter(this, void 0, void 0, function* () {
@@ -301,7 +309,7 @@ class EmailService {
                             return null;
                         }
                     }))),
-                    this.ticketCommentConversation(ticket, agentName, comment, imageHtml),
+                    this.ticketCommentConversation(ticket, agentName, comment, imageHtml, signatureHtml),
                 ]);
                 const emailAttachments = downloadedAttachments.filter(Boolean);
                 const mailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: toEmails }, (ccEmails.length > 0 ? { cc: ccEmails } : {})), { subject, html: htmlContent, messageId: newMessageId, headers: {
@@ -352,8 +360,8 @@ class EmailService {
         const threadBorder = sourceIsEmail ? "#28a745" : "#3697feff";
         return { border, bg, threadBorder };
     }
-    ticketCommentConversation(ticket, agentName, comment, imageHtml) {
-        return __awaiter(this, void 0, void 0, function* () {
+    ticketCommentConversation(ticket_1, agentName_1, comment_1, imageHtml_1) {
+        return __awaiter(this, arguments, void 0, function* (ticket, agentName, comment, imageHtml, signatureHtml = "") {
             try {
                 const isSeparatedEmail = typeof comment === "string";
                 const previousComments = isSeparatedEmail
@@ -419,6 +427,7 @@ class EmailService {
                ${isSeparatedEmail
                     ? comment
                     : ((comment === null || comment === void 0 ? void 0 : comment.comment_text) || "").replace(/\n/g, "<br>")}
+               ${signatureHtml}
                </div>
                </div>
                ${imageHtml || ""}

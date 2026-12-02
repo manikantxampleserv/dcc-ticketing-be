@@ -1434,6 +1434,7 @@ class SimpleEmailTicketSystem {
         email_body_text: bodyText || "",
         sort_description: sortDescription,
         priority: slaPriorityId,
+        category_id: customer?.support_type || undefined,
         status: "Open",
         source: "Email",
         original_email_message_id: emailMessageId,
@@ -1483,6 +1484,8 @@ class SimpleEmailTicketSystem {
         ticketNumber: finalTicketNumber,
         requesterName: senderNames || "",
         subject: createdTicket.subject,
+        description: createdTicket.description,
+        companyId: customer?.company_id || null,
         originalMessageId: emailMessageId,
       })
         .then(async (systemMessageId) => {

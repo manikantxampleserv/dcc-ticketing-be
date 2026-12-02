@@ -1,6 +1,10 @@
 import nodemailer from "nodemailer";
 import { PrismaClient } from "@prisma/client";
 import { filterAllowedEmails, isEmailAllowed } from "../utils/emailWhitelist";
+import {
+  formatUserSignatureHtml,
+  getCompanySignature,
+} from "../utils/userSignature";
 
 const prisma = new PrismaClient();
 
@@ -219,6 +223,8 @@ export const sendTicketCreatedEmail = async ({
   ticketNumber,
   requesterName,
   subject,
+  description,
+  companyId,
   originalMessageId,
   cc,
 }: {
@@ -227,6 +233,8 @@ export const sendTicketCreatedEmail = async ({
   ticketNumber: string;
   requesterName: string;
   subject: string;
+  description?: string;
+  companyId?: number | null;
   originalMessageId?: string;
   cc?: string[];
 }): Promise<string | null> => {
@@ -249,8 +257,11 @@ export const sendTicketCreatedEmail = async ({
 
     const allowedCc = cc ? filterAllowedEmails(cc) : [];
 
-    const { transporter, fromEmail, fromName, autoReplyMessage } =
-      await getMailer();
+    const [{ transporter, fromEmail, fromName, autoReplyMessage }, companySignature] =
+      await Promise.all([
+        getMailer(),
+        getCompanySignature({ companyId, requesterEmail }),
+      ]);
 
     const domain = fromEmail.includes("@")
       ? fromEmail.split("@")[1]
@@ -261,6 +272,19 @@ export const sendTicketCreatedEmail = async ({
       ? `<p>${autoReplyMessage}</p>`
       : `<p>Your request has been received and a support ticket has been created.</p>`;
 
+    const descriptionBlock = description?.trim()
+      ? `
+        <div style="margin: 16px 0; padding: 12px 16px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px;">
+          <p style="margin: 0 0 8px 0; font-size: 13px; font-weight: 600; color: #374151;">Description:</p>
+          <div style="font-size: 14px; color: #374151; line-height: 1.5; word-break: break-word;">
+            ${description}
+          </div>
+        </div>
+      `
+      : "";
+
+    const companySignatureHtml = formatUserSignatureHtml(companySignature);
+
     const htmlContent = `
       <div style="font-family: Arial, sans-serif; padding: 16px; color: #333; line-height: 1.5;">
         <h2 style="margin-top: 0; color: #1f2937;">Ticket Created Successfully</h2>
@@ -270,7 +294,9 @@ export const sendTicketCreatedEmail = async ({
           <p style="margin: 4px 0;"><b>Ticket Number:</b> #${ticketNumber}</p>
           <p style="margin: 4px 0;"><b>Subject:</b> ${subject}</p>
         </div>
+        ${descriptionBlock}
         <p>Our team will review your request and respond shortly. Simply <strong>reply directly to this email</strong> to add comments or attachments to this ticket.</p>
+        ${companySignatureHtml}
         <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;" />
         <small style="color: #6b7280;">Please keep the ticket reference [#${ticketNumber}] in the subject line when replying.</small>
       </div>

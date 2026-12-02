@@ -24,6 +24,7 @@ const notification_1 = __importDefault(require("../services/notification"));
 const SLAMonitoringService_1 = require("../../utils/SLAMonitoringService");
 const emailImageExtractor_1 = require("../../types/emailImageExtractor");
 const realtime_1 = require("../../utils/realtime");
+const customerColumns_1 = require("../../utils/customerColumns");
 const prisma = new client_1.PrismaClient();
 const serializeTicket = (ticket, includeDates = false) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s;
@@ -511,7 +512,7 @@ exports.ticketController = {
     // },
     updateTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
+            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
             try {
                 const id = Number(req.params.id);
                 const reason = req.body.reason || "";
@@ -674,12 +675,13 @@ exports.ticketController = {
                         yield (0, sendSatisfactionEmail_1.sendSatisfactionEmail)({
                             body: "Resolved",
                             ticketId: updatedTicket.id,
+                            companyId: ((_c = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _c === void 0 ? void 0 : _c.company_id) || null,
                             requesterEmail: (updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customer_email) ||
-                                ((_c = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _c === void 0 ? void 0 : _c.email) ||
+                                ((_d = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _d === void 0 ? void 0 : _d.email) ||
                                 "",
                             ticketNumber: updatedTicket.ticket_number,
                             requesterName: (updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customer_name) ||
-                                `${((_d = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _d === void 0 ? void 0 : _d.first_name) || ""} ${((_e = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _e === void 0 ? void 0 : _e.last_name) || ""}`.trim(),
+                                `${((_e = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _e === void 0 ? void 0 : _e.first_name) || ""} ${((_f = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _f === void 0 ? void 0 : _f.last_name) || ""}`.trim(),
                         }).catch((satErr) => console.error("❌ Error sending satisfaction email:", satErr));
                     }
                     // Mark resolution SLA as completed (monitoring service will determine if breached)
@@ -687,16 +689,16 @@ exports.ticketController = {
                     yield sendEmailComment_1.default.sendCommentEmailToCustomer(updatedTicket, Object.assign(Object.assign({}, comment), { mailInternal: true }), []);
                     ticket = updatedTicket;
                 }
-                console.log("dataToUpdate.time_spent_minutes", dataToUpdate.time_spent_minutes, ticket === null || ticket === void 0 ? void 0 : ticket.customers, Number(((_f = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _f === void 0 ? void 0 : _f.l1_support_used_hours) || 0), Number((_g = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _g === void 0 ? void 0 : _g.l1_support_used_hours), Number(((_h = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _h === void 0 ? void 0 : _h.l1_support_used_hours) || 0) +
+                console.log("dataToUpdate.time_spent_minutes", dataToUpdate.time_spent_minutes, ticket === null || ticket === void 0 ? void 0 : ticket.customers, Number(((_g = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _g === void 0 ? void 0 : _g.l1_support_used_hours) || 0), Number((_h = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _h === void 0 ? void 0 : _h.l1_support_used_hours), Number(((_j = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _j === void 0 ? void 0 : _j.l1_support_used_hours) || 0) +
                     dataToUpdate.time_spent_minutes, elapsedSec);
                 if ((ticket === null || ticket === void 0 ? void 0 : ticket.customers) &&
-                    ((_j = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _j === void 0 ? void 0 : _j.l1_support_applicable) == "true" &&
+                    ((_k = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _k === void 0 ? void 0 : _k.l1_support_applicable) == "true" &&
                     (ticket === null || ticket === void 0 ? void 0 : ticket.support_level_id) == "L1") {
-                    const existingHours = Number(((_k = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _k === void 0 ? void 0 : _k.l1_support_used_hours) || 0);
+                    const existingHours = Number(((_l = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _l === void 0 ? void 0 : _l.l1_support_used_hours) || 0);
                     const spentSeconds = Number(elapsedSec || 0);
                     const spentHours = spentSeconds / 3600;
                     yield prisma.customers.update({
-                        where: { id: (_l = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _l === void 0 ? void 0 : _l.id },
+                        where: { id: (_m = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _m === void 0 ? void 0 : _m.id },
                         data: {
                             l1_support_used_hours: (existingHours + spentHours)
                                 .toFixed(2)
@@ -1259,6 +1261,7 @@ exports.ticketController = {
     getTicketById(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
+                yield (0, customerColumns_1.ensureCustomerExtendedColumns)();
                 const id = Number(req.params.id);
                 const ticket = yield prisma.tickets.findUnique({
                     where: { id },
@@ -1338,6 +1341,18 @@ exports.ticketController = {
                                 last_name: true,
                                 email: true,
                                 phone: true,
+                                job_title: true,
+                                support_type: true,
+                                server_hosted_on: true,
+                                server_details: true,
+                                total_ticket_limit: true,
+                                signed_waiver_form: true,
+                                l1_support_applicable: true,
+                                l1_support_hours: true,
+                                l1_support_used_hours: true,
+                                customer_support_type: {
+                                    select: { id: true, category_name: true },
+                                },
                                 companies: { select: { id: true, company_name: true } },
                             },
                         },
@@ -1348,9 +1363,75 @@ exports.ticketController = {
                         },
                     },
                 });
-                if (!ticket)
+                if (!ticket) {
                     res.error("Ticket not found", 404);
-                res.success("Ticket fetched successfully", serializeTicket(ticket, true), 200);
+                    return;
+                }
+                // Resolve customer defaults & ticket history (by linked customer or matching email)
+                let resolvedCustomer = ticket.customers;
+                if (!resolvedCustomer && ticket.customer_email) {
+                    resolvedCustomer = yield prisma.customers.findFirst({
+                        where: { email: ticket.customer_email },
+                        select: {
+                            id: true,
+                            company_id: true,
+                            first_name: true,
+                            last_name: true,
+                            email: true,
+                            phone: true,
+                            job_title: true,
+                            support_type: true,
+                            server_hosted_on: true,
+                            server_details: true,
+                            total_ticket_limit: true,
+                            signed_waiver_form: true,
+                            l1_support_applicable: true,
+                            l1_support_hours: true,
+                            l1_support_used_hours: true,
+                            customer_support_type: {
+                                select: { id: true, category_name: true },
+                            },
+                            companies: { select: { id: true, company_name: true } },
+                        },
+                    });
+                }
+                const historyWhere = (resolvedCustomer === null || resolvedCustomer === void 0 ? void 0 : resolvedCustomer.id)
+                    ? resolvedCustomer.email
+                        ? {
+                            OR: [
+                                { customer_id: resolvedCustomer.id },
+                                { customer_email: resolvedCustomer.email },
+                            ],
+                        }
+                        : { customer_id: resolvedCustomer.id }
+                    : ticket.customer_email
+                        ? { customer_email: ticket.customer_email }
+                        : null;
+                let customerTicketCount = 0;
+                let customerTicketHistory = [];
+                if (historyWhere) {
+                    const [countRes, historyRes] = yield Promise.all([
+                        prisma.tickets.count({ where: historyWhere }),
+                        prisma.tickets.findMany({
+                            where: historyWhere,
+                            orderBy: { created_at: "desc" },
+                            take: 5,
+                            select: {
+                                id: true,
+                                ticket_number: true,
+                                subject: true,
+                                status: true,
+                                sla_status: true,
+                                created_at: true,
+                                sla_priority: { select: { id: true, priority: true } },
+                            },
+                        }),
+                    ]);
+                    customerTicketCount = countRes;
+                    customerTicketHistory = historyRes;
+                }
+                const serialized = Object.assign(Object.assign({}, serializeTicket(ticket, true)), { customers: resolvedCustomer || undefined, customer_ticket_count: customerTicketCount, customer_ticket_history: customerTicketHistory });
+                res.success("Ticket fetched successfully", serialized, 200);
             }
             catch (error) {
                 console.log("Error : ", error);
@@ -2465,20 +2546,20 @@ exports.ticketController = {
                 (0, realtime_1.emitTicketUpdated)(ticket, "comment_created");
                 // ───────────────── BACKGROUND TASKS ─────────────────
                 setImmediate(() => __awaiter(this, void 0, void 0, function* () {
-                    var _a, _b;
+                    var _a, _b, _c;
                     try {
                         // 📧 Email (async)
-                        sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(ticket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: new_is_internal }), additionalEmails).catch(console.error);
+                        sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(ticket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: new_is_internal, senderUserId: user_id ? Number(user_id) : (_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id }), additionalEmails).catch(console.error);
                         // ⏱ SLA & ticket update (async)
                         // const countComment = await prisma.ticket_comments.count()
                         // After successfully creating the comment and before ticket update
                         const isAssignedAgent = (ticket === null || ticket === void 0 ? void 0 : ticket.assigned_agent_id) &&
-                            ((_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id) === ticket.assigned_agent_id;
+                            ((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.id) === ticket.assigned_agent_id;
                         const isFirstAgentResponse = !ticket.first_response_at &&
                             isAssignedAgent &&
                             !comment.is_internal;
                         // &&        !new_is_internal;
-                        if (isFirstAgentResponse && ((_b = ticket.ticket_sla_history) === null || _b === void 0 ? void 0 : _b.length)) {
+                        if (isFirstAgentResponse && ((_c = ticket.ticket_sla_history) === null || _c === void 0 ? void 0 : _c.length)) {
                             const responseSLA = ticket.ticket_sla_history.find((sla) => sla.sla_type === "Response" && sla.status === "Pending");
                             if (responseSLA) {
                                 let statusToUpdate = "Met";

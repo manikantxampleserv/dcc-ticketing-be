@@ -2,6 +2,7 @@ import prisma from "../../utils/prisma.config";
 import { Request, Response } from "express";
 import bcrypt from "bcryptjs";
 import { deleteFile, uploadFile } from "../../utils/blackbaze";
+import { ensureUserSignatureColumn } from "../../utils/userSignature";
 
 const formatUserAvatar = (users: any) => {
   if (!users) return null;
@@ -284,7 +285,10 @@ export async function createUser(req: any, res: Response): Promise<void> {
       department_id,
       phone,
       manager_id,
+      signature,
     } = req.body;
+
+    await ensureUserSignatureColumn();
 
     const created_by = req.user ? Number(req.user.id) : null;
     console.log("Creating user by:", created_by, req.body, req.file);
@@ -327,6 +331,7 @@ export async function createUser(req: any, res: Response): Promise<void> {
         phone,
         manager_id: Number(manager_id),
         avatar: avatarUrl,
+        signature: signature !== undefined && String(signature).trim() ? String(signature).trim() : null,
         created_by,
       },
       include: {
@@ -378,7 +383,10 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       phone,
       manager_id,
       is_active,
+      signature,
     } = req.body;
+
+    await ensureUserSignatureColumn();
 
     const existing_user = await prisma.users.findUnique({ where: { id } });
     if (!existing_user) {
@@ -416,6 +424,9 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
     if (phone !== undefined) update_data.phone = phone;
     if (manager_id !== undefined) update_data.manager_id = Number(manager_id);
     if (is_active !== undefined) update_data.is_active = Boolean(is_active);
+    if (signature !== undefined) {
+      update_data.signature = String(signature).trim() ? String(signature).trim() : null;
+    }
     if (password) update_data.password_hash = await bcrypt.hash(password, 10);
     if (password_hash)
       update_data.password_hash = await bcrypt.hash(password_hash, 10);

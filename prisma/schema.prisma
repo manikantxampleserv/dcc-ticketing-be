@@ -16,6 +16,7 @@ model users {
   last_name                                String                  @db.NVarChar(100)
   phone                                    String?                 @db.NVarChar(50)
   avatar                                   String?                 @db.NVarChar(500)
+  signature                                String?                 @db.NVarChar(Max)
   is_active                                Boolean?                @default(true)
   last_login_at                            DateTime?
   created_at                               DateTime?               @default(now(), map: "DF__Users__CreatedAt__00DF2177")
@@ -185,6 +186,7 @@ model companies {
   contact_email String?     @db.NVarChar(255)
   contact_phone String?     @db.NVarChar(50)
   address       String?     @db.NVarChar(500)
+  signature     String?     @db.NVarChar(Max)
   is_active     Boolean?    @default(true)
   created_at    DateTime?   @default(now(), map: "DF__Companies__Creat__267ABA7A")
   updated_at    DateTime?   @default(now(), map: "DF__Companies__Updat__276EDEB3")
@@ -208,6 +210,8 @@ model customers {
   companies                companies                  @relation(fields: [company_id], references: [id], onUpdate: NoAction)
   support_type             Int?
   server_hosted_on         String?                    @db.NVarChar(200)
+  server_details           String?                    @db.NVarChar(Max)
+  total_ticket_limit       Int?
   signed_waiver_form       String?                    @db.NVarChar(200)
   l1_support_applicable    String?                    @db.NVarChar(200)
   l1_support_hours         String?                    @db.NVarChar(200)

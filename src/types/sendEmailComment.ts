@@ -5,6 +5,10 @@ import {
   filterAllowedEmails,
   normalizeUniqueEmails,
 } from "../utils/emailWhitelist";
+import {
+  formatUserSignatureHtml,
+  getUserSignatureById,
+} from "../utils/userSignature";
 const prisma = new PrismaClient();
 
 interface EmailConfigurationRecord {
@@ -348,6 +352,19 @@ class EmailService {
     </div>`
           : "";
 
+      const senderUserId = Number(
+        comment?.ticket_comment_users?.id ||
+          comment?.users?.id ||
+          comment?.user_id ||
+          comment?.senderUserId ||
+          0,
+      );
+      const userSignature =
+        comment?.ticket_comment_users?.signature ??
+        comment?.users?.signature ??
+        (senderUserId ? await getUserSignatureById(senderUserId) : null);
+      const signatureHtml = formatUserSignatureHtml(userSignature);
+
       // Download attachments and build conversation HTML in parallel
       const [downloadedAttachments, htmlContent] = await Promise.all([
         Promise.all(
@@ -370,7 +387,13 @@ class EmailService {
             }
           }),
         ),
-        this.ticketCommentConversation(ticket, agentName, comment, imageHtml),
+        this.ticketCommentConversation(
+          ticket,
+          agentName,
+          comment,
+          imageHtml,
+          signatureHtml,
+        ),
       ]);
 
       const emailAttachments = downloadedAttachments.filter(Boolean);
@@ -446,6 +469,7 @@ class EmailService {
     agentName: string,
     comment: any,
     imageHtml: string,
+    signatureHtml: string = "",
   ): Promise<string> {
     try {
       const isSeparatedEmail = typeof comment === "string";
@@ -523,6 +547,7 @@ class EmailService {
                    ? comment
                    : (comment?.comment_text || "").replace(/\n/g, "<br>")
                }
+               ${signatureHtml}
                </div>
                </div>
                ${imageHtml || ""}

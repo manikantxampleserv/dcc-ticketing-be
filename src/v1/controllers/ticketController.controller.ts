@@ -16,6 +16,7 @@ import notificationService from "../services/notification";
 import { BusinessHoursAwareSLAMonitoringService } from "utils/SLAMonitoringService";
 import { replaceBase64ImagesWithUrls } from "types/emailImageExtractor";
 import { emitTicketCreated, emitTicketUpdated } from "../../utils/realtime";
+import { ensureCustomerExtendedColumns } from "../../utils/customerColumns";
 
 const prisma = new PrismaClient();
 
@@ -814,6 +815,7 @@ export const ticketController = {
           await sendSatisfactionEmail({
             body: "Resolved",
             ticketId: updatedTicket.id,
+            companyId: updatedTicket?.customers?.company_id || null,
             requesterEmail:
               updatedTicket?.customer_email ||
               updatedTicket?.customers?.email ||
@@ -1524,6 +1526,7 @@ export const ticketController = {
   },
   async getTicketById(req: any, res: Response): Promise<void> {
     try {
+      await ensureCustomerExtendedColumns();
       const id = Number(req.params.id);
       const ticket = await prisma.tickets.findUnique({
         where: { id },
@@ -1604,6 +1607,18 @@ export const ticketController = {
               last_name: true,
               email: true,
               phone: true,
+              job_title: true,
+              support_type: true,
+              server_hosted_on: true,
+              server_details: true,
+              total_ticket_limit: true,
+              signed_waiver_form: true,
+              l1_support_applicable: true,
+              l1_support_hours: true,
+              l1_support_used_hours: true,
+              customer_support_type: {
+                select: { id: true, category_name: true },
+              },
               companies: { select: { id: true, company_name: true } },
             },
           },
@@ -1615,12 +1630,86 @@ export const ticketController = {
         },
       });
 
-      if (!ticket) res.error("Ticket not found", 404);
-      res.success(
-        "Ticket fetched successfully",
-        serializeTicket(ticket, true),
-        200,
-      );
+      if (!ticket) {
+        res.error("Ticket not found", 404);
+        return;
+      }
+
+      // Resolve customer defaults & ticket history (by linked customer or matching email)
+      let resolvedCustomer = ticket.customers;
+      if (!resolvedCustomer && ticket.customer_email) {
+        resolvedCustomer = await prisma.customers.findFirst({
+          where: { email: ticket.customer_email },
+          select: {
+            id: true,
+            company_id: true,
+            first_name: true,
+            last_name: true,
+            email: true,
+            phone: true,
+            job_title: true,
+            support_type: true,
+            server_hosted_on: true,
+            server_details: true,
+            total_ticket_limit: true,
+            signed_waiver_form: true,
+            l1_support_applicable: true,
+            l1_support_hours: true,
+            l1_support_used_hours: true,
+            customer_support_type: {
+              select: { id: true, category_name: true },
+            },
+            companies: { select: { id: true, company_name: true } },
+          },
+        });
+      }
+
+      const historyWhere = resolvedCustomer?.id
+        ? resolvedCustomer.email
+          ? {
+              OR: [
+                { customer_id: resolvedCustomer.id },
+                { customer_email: resolvedCustomer.email },
+              ],
+            }
+          : { customer_id: resolvedCustomer.id }
+        : ticket.customer_email
+          ? { customer_email: ticket.customer_email }
+          : null;
+
+      let customerTicketCount = 0;
+      let customerTicketHistory: any[] = [];
+
+      if (historyWhere) {
+        const [countRes, historyRes] = await Promise.all([
+          prisma.tickets.count({ where: historyWhere }),
+          prisma.tickets.findMany({
+            where: historyWhere,
+            orderBy: { created_at: "desc" },
+            take: 5,
+            select: {
+              id: true,
+              ticket_number: true,
+              subject: true,
+              status: true,
+              sla_status: true,
+              created_at: true,
+              sla_priority: { select: { id: true, priority: true } },
+            },
+          }),
+        ]);
+        customerTicketCount = countRes;
+        customerTicketHistory = historyRes;
+      }
+
+      const serialized = {
+        ...serializeTicket(ticket, true),
+        customers: resolvedCustomer || undefined,
+        customer_ticket_count: customerTicketCount,
+        customer_ticket_history: customerTicketHistory,
+      };
+
+      res.success("Ticket fetched successfully", serialized, 200);
     } catch (error: any) {
       console.log("Error : ", error);
       res.error(error.message);
@@ -2875,6 +2964,7 @@ export const ticketController = {
               ...comment,
               imageUrls,
               mailInternal: new_is_internal,
+              senderUserId: user_id ? Number(user_id) : req?.user?.id,
             },
             additionalEmails,
           ).catch(console.error);

@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { paginate } from "../../utils/pagination";
 import { validationResult } from "express-validator";
+import { ensureCompanySignatureColumn } from "../../utils/userSignature";
 const prisma = new PrismaClient();
 
 const serializeCompany = (
@@ -15,6 +16,7 @@ const serializeCompany = (
   contact_email: company.contact_email,
   contact_phone: company.contact_phone,
   address: company.address,
+  signature: company.signature || "",
   is_active: company.is_active ? "Y" : "N",
   ...(includeCreatedAt && { created_at: company.created_at }),
   ...(includeUpdatedAt && { updated_at: company.updated_at }),
@@ -44,8 +46,11 @@ export const companyController = {
         contact_email,
         contact_phone,
         address,
+        signature,
         is_active,
       } = req.body;
+
+      await ensureCompanySignatureColumn();
 
       const company = await prisma.companies.create({
         data: {
@@ -54,6 +59,10 @@ export const companyController = {
           contact_email,
           contact_phone,
           address,
+          signature:
+            signature !== undefined && String(signature).trim()
+              ? String(signature).trim()
+              : null,
           is_active,
         },
         include: {
@@ -81,6 +90,7 @@ export const companyController = {
 
         return;
       }
+      await ensureCompanySignatureColumn();
       const id = Number(req.params.id);
       const company = await prisma.companies.findUnique({ where: { id } });
 
@@ -100,7 +110,8 @@ export const companyController = {
 
   async updateCompany(req: Request, res: Response): Promise<void> {
     try {
-      const { created_at, updated_at, ...companyData } = req.body;
+      await ensureCompanySignatureColumn();
+      const { created_at, updated_at, signature, ...companyData } = req.body;
 
       if ("id" in companyData) {
         delete companyData.id;
@@ -109,6 +120,12 @@ export const companyController = {
       if (companyData.is_active !== undefined) {
         companyData.is_active =
           companyData.is_active === true || companyData.is_active === "true";
+      }
+
+      if (signature !== undefined) {
+        companyData.signature = String(signature).trim()
+          ? String(signature).trim()
+          : null;
       }
 
       const company = await prisma.companies.update({
@@ -209,6 +226,7 @@ export const companyController = {
 
   async getAllCompany(req: Request, res: Response): Promise<void> {
     try {
+      await ensureCompanySignatureColumn();
       const { page = "1", limit = "10", search = "" } = req.query;
       const page_num = parseInt(page as string, 10);
       const limit_num = parseInt(limit as string, 10);

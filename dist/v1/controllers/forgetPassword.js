@@ -19,39 +19,48 @@ const sendForgetPasswordEmail_1 = require("../../types/sendForgetPasswordEmail")
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const prisma = new client_1.PrismaClient();
 const forgotPassword = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
-    const { FRONTEND_URL, email } = req.body;
-    const user = yield prisma.users.findFirst({
-        where: { email, is_active: true },
-        select: { id: true, email: true, first_name: true, last_name: true },
-    });
-    // ✅ Prevent email enumeration
-    if (!user) {
-        return res.status(400).json({
-            success: false,
-            message: "User with this email does not exist.",
+    var _a, _b;
+    try {
+        const rawEmail = (_a = req.body) === null || _a === void 0 ? void 0 : _a.email;
+        const email = typeof rawEmail === "string" ? rawEmail.trim() : "";
+        if (!email) {
+            return res.status(400).json({
+                success: false,
+                message: "Email is required.",
+            });
+        }
+        const frontendBase = String(((_b = req.body) === null || _b === void 0 ? void 0 : _b.FRONTEND_URL) ||
+            process.env.FRONTEND_URL ||
+            req.headers.origin ||
+            "https://ticketing.dcctz.com").replace(/\/+$/, "");
+        const user = yield prisma.users.findFirst({
+            where: { email, is_active: true },
+            select: { id: true, email: true, first_name: true, last_name: true },
         });
-        // return res.json({
-        //   message: "If account exists, reset email sent",
-        // });
-    }
-    /* ---------------- RESET LINK (UNCHANGED) ---------------- */
-    const token = (0, passwordResetToken_1.generateResetToken)(user);
-    const resetUrl = `${FRONTEND_URL}/reset-password?token=${encodeURIComponent(token)}`;
-    /* ---------------- OTP GENERATION ---------------- */
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    yield prisma.users.update({
-        where: { id: user.id },
-        data: {
-            reset_otp: otp,
-            reset_otp_expiry: new Date(Date.now() + 10 * 60 * 1000), // 10 min
-            reset_otp_attempts: 0,
-        },
-    });
-    /* ---------------- SEND EMAIL ---------------- */
-    yield (0, sendForgetPasswordEmail_1.sendSystemEmail)({
-        to: user.email,
-        subject: "Password Reset Request – Ticketing System",
-        html: `
+        if (!user) {
+            return res.status(400).json({
+                success: false,
+                message: "No active user found with this email.",
+            });
+        }
+        /* ---------------- RESET LINK ---------------- */
+        const token = (0, passwordResetToken_1.generateResetToken)(user);
+        const resetUrl = `${frontendBase}/reset-password?token=${encodeURIComponent(token)}`;
+        /* ---------------- OTP GENERATION ---------------- */
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        yield prisma.users.update({
+            where: { id: user.id },
+            data: {
+                reset_otp: otp,
+                reset_otp_expiry: new Date(Date.now() + 10 * 60 * 1000), // 10 min
+                reset_otp_attempts: 0,
+            },
+        });
+        /* ---------------- SEND EMAIL ---------------- */
+        yield (0, sendForgetPasswordEmail_1.sendSystemEmail)({
+            to: user.email,
+            subject: "Password Reset Request – Ticketing System",
+            html: `
     <div style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
       <p>Dear ${user.first_name} ${user.last_name},</p>
 
@@ -119,89 +128,161 @@ const forgotPassword = (req, res) => __awaiter(void 0, void 0, void 0, function*
       </p>
     </div>
   `,
-    });
-    res.json({ message: "Reset email sent" });
+        });
+        return res.json({
+            success: true,
+            message: "Reset link and OTP sent to your email.",
+        });
+    }
+    catch (error) {
+        console.error("❌ Error in forgotPassword:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to send password reset email. Please try again.",
+        });
+    }
 });
 exports.forgotPassword = forgotPassword;
 const resetPassword = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {
         const { token } = req.params;
         const { password } = req.body;
+        if (!password || String(password).length < 6) {
+            return res.status(400).json({
+                success: false,
+                message: "Password must be at least 6 characters long.",
+            });
+        }
         const payload = (0, passwordResetToken_1.verifyResetToken)(token);
         if (payload.type !== "password_reset") {
-            return res.status(400).json({ message: "Invalid token" });
+            return res.status(400).json({ success: false, message: "Invalid token" });
         }
-        const passwordHash = yield bcryptjs_1.default.hash(password, 12);
+        const passwordHash = yield bcryptjs_1.default.hash(String(password), 12);
         yield prisma.users.update({
             where: { id: payload.uid },
             data: {
                 password_hash: passwordHash,
+                reset_otp: null,
+                reset_otp_expiry: null,
+                reset_otp_attempts: 0,
                 updated_at: new Date(),
             },
         });
-        res.json({ message: "Password reset successful" });
+        return res.json({ success: true, message: "Password reset successful" });
     }
     catch (err) {
         return res.status(400).json({
+            success: false,
             message: "Reset link invalid or expired",
         });
     }
 });
 exports.resetPassword = resetPassword;
 const verifyResetOtp = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
-    const { email, otp } = req.body;
-    const user = yield prisma.users.findFirst({
-        where: {
-            email,
-            reset_otp_expiry: { gt: new Date() },
-        },
-    });
-    if (!user || user.reset_otp !== otp) {
-        if (user) {
+    var _a, _b, _c;
+    try {
+        const email = typeof ((_a = req.body) === null || _a === void 0 ? void 0 : _a.email) === "string" ? req.body.email.trim() : "";
+        const otp = typeof ((_b = req.body) === null || _b === void 0 ? void 0 : _b.otp) === "string" || typeof ((_c = req.body) === null || _c === void 0 ? void 0 : _c.otp) === "number"
+            ? String(req.body.otp).trim()
+            : "";
+        if (!email || !otp) {
+            return res.status(400).json({
+                success: false,
+                message: "Email and OTP are required.",
+            });
+        }
+        const user = yield prisma.users.findFirst({
+            where: {
+                email,
+                is_active: true,
+                reset_otp_expiry: { gt: new Date() },
+            },
+        });
+        if (!user || !user.reset_otp) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid or expired OTP.",
+            });
+        }
+        if ((user.reset_otp_attempts || 0) >= 5) {
+            return res
+                .status(429)
+                .json({ success: false, message: "Too many invalid attempts. Please request a new OTP." });
+        }
+        if (user.reset_otp !== otp) {
             yield prisma.users.update({
                 where: { id: user.id },
                 data: { reset_otp_attempts: { increment: 1 } },
             });
+            return res.status(400).json({
+                success: false,
+                message: "Invalid or expired OTP.",
+            });
         }
-        return res.status(400).json({
+        return res.status(200).json({ success: true, message: "OTP verified successfully" });
+    }
+    catch (error) {
+        console.error("❌ Error in verifyResetOtp:", error);
+        return res.status(500).json({
             success: false,
-            message: "Invalid or expired OTP.",
+            message: "Failed to verify OTP. Please try again.",
         });
     }
-    if ((user.reset_otp_attempts || 0) >= 5) {
-        return res
-            .status(429)
-            .json({ success: false, message: "Too many attempts" });
-    }
-    res.status(200).json({ message: "OTP verified successfully" });
 });
 exports.verifyResetOtp = verifyResetOtp;
 const resetPasswordWithOtp = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
-    const { email, password } = req.body;
-    const user = yield prisma.users.findFirst({
-        where: {
-            email,
-            reset_otp_expiry: { gt: new Date() },
-        },
-    });
-    if (!user) {
-        return res.status(400).json({
-            success: false,
-            message: "User with this email does not exist.",
+    var _a, _b, _c, _d;
+    try {
+        const email = typeof ((_a = req.body) === null || _a === void 0 ? void 0 : _a.email) === "string" ? req.body.email.trim() : "";
+        const otp = ((_b = req.body) === null || _b === void 0 ? void 0 : _b.otp) !== undefined && ((_c = req.body) === null || _c === void 0 ? void 0 : _c.otp) !== null
+            ? String(req.body.otp).trim()
+            : "";
+        const password = ((_d = req.body) === null || _d === void 0 ? void 0 : _d.password) ? String(req.body.password) : "";
+        if (!email || !password) {
+            return res.status(400).json({
+                success: false,
+                message: "Email and new password are required.",
+            });
+        }
+        if (password.length < 6) {
+            return res.status(400).json({
+                success: false,
+                message: "Password must be at least 6 characters long.",
+            });
+        }
+        const user = yield prisma.users.findFirst({
+            where: {
+                email,
+                is_active: true,
+                reset_otp: { not: null },
+                reset_otp_expiry: { gt: new Date() },
+            },
         });
-        // return res.status(400).json({ message: "OTP verification required" });
+        if (!user || (otp && user.reset_otp !== otp)) {
+            return res.status(400).json({
+                success: false,
+                message: "OTP session is invalid or expired. Please verify OTP again.",
+            });
+        }
+        const passwordHash = yield bcryptjs_1.default.hash(password, 12);
+        yield prisma.users.update({
+            where: { id: user.id },
+            data: {
+                password_hash: passwordHash,
+                reset_otp: null,
+                reset_otp_expiry: null,
+                reset_otp_attempts: 0,
+                updated_at: new Date(),
+            },
+        });
+        return res.status(200).json({ success: true, message: "Password reset successful" });
     }
-    const passwordHash = yield bcryptjs_1.default.hash(password, 12);
-    yield prisma.users.update({
-        where: { id: user.id },
-        data: {
-            password_hash: passwordHash,
-            reset_otp: null,
-            reset_otp_expiry: null,
-            reset_otp_attempts: 0,
-            updated_at: new Date(),
-        },
-    });
-    res.status(200).json({ message: "Password reset successful" });
+    catch (error) {
+        console.error("❌ Error in resetPasswordWithOtp:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to reset password. Please try again.",
+        });
+    }
 });
 exports.resetPasswordWithOtp = resetPasswordWithOtp;

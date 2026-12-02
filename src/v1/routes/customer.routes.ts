@@ -17,6 +17,11 @@ router.post(
   customerController.createCustomer,
 );
 router.get(
+  "/customers/:id/tickets",
+  authenticateToken,
+  customerController.getCustomerTickets,
+);
+router.get(
   "/customers/:id",
   authenticateToken,
   customerController.getCustomerById,

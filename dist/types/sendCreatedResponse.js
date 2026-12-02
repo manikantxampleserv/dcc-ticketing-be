@@ -17,6 +17,7 @@ exports.warmMailerCache = warmMailerCache;
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const client_1 = require("@prisma/client");
 const emailWhitelist_1 = require("../utils/emailWhitelist");
+const userSignature_1 = require("../utils/userSignature");
 const prisma = new client_1.PrismaClient();
 let cachedTransporter = null;
 let cachedTransportKey = null;
@@ -201,7 +202,7 @@ function warmMailerCache() {
 //     html,
 //   });
 // };
-const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function* ({ ticketId, requesterEmail, ticketNumber, requesterName, subject, originalMessageId, cc, }) {
+const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function* ({ ticketId, requesterEmail, ticketNumber, requesterName, subject, description, companyId, originalMessageId, cc, }) {
     try {
         if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
             console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping auto-reply for #${ticketNumber}`);
@@ -214,7 +215,10 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
             return null;
         }
         const allowedCc = cc ? (0, emailWhitelist_1.filterAllowedEmails)(cc) : [];
-        const { transporter, fromEmail, fromName, autoReplyMessage } = yield getMailer();
+        const [{ transporter, fromEmail, fromName, autoReplyMessage }, companySignature] = yield Promise.all([
+            getMailer(),
+            (0, userSignature_1.getCompanySignature)({ companyId, requesterEmail }),
+        ]);
         const domain = fromEmail.includes("@")
             ? fromEmail.split("@")[1]
             : "dcctz.com";
@@ -222,6 +226,17 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
         const customReplyBlock = autoReplyMessage
             ? `<p>${autoReplyMessage}</p>`
             : `<p>Your request has been received and a support ticket has been created.</p>`;
+        const descriptionBlock = (description === null || description === void 0 ? void 0 : description.trim())
+            ? `
+        <div style="margin: 16px 0; padding: 12px 16px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px;">
+          <p style="margin: 0 0 8px 0; font-size: 13px; font-weight: 600; color: #374151;">Description:</p>
+          <div style="font-size: 14px; color: #374151; line-height: 1.5; word-break: break-word;">
+            ${description}
+          </div>
+        </div>
+      `
+            : "";
+        const companySignatureHtml = (0, userSignature_1.formatUserSignatureHtml)(companySignature);
         const htmlContent = `
       <div style="font-family: Arial, sans-serif; padding: 16px; color: #333; line-height: 1.5;">
         <h2 style="margin-top: 0; color: #1f2937;">Ticket Created Successfully</h2>
@@ -231,7 +246,9 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
           <p style="margin: 4px 0;"><b>Ticket Number:</b> #${ticketNumber}</p>
           <p style="margin: 4px 0;"><b>Subject:</b> ${subject}</p>
         </div>
+        ${descriptionBlock}
         <p>Our team will review your request and respond shortly. Simply <strong>reply directly to this email</strong> to add comments or attachments to this ticket.</p>
+        ${companySignatureHtml}
         <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;" />
         <small style="color: #6b7280;">Please keep the ticket reference [#${ticketNumber}] in the subject line when replying.</small>
       </div>

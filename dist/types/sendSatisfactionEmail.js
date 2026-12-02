@@ -17,6 +17,7 @@ exports.sendSatisfactionEmail = void 0;
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const emailWhitelist_1 = require("../utils/emailWhitelist");
+const userSignature_1 = require("../utils/userSignature");
 const JWT_SECRET = process.env.JWT_SECRET;
 const BASE_URL = process.env.PUBLIC_BASE_URL ||
     "https://ticketing_app_api.dcctz.com/api/v1";
@@ -25,7 +26,7 @@ function signFeedbackToken({ ticketId, email, }) {
         expiresIn: "1d",
     });
 }
-const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* ({ body = "", ticketId, ticketNumber, requesterEmail, requesterName, }) {
+const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* ({ body = "", ticketId, ticketNumber, requesterEmail, requesterName, companyId, }) {
     if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
         console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping satisfaction email for #${ticketNumber}`);
         return;
@@ -46,6 +47,11 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
             pass: process.env.SMTP_PASSWORD,
         },
     });
+    const companySignature = yield (0, userSignature_1.getCompanySignature)({
+        companyId,
+        requesterEmail,
+    });
+    const companySignatureHtml = (0, userSignature_1.formatUserSignatureHtml)(companySignature);
     const html = (body === "Resolved" ? "" : body) +
         `
     <p>Hi ${requesterName || ""},</p>
@@ -64,6 +70,7 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
       </a>
     </p>
     <p style="font-size:12px;color:#666">This is a one-click link to record your response.</p>
+    ${companySignatureHtml}
   `;
     const fromAddress = process.env.MAIL_FROM ||
         (process.env.SMTP_USERNAME

@@ -1,0 +1,166 @@
+"use strict";
+var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ensureUserSignatureColumn = ensureUserSignatureColumn;
+exports.ensureCompanySignatureColumn = ensureCompanySignatureColumn;
+exports.getCompanySignature = getCompanySignature;
+exports.getUserSignatureById = getUserSignatureById;
+exports.formatUserSignatureHtml = formatUserSignatureHtml;
+const prisma_config_1 = __importDefault(require("./prisma.config"));
+let columnChecked = false;
+let companyColumnChecked = false;
+/**
+ * Ensures `users.signature` exists in SQL Server without requiring manual migration.
+ */
+function ensureUserSignatureColumn() {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (columnChecked)
+            return;
+        try {
+            yield prisma_config_1.default.$executeRawUnsafe("IF COL_LENGTH('users', 'signature') IS NULL ALTER TABLE users ADD signature NVARCHAR(MAX) NULL;");
+            columnChecked = true;
+        }
+        catch (err) {
+            console.warn("⚠️ Could not verify users.signature column:", err);
+        }
+    });
+}
+/**
+ * Ensures `companies.signature` exists in SQL Server without requiring manual migration.
+ */
+function ensureCompanySignatureColumn() {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (companyColumnChecked)
+            return;
+        try {
+            yield prisma_config_1.default.$executeRawUnsafe("IF COL_LENGTH('companies', 'signature') IS NULL ALTER TABLE companies ADD signature NVARCHAR(MAX) NULL;");
+            companyColumnChecked = true;
+        }
+        catch (err) {
+            console.warn("⚠️ Could not verify companies.signature column:", err);
+        }
+    });
+}
+/**
+ * Resolves a company email signature by explicit companyId, customer/domain match,
+ * or default active company with a signature.
+ */
+function getCompanySignature(_a) {
+    return __awaiter(this, arguments, void 0, function* ({ companyId, requesterEmail, }) {
+        var _b, _c, _d, _e, _f, _g, _h, _j;
+        yield ensureCompanySignatureColumn();
+        try {
+            if (companyId) {
+                const rows = yield prisma_config_1.default.$queryRaw `
+        SELECT TOP 1 signature FROM companies WHERE id = ${Number(companyId)}
+      `;
+                const sig = (_c = (_b = rows === null || rows === void 0 ? void 0 : rows[0]) === null || _b === void 0 ? void 0 : _b.signature) === null || _c === void 0 ? void 0 : _c.trim();
+                if (sig)
+                    return sig;
+            }
+            const email = (requesterEmail || "").trim().toLowerCase();
+            if (email) {
+                const customerCompanyRows = yield prisma_config_1.default.$queryRaw `
+        SELECT TOP 1 co.signature
+        FROM customers c
+        INNER JOIN companies co ON co.id = c.company_id
+        WHERE LOWER(c.email) = ${email}
+          AND co.signature IS NOT NULL
+          AND LTRIM(RTRIM(CAST(co.signature AS NVARCHAR(MAX)))) <> ''
+      `;
+                const custSig = (_e = (_d = customerCompanyRows === null || customerCompanyRows === void 0 ? void 0 : customerCompanyRows[0]) === null || _d === void 0 ? void 0 : _d.signature) === null || _e === void 0 ? void 0 : _e.trim();
+                if (custSig)
+                    return custSig;
+                const domain = email.includes("@") ? email.split("@")[1] : "";
+                if (domain) {
+                    const domainRows = yield prisma_config_1.default.$queryRaw `
+          SELECT TOP 1 signature
+          FROM companies
+          WHERE LOWER(domain) = ${domain}
+            AND signature IS NOT NULL
+            AND LTRIM(RTRIM(CAST(signature AS NVARCHAR(MAX)))) <> ''
+        `;
+                    const domainSig = (_g = (_f = domainRows === null || domainRows === void 0 ? void 0 : domainRows[0]) === null || _f === void 0 ? void 0 : _f.signature) === null || _g === void 0 ? void 0 : _g.trim();
+                    if (domainSig)
+                        return domainSig;
+                }
+            }
+            const defaultRows = yield prisma_config_1.default.$queryRaw `
+      SELECT TOP 1 signature
+      FROM companies
+      WHERE (is_active = 1 OR is_active IS NULL)
+        AND signature IS NOT NULL
+        AND LTRIM(RTRIM(CAST(signature AS NVARCHAR(MAX)))) <> ''
+      ORDER BY id ASC
+    `;
+            const defaultSig = (_j = (_h = defaultRows === null || defaultRows === void 0 ? void 0 : defaultRows[0]) === null || _h === void 0 ? void 0 : _h.signature) === null || _j === void 0 ? void 0 : _j.trim();
+            return defaultSig || null;
+        }
+        catch (err) {
+            console.warn("⚠️ Failed to load company signature:", err);
+            return null;
+        }
+    });
+}
+/**
+ * Fetches a user's email signature, falling back to raw SQL if Prisma client is stale.
+ */
+function getUserSignatureById(userId) {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a;
+        const id = Number(userId);
+        if (!id || Number.isNaN(id))
+            return null;
+        yield ensureUserSignatureColumn();
+        try {
+            const rows = yield prisma_config_1.default.$queryRaw `
+      SELECT TOP 1 signature FROM users WHERE id = ${id}
+    `;
+            const sig = (_a = rows === null || rows === void 0 ? void 0 : rows[0]) === null || _a === void 0 ? void 0 : _a.signature;
+            return sig && sig.trim() ? sig.trim() : null;
+        }
+        catch (err) {
+            console.warn("⚠️ Failed to load user signature:", err);
+            return null;
+        }
+    });
+}
+/**
+ * Escapes HTML special characters when rendering plain-text signatures.
+ */
+function escapeHtml(value) {
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+/**
+ * Formats a user's signature into an email-ready HTML block.
+ */
+function formatUserSignatureHtml(signature) {
+    const raw = (signature || "").trim();
+    if (!raw)
+        return "";
+    const looksLikeHtml = /<(?:br|p|div|span|strong|b|em|i|a|table|img)\b/i.test(raw);
+    const contentHtml = looksLikeHtml
+        ? raw
+        : escapeHtml(raw).replace(/\r?\n/g, "<br>");
+    return `
+    <div style="margin-top: 14px; padding-top: 10px; border-top: 1px solid #d1d5db; font-size: 13px; color: #4b5563; line-height: 1.5;">
+      ${contentHtml}
+    </div>
+  `;
+}

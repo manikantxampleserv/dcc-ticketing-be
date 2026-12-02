@@ -4,6 +4,7 @@ import bcryptjs from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { AuthRequest } from "../../middlewares/auth";
 import logger from "../../config/logger";
+import { ensureUserSignatureColumn } from "../../utils/userSignature";
 
 export function sendError(
   res: Response,
@@ -111,16 +112,22 @@ export async function register(req: Request, res: Response): Promise<void> {
 
 export async function login(req: Request, res: Response): Promise<void> {
   try {
-    const { email, password } = req.body;
+    const rawEmail = req.body?.email;
+    const email = typeof rawEmail === "string" ? rawEmail.trim() : "";
+    const password = req.body?.password ? String(req.body.password) : "";
     logger.info(`Login attempt for email: ${email}`);
 
     if (!email || !password) {
       res.status(400).json({
+        success: false,
+        message: "Email and password are required.",
         error: "Missing required fields",
         required: ["email", "password"],
       });
       return;
     }
+
+    await ensureUserSignatureColumn();
 
     const user = await prisma.users.findUnique({
       where: { email },
@@ -171,6 +178,7 @@ export async function login(req: Request, res: Response): Promise<void> {
       role_id_id: user.role_id,
       department_id: user.department_id,
       role_name: user.user_role?.name || "",
+      signature: user.signature || "",
     };
 
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: "24h" });
@@ -217,6 +225,8 @@ export async function getProfile(
       return;
     }
 
+    await ensureUserSignatureColumn();
+
     const user = await prisma.users.findUnique({
       where: { id: userId },
       select: {
@@ -229,6 +239,7 @@ export async function getProfile(
         department_id: true,
         phone: true,
         avatar: true,
+        signature: true,
         is_active: true,
         last_login_at: true,
         created_at: true,
@@ -296,7 +307,9 @@ export async function updateProfile(
       return;
     }
 
-    const { first_name, last_name, phone, avatar, department_id } = req.body;
+    const { first_name, last_name, phone, avatar, department_id, signature } = req.body;
+
+    await ensureUserSignatureColumn();
 
     const existingUser = await prisma.users.findUnique({
       where: { id: userId },
@@ -318,6 +331,9 @@ export async function updateProfile(
     if (phone !== undefined) updateData.phone = phone;
     if (avatar !== undefined) updateData.avatar = avatar;
     if (department_id !== undefined) updateData.department_id = department_id;
+    if (signature !== undefined) {
+      updateData.signature = String(signature).trim() ? String(signature).trim() : null;
+    }
 
     const updatedUser = await prisma.users.update({
       where: { id: userId },
@@ -332,6 +348,7 @@ export async function updateProfile(
         department_id: true,
         phone: true,
         avatar: true,
+        signature: true,
         is_active: true,
         last_login_at: true,
         created_at: true,
