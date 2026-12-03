@@ -1678,11 +1678,18 @@ export const ticketController = {
           : null;
 
       let customerTicketCount = 0;
+      let customerYearTicketCount = 0;
       let customerTicketHistory: any[] = [];
 
       if (historyWhere) {
-        const [countRes, historyRes] = await Promise.all([
+        const yearStart = new Date(new Date().getFullYear(), 0, 1);
+        const [countRes, yearCountRes, historyRes] = await Promise.all([
           prisma.tickets.count({ where: historyWhere }),
+          prisma.tickets.count({
+            where: {
+              AND: [historyWhere, { created_at: { gte: yearStart } }],
+            },
+          }),
           prisma.tickets.findMany({
             where: historyWhere,
             orderBy: { created_at: "desc" },
@@ -1699,6 +1706,7 @@ export const ticketController = {
           }),
         ]);
         customerTicketCount = countRes;
+        customerYearTicketCount = yearCountRes;
         customerTicketHistory = historyRes;
       }
 
@@ -1706,6 +1714,7 @@ export const ticketController = {
         ...serializeTicket(ticket, true),
         customers: resolvedCustomer || undefined,
         customer_ticket_count: customerTicketCount,
+        customer_year_ticket_count: customerYearTicketCount,
         customer_ticket_history: customerTicketHistory,
       };
 
@@ -1936,9 +1945,26 @@ export const ticketController = {
         };
       }
       if (customer_id) {
-        filters.customer_id = {
-          equals: Number(customer_id),
-        };
+        const custIdNum = Number(customer_id);
+        const targetCustomer = await prisma.customers.findUnique({
+          where: { id: custIdNum },
+          select: { email: true },
+        });
+        if (targetCustomer?.email) {
+          filters.AND = [
+            ...(Array.isArray(filters.AND) ? filters.AND : []),
+            {
+              OR: [
+                { customer_id: { equals: custIdNum } },
+                { customer_email: { equals: targetCustomer.email } },
+              ],
+            },
+          ];
+        } else {
+          filters.customer_id = {
+            equals: custIdNum,
+          };
+        }
       }
       if (priorityFilter) {
         filters.sla_priority = {
@@ -2282,9 +2308,26 @@ export const ticketController = {
         };
       }
       if (customer_id) {
-        filters.customer_id = {
-          equals: Number(customer_id),
-        };
+        const custIdNum = Number(customer_id);
+        const targetCustomer = await prisma.customers.findUnique({
+          where: { id: custIdNum },
+          select: { email: true },
+        });
+        if (targetCustomer?.email) {
+          filters.AND = [
+            ...(Array.isArray(filters.AND) ? filters.AND : []),
+            {
+              OR: [
+                { customer_id: { equals: custIdNum } },
+                { customer_email: { equals: targetCustomer.email } },
+              ],
+            },
+          ];
+        } else {
+          filters.customer_id = {
+            equals: custIdNum,
+          };
+        }
       }
       if (priorityFilter) {
         filters.sla_priority = {
@@ -2785,6 +2828,7 @@ export const ticketController = {
         comment_type,
         is_internal = true,
         mentioned_users,
+        include_signature,
       } = req.body;
       // const user_id = null;
       const user_id = req?.user?.id; // Assuming you have user auth middleware
@@ -2887,6 +2931,11 @@ export const ticketController = {
       const new_is_internal =
         is_internal === true ||
         String(is_internal).toLowerCase() === "true";
+      const shouldIncludeSignature =
+        include_signature === undefined
+          ? true
+          : include_signature === true ||
+            String(include_signature).toLowerCase() === "true";
       const resolvedCommentType =
         typeof comment_type === "string" && comment_type.trim()
           ? comment_type.trim()
@@ -2965,6 +3014,7 @@ export const ticketController = {
               imageUrls,
               mailInternal: new_is_internal,
               senderUserId: user_id ? Number(user_id) : req?.user?.id,
+              includeSignature: shouldIncludeSignature,
             },
             additionalEmails,
           ).catch(console.error);

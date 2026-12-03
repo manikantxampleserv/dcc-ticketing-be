@@ -1,4 +1,13 @@
 "use strict";
+var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -10,6 +19,7 @@ exports.requireAdmin = requireAdmin;
 exports.requireManagerOrAdmin = requireManagerOrAdmin;
 exports.requireSelfOrAdmin = requireSelfOrAdmin;
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
+const prisma_config_1 = __importDefault(require("../utils/prisma.config"));
 function authenticateToken(req, res, next) {
     const authHeader = req.headers["authorization"];
     const token = authHeader && authHeader.split(" ")[1];
@@ -35,21 +45,47 @@ function authenticateToken(req, res, next) {
         }
     }
 }
+function getEffectiveRoleName(user) {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a;
+        const tokenRole = (user.role || user.role_name || "").trim();
+        if (tokenRole)
+            return tokenRole;
+        if (!user.id)
+            return "";
+        try {
+            const dbUser = yield prisma_config_1.default.users.findUnique({
+                where: { id: user.id },
+                select: { user_role: { select: { name: true } } },
+            });
+            return (((_a = dbUser === null || dbUser === void 0 ? void 0 : dbUser.user_role) === null || _a === void 0 ? void 0 : _a.name) || "").trim();
+        }
+        catch (_b) {
+            return "";
+        }
+    });
+}
 function authorizeRoles(...allowedRoles) {
-    return (req, res, next) => {
+    return (req, res, next) => __awaiter(this, void 0, void 0, function* () {
         if (!req.user) {
             res.status(401).json({ error: "authentication_required" });
             return;
         }
-        if (!allowedRoles.includes(req.user.role)) {
+        const roleName = (yield getEffectiveRoleName(req.user)).toLowerCase();
+        const isAllowed = allowedRoles.some((allowed) => {
+            const target = allowed.toLowerCase();
+            return roleName === target || (target === "admin" && roleName.includes("admin"));
+        });
+        if (!isAllowed) {
             res.status(403).json({
+                success: false,
                 error: "access_denied",
-                message: `required_role: ${allowedRoles.join(" or ")}`,
+                message: `Only ${allowedRoles.join(" or ")} can perform this action`,
             });
             return;
         }
         next();
-    };
+    });
 }
 function authorizeDepartment(...allowedDepartments) {
     return (req, res, next) => {
@@ -81,7 +117,8 @@ function requireSelfOrAdmin(req, res, next) {
     }
     const targetUserId = parseInt(req.params.id);
     const isOwnProfile = req.user.id === targetUserId;
-    const isAdmin = req.user.role === "admin";
+    const roleLower = (req.user.role || req.user.role_name || "").toLowerCase();
+    const isAdmin = roleLower === "admin" || roleLower.includes("admin");
     if (!isOwnProfile && !isAdmin) {
         res.status(403).json({
             error: "access_denied",

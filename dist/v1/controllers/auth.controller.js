@@ -22,6 +22,7 @@ const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const logger_1 = __importDefault(require("../../config/logger"));
 const userSignature_1 = require("../../utils/userSignature");
+const blackbaze_1 = require("../../utils/blackbaze");
 function sendError(res, status, code, message, extra = {}) {
     return res.status(status).json({
         success: false,
@@ -281,7 +282,7 @@ function updateProfile(req, res) {
                 res.status(401).json({ error: "Unauthorized" });
                 return;
             }
-            const { first_name, last_name, phone, avatar, department_id, signature } = req.body;
+            const { first_name, last_name, email, phone, avatar, department_id, signature } = req.body;
             yield (0, userSignature_1.ensureUserSignatureColumn)();
             const existingUser = yield prisma_config_1.default.users.findUnique({
                 where: { id: userId },
@@ -294,19 +295,41 @@ function updateProfile(req, res) {
                 res.status(401).json({ error: "Account is deactivated" });
                 return;
             }
+            if (email && email !== existingUser.email) {
+                const emailExists = yield prisma_config_1.default.users.findUnique({ where: { email: String(email).trim() } });
+                if (emailExists) {
+                    res.status(409).json({ error: "User with this email already exists" });
+                    return;
+                }
+            }
             const updateData = {};
-            if (first_name)
-                updateData.first_name = first_name;
-            if (last_name)
-                updateData.last_name = last_name;
+            if (first_name !== undefined && String(first_name).trim()) {
+                updateData.first_name = String(first_name).trim();
+            }
+            if (last_name !== undefined && String(last_name).trim()) {
+                updateData.last_name = String(last_name).trim();
+            }
+            if (email !== undefined && String(email).trim()) {
+                updateData.email = String(email).trim();
+            }
             if (phone !== undefined)
                 updateData.phone = phone;
-            if (avatar !== undefined)
-                updateData.avatar = avatar;
-            if (department_id !== undefined)
-                updateData.department_id = department_id;
+            if (department_id !== undefined && department_id !== "" && !Number.isNaN(Number(department_id))) {
+                updateData.department_id = Number(department_id);
+            }
             if (signature !== undefined) {
-                updateData.signature = String(signature).trim() ? String(signature).trim() : null;
+                updateData.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${userId}`);
+            }
+            if (req.file) {
+                if (existingUser.avatar) {
+                    const filePath = existingUser.avatar.replace(`${process.env.BACKBLAZE_BUCKET_URL}/`, "");
+                    yield (0, blackbaze_1.deleteFile)(filePath).catch(() => { });
+                }
+                const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
+                updateData.avatar = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
+            }
+            else if (typeof avatar === "string" && avatar.trim()) {
+                updateData.avatar = avatar;
             }
             const updatedUser = yield prisma_config_1.default.users.update({
                 where: { id: userId },

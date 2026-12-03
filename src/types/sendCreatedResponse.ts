@@ -272,12 +272,29 @@ export const sendTicketCreatedEmail = async ({
       ? `<p>${autoReplyMessage}</p>`
       : `<p>Your request has been received and a support ticket has been created.</p>`;
 
-    const descriptionBlock = description?.trim()
+    const trimmedDescription = description?.trim() || "";
+    const plainDescriptionText = trimmedDescription
+      .replace(/<[^>]*>/g, "")
+      .replace(/&nbsp;/gi, " ")
+      .trim();
+    const hasDescriptionContent =
+      Boolean(plainDescriptionText) || /<(img|table|hr)\b/i.test(trimmedDescription);
+    const formattedDescriptionHtml = hasDescriptionContent
+      ? /<[a-z][\s\S]*>/i.test(trimmedDescription)
+        ? trimmedDescription
+        : trimmedDescription
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/\r?\n/g, "<br />")
+      : "";
+
+    const descriptionBlock = formattedDescriptionHtml
       ? `
         <div style="margin: 16px 0; padding: 12px 16px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px;">
           <p style="margin: 0 0 8px 0; font-size: 13px; font-weight: 600; color: #374151;">Description:</p>
           <div style="font-size: 14px; color: #374151; line-height: 1.5; word-break: break-word;">
-            ${description}
+            ${formattedDescriptionHtml}
           </div>
         </div>
       `

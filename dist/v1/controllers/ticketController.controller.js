@@ -1408,10 +1408,17 @@ exports.ticketController = {
                         ? { customer_email: ticket.customer_email }
                         : null;
                 let customerTicketCount = 0;
+                let customerYearTicketCount = 0;
                 let customerTicketHistory = [];
                 if (historyWhere) {
-                    const [countRes, historyRes] = yield Promise.all([
+                    const yearStart = new Date(new Date().getFullYear(), 0, 1);
+                    const [countRes, yearCountRes, historyRes] = yield Promise.all([
                         prisma.tickets.count({ where: historyWhere }),
+                        prisma.tickets.count({
+                            where: {
+                                AND: [historyWhere, { created_at: { gte: yearStart } }],
+                            },
+                        }),
                         prisma.tickets.findMany({
                             where: historyWhere,
                             orderBy: { created_at: "desc" },
@@ -1428,9 +1435,10 @@ exports.ticketController = {
                         }),
                     ]);
                     customerTicketCount = countRes;
+                    customerYearTicketCount = yearCountRes;
                     customerTicketHistory = historyRes;
                 }
-                const serialized = Object.assign(Object.assign({}, serializeTicket(ticket, true)), { customers: resolvedCustomer || undefined, customer_ticket_count: customerTicketCount, customer_ticket_history: customerTicketHistory });
+                const serialized = Object.assign(Object.assign({}, serializeTicket(ticket, true)), { customers: resolvedCustomer || undefined, customer_ticket_count: customerTicketCount, customer_year_ticket_count: customerYearTicketCount, customer_ticket_history: customerTicketHistory });
                 res.success("Ticket fetched successfully", serialized, 200);
             }
             catch (error) {
@@ -1628,9 +1636,27 @@ exports.ticketController = {
                     };
                 }
                 if (customer_id) {
-                    filters.customer_id = {
-                        equals: Number(customer_id),
-                    };
+                    const custIdNum = Number(customer_id);
+                    const targetCustomer = yield prisma.customers.findUnique({
+                        where: { id: custIdNum },
+                        select: { email: true },
+                    });
+                    if (targetCustomer === null || targetCustomer === void 0 ? void 0 : targetCustomer.email) {
+                        filters.AND = [
+                            ...(Array.isArray(filters.AND) ? filters.AND : []),
+                            {
+                                OR: [
+                                    { customer_id: { equals: custIdNum } },
+                                    { customer_email: { equals: targetCustomer.email } },
+                                ],
+                            },
+                        ];
+                    }
+                    else {
+                        filters.customer_id = {
+                            equals: custIdNum,
+                        };
+                    }
                 }
                 if (priorityFilter) {
                     filters.sla_priority = {
@@ -1942,9 +1968,27 @@ exports.ticketController = {
                     };
                 }
                 if (customer_id) {
-                    filters.customer_id = {
-                        equals: Number(customer_id),
-                    };
+                    const custIdNum = Number(customer_id);
+                    const targetCustomer = yield prisma.customers.findUnique({
+                        where: { id: custIdNum },
+                        select: { email: true },
+                    });
+                    if (targetCustomer === null || targetCustomer === void 0 ? void 0 : targetCustomer.email) {
+                        filters.AND = [
+                            ...(Array.isArray(filters.AND) ? filters.AND : []),
+                            {
+                                OR: [
+                                    { customer_id: { equals: custIdNum } },
+                                    { customer_email: { equals: targetCustomer.email } },
+                                ],
+                            },
+                        ];
+                    }
+                    else {
+                        filters.customer_id = {
+                            equals: custIdNum,
+                        };
+                    }
                 }
                 if (priorityFilter) {
                     filters.sla_priority = {
@@ -2399,7 +2443,7 @@ exports.ticketController = {
         return __awaiter(this, void 0, void 0, function* () {
             var _a;
             try {
-                const { ticket_id, comment_text, comment_type, is_internal = true, mentioned_users, } = req.body;
+                const { ticket_id, comment_text, comment_type, is_internal = true, mentioned_users, include_signature, } = req.body;
                 // const user_id = null;
                 const user_id = (_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id; // Assuming you have user auth middleware
                 let new_comment_text = comment_text;
@@ -2487,6 +2531,10 @@ exports.ticketController = {
                 let additionalEmails = [];
                 const new_is_internal = is_internal === true ||
                     String(is_internal).toLowerCase() === "true";
+                const shouldIncludeSignature = include_signature === undefined
+                    ? true
+                    : include_signature === true ||
+                        String(include_signature).toLowerCase() === "true";
                 const resolvedCommentType = typeof comment_type === "string" && comment_type.trim()
                     ? comment_type.trim()
                     : new_is_internal
@@ -2549,7 +2597,7 @@ exports.ticketController = {
                     var _a, _b, _c;
                     try {
                         // 📧 Email (async)
-                        sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(ticket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: new_is_internal, senderUserId: user_id ? Number(user_id) : (_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id }), additionalEmails).catch(console.error);
+                        sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(ticket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: new_is_internal, senderUserId: user_id ? Number(user_id) : (_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id, includeSignature: shouldIncludeSignature }), additionalEmails).catch(console.error);
                         // ⏱ SLA & ticket update (async)
                         // const countComment = await prisma.ticket_comments.count()
                         // After successfully creating the comment and before ticket update

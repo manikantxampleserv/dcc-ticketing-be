@@ -45,6 +45,7 @@ exports.companyController = {
                 }
                 const { company_name, domain, contact_email, contact_phone, address, signature, is_active, } = req.body;
                 yield (0, userSignature_1.ensureCompanySignatureColumn)();
+                const processedSignature = yield (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${Date.now()}`);
                 const company = yield prisma.companies.create({
                     data: {
                         company_name,
@@ -52,9 +53,7 @@ exports.companyController = {
                         contact_email,
                         contact_phone,
                         address,
-                        signature: signature !== undefined && String(signature).trim()
-                            ? String(signature).trim()
-                            : null,
+                        signature: processedSignature,
                         is_active,
                     },
                     include: {
@@ -105,15 +104,13 @@ exports.companyController = {
                         companyData.is_active === true || companyData.is_active === "true";
                 }
                 if (signature !== undefined) {
-                    companyData.signature = String(signature).trim()
-                        ? String(signature).trim()
-                        : null;
+                    companyData.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${req.params.id}`);
                 }
                 const company = yield prisma.companies.update({
                     where: { id: Number(req.params.id) },
-                    data: Object.assign(Object.assign({}, companyData), { created_at: created_at ? new Date(created_at) : new Date(), updated_at: updated_at ? new Date(updated_at) : new Date() }),
+                    data: Object.assign(Object.assign(Object.assign({}, companyData), (created_at ? { created_at: new Date(created_at) } : {})), { updated_at: updated_at ? new Date(updated_at) : new Date() }),
                 });
-                res.success("Category updated successfully", serializeCompany(company), 200);
+                res.success("Company updated successfully", serializeCompany(company), 200);
             }
             catch (error) {
                 console.error(error);

@@ -15,6 +15,7 @@ import systemSettingRoutes from "../v1/routes/systemSetting.routes";
 import notificationRoutes from "../v1/routes/notification.routes";
 import notificationSettingRoutes from "../v1/routes/notificationSetting.routes";
 import publicRoutes from "../v1/routes/public.routes";
+import microServiceRoutes from "../v1/routes/microService.routes";
 import {
   ensureEmailSystemRunning,
   getEmailSystemStatus,
@@ -58,5 +59,6 @@ routes.use("/v1", systemSettingRoutes);
 routes.use("/v1", notificationSettingRoutes);
 routes.use("/v1", notificationRoutes);
 routes.use("/v1", publicRoutes);
+routes.use("/v1", microServiceRoutes);
 
 export default routes;

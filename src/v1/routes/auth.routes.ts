@@ -7,8 +7,9 @@
  */
 
 import { Router } from "express";
-import { login, register, getProfile } from "../controllers/auth.controller";
+import { login, register, getProfile, updateProfile } from "../controllers/auth.controller";
 import { authenticateToken } from "../../middlewares/auth";
+import { upload } from "../../utils/multer";
 
 const router = Router();
 
@@ -32,5 +33,12 @@ router.post("/auth/login", login);
  * @access Private
  */
 router.get("/auth/me", authenticateToken, getProfile);
+
+router.put(
+  "/auth/profile",
+  authenticateToken,
+  upload.single("avatar"),
+  updateProfile,
+);
 
 export default router;

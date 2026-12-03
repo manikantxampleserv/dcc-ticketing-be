@@ -25,10 +25,14 @@ const client_1 = require("@prisma/client");
 const pagination_1 = require("../../utils/pagination");
 const express_validator_1 = require("express-validator");
 const customerColumns_1 = require("../../utils/customerColumns");
+const ticketReport_1 = require("../../utils/ticketReport");
 const prisma = new client_1.PrismaClient();
 const serializeCustomer = (customer, includeCreatedAt = false, includeUpdatedAt = false) => {
     var _a, _b, _c;
-    return (Object.assign(Object.assign(Object.assign({ id: customer.id, company_id: customer.company_id, first_name: customer.first_name, last_name: customer.last_name, email: customer.email, phone: customer.phone, is_active: customer.is_active, job_title: customer.job_title, support_type: customer === null || customer === void 0 ? void 0 : customer.support_type, l1_support_hours: customer === null || customer === void 0 ? void 0 : customer.l1_support_hours, l1_support_used_hours: customer === null || customer === void 0 ? void 0 : customer.l1_support_used_hours, server_hosted_on: customer === null || customer === void 0 ? void 0 : customer.server_hosted_on, server_details: (customer === null || customer === void 0 ? void 0 : customer.server_details) || "", total_ticket_limit: (_a = customer === null || customer === void 0 ? void 0 : customer.total_ticket_limit) !== null && _a !== void 0 ? _a : null, ticket_count: (_c = (_b = customer === null || customer === void 0 ? void 0 : customer._count) === null || _b === void 0 ? void 0 : _b.tickets) !== null && _c !== void 0 ? _c : (Array.isArray(customer === null || customer === void 0 ? void 0 : customer.tickets) ? customer.tickets.length : 0), signed_waiver_form: customer === null || customer === void 0 ? void 0 : customer.signed_waiver_form, customer_support_type: customer === null || customer === void 0 ? void 0 : customer.customer_support_type, l1_support_applicable: customer === null || customer === void 0 ? void 0 : customer.l1_support_applicable }, (includeCreatedAt && { created_at: customer.created_at })), (includeUpdatedAt && { updated_at: customer.updated_at })), { companies: customer.companies
+    return (Object.assign(Object.assign(Object.assign({ id: customer.id, company_id: customer.company_id, first_name: customer.first_name, last_name: customer.last_name, email: customer.email, phone: customer.phone, is_active: customer.is_active, job_title: customer.job_title, support_type: customer === null || customer === void 0 ? void 0 : customer.support_type, l1_support_hours: customer === null || customer === void 0 ? void 0 : customer.l1_support_hours, l1_support_used_hours: customer === null || customer === void 0 ? void 0 : customer.l1_support_used_hours, server_hosted_on: customer === null || customer === void 0 ? void 0 : customer.server_hosted_on, server_details: (customer === null || customer === void 0 ? void 0 : customer.server_details) || "", total_ticket_limit: (_a = customer === null || customer === void 0 ? void 0 : customer.total_ticket_limit) !== null && _a !== void 0 ? _a : null, ticket_count: (_c = (_b = customer === null || customer === void 0 ? void 0 : customer._count) === null || _b === void 0 ? void 0 : _b.tickets) !== null && _c !== void 0 ? _c : (Array.isArray(customer === null || customer === void 0 ? void 0 : customer.tickets) ? customer.tickets.length : 0), year_ticket_count: Array.isArray(customer === null || customer === void 0 ? void 0 : customer.tickets)
+            ? customer.tickets.filter((t) => (t === null || t === void 0 ? void 0 : t.created_at) &&
+                new Date(t.created_at).getFullYear() === new Date().getFullYear()).length
+            : 0, signed_waiver_form: customer === null || customer === void 0 ? void 0 : customer.signed_waiver_form, customer_support_type: customer === null || customer === void 0 ? void 0 : customer.customer_support_type, l1_support_applicable: customer === null || customer === void 0 ? void 0 : customer.l1_support_applicable }, (includeCreatedAt && { created_at: customer.created_at })), (includeUpdatedAt && { updated_at: customer.updated_at })), { companies: customer.companies
             ? {
                 id: customer.companies.id,
                 company_name: customer.companies.company_name,
@@ -513,6 +517,69 @@ exports.customerController = {
             }
             catch (error) {
                 console.error("Error fetching customer tickets:", error);
+                res.status(500).json({
+                    success: false,
+                    error: error.message || "Internal Server Error",
+                });
+            }
+        });
+    },
+    getCustomerReport(req, res) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a;
+            try {
+                yield (0, customerColumns_1.ensureCustomerExtendedColumns)();
+                const customerId = Number(req.params.id);
+                if (isNaN(customerId)) {
+                    res.status(400).json({ success: false, error: "Invalid customer ID" });
+                    return;
+                }
+                const customer = yield prisma.customers.findUnique({
+                    where: { id: customerId },
+                    include: {
+                        companies: { select: { id: true, company_name: true, domain: true, contact_email: true } },
+                        customer_support_type: { select: { id: true, category_name: true } },
+                    },
+                });
+                if (!customer) {
+                    res.status(404).json({ success: false, error: "Customer not found" });
+                    return;
+                }
+                const baseWhere = customer.email
+                    ? { OR: [{ customer_id: customerId }, { customer_email: customer.email }] }
+                    : { customer_id: customerId };
+                const tickets = yield prisma.tickets.findMany({
+                    where: baseWhere,
+                    orderBy: { created_at: "desc" },
+                    select: {
+                        id: true,
+                        ticket_number: true,
+                        subject: true,
+                        status: true,
+                        sla_status: true,
+                        source: true,
+                        created_at: true,
+                        updated_at: true,
+                        resolved_at: true,
+                        closed_at: true,
+                        time_spent_minutes: true,
+                        customer_satisfaction_rating: true,
+                        customer_name: true,
+                        customer_email: true,
+                        sla_priority: { select: { id: true, priority: true } },
+                        categories: { select: { id: true, category_name: true } },
+                        agents_user: { select: { id: true, first_name: true, last_name: true, email: true } },
+                    },
+                });
+                const report = (0, ticketReport_1.buildTicketReportAnalytics)(tickets, req.query.year);
+                res.status(200).json({
+                    success: true,
+                    message: "Customer report generated successfully",
+                    data: Object.assign({ customer: serializeCustomer(customer, true, true), total_ticket_limit: (_a = customer.total_ticket_limit) !== null && _a !== void 0 ? _a : null }, report),
+                });
+            }
+            catch (error) {
+                console.error("Error generating customer report:", error);
                 res.status(500).json({
                     success: false,
                     error: error.message || "Internal Server Error",

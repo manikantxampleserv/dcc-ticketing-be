@@ -553,3 +553,18 @@ model audit_log {
   @@index([changed_by])
   @@index([table_name, record_id])
 }
+
+model micro_services {
+  id           Int       @id @default(autoincrement())
+  service_name String    @db.NVarChar(200)
+  category     String?   @db.NVarChar(100)
+  description  String    @db.NVarChar(Max)
+  is_active    Boolean?  @default(true)
+  created_by   Int?
+  updated_by   Int?
+  created_at   DateTime? @default(now())
+  updated_at   DateTime? @default(now())
+
+  @@index([is_active])
+  @@index([service_name])
+}

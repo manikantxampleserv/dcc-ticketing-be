@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import { paginate } from "../../utils/pagination";
 import { validationResult } from "express-validator";
 import { ensureCustomerExtendedColumns } from "../../utils/customerColumns";
+import { buildTicketReportAnalytics } from "../../utils/ticketReport";
 
 const prisma = new PrismaClient();
 
@@ -28,6 +29,13 @@ const serializeCustomer = (
   ticket_count:
     customer?._count?.tickets ??
     (Array.isArray(customer?.tickets) ? customer.tickets.length : 0),
+  year_ticket_count: Array.isArray(customer?.tickets)
+    ? customer.tickets.filter(
+        (t: any) =>
+          t?.created_at &&
+          new Date(t.created_at).getFullYear() === new Date().getFullYear(),
+      ).length
+    : 0,
   signed_waiver_form: customer?.signed_waiver_form,
   customer_support_type: customer?.customer_support_type,
   l1_support_applicable: customer?.l1_support_applicable,
@@ -605,6 +613,76 @@ export const customerController = {
       });
     } catch (error: any) {
       console.error("Error fetching customer tickets:", error);
+      res.status(500).json({
+        success: false,
+        error: error.message || "Internal Server Error",
+      });
+    }
+  },
+
+  async getCustomerReport(req: Request, res: Response): Promise<void> {
+    try {
+      await ensureCustomerExtendedColumns();
+      const customerId = Number(req.params.id);
+      if (isNaN(customerId)) {
+        res.status(400).json({ success: false, error: "Invalid customer ID" });
+        return;
+      }
+
+      const customer = await prisma.customers.findUnique({
+        where: { id: customerId },
+        include: {
+          companies: { select: { id: true, company_name: true, domain: true, contact_email: true } },
+          customer_support_type: { select: { id: true, category_name: true } },
+        },
+      });
+
+      if (!customer) {
+        res.status(404).json({ success: false, error: "Customer not found" });
+        return;
+      }
+
+      const baseWhere: any = customer.email
+        ? { OR: [{ customer_id: customerId }, { customer_email: customer.email }] }
+        : { customer_id: customerId };
+
+      const tickets = await prisma.tickets.findMany({
+        where: baseWhere,
+        orderBy: { created_at: "desc" },
+        select: {
+          id: true,
+          ticket_number: true,
+          subject: true,
+          status: true,
+          sla_status: true,
+          source: true,
+          created_at: true,
+          updated_at: true,
+          resolved_at: true,
+          closed_at: true,
+          time_spent_minutes: true,
+          customer_satisfaction_rating: true,
+          customer_name: true,
+          customer_email: true,
+          sla_priority: { select: { id: true, priority: true } },
+          categories: { select: { id: true, category_name: true } },
+          agents_user: { select: { id: true, first_name: true, last_name: true, email: true } },
+        },
+      });
+
+      const report = buildTicketReportAnalytics(tickets, req.query.year);
+
+      res.status(200).json({
+        success: true,
+        message: "Customer report generated successfully",
+        data: {
+          customer: serializeCustomer(customer, true, true),
+          total_ticket_limit: customer.total_ticket_limit ?? null,
+          ...report,
+        },
+      });
+    } catch (error: any) {
+      console.error("Error generating customer report:", error);
       res.status(500).json({
         success: false,
         error: error.message || "Internal Server Error",

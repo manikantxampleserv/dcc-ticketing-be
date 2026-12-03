@@ -10,6 +10,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const auth_controller_1 = require("../controllers/auth.controller");
 const auth_1 = require("../../middlewares/auth");
+const multer_1 = require("../../utils/multer");
 const router = (0, express_1.Router)();
 /**
  * @route POST /auth/register
@@ -29,4 +30,5 @@ router.post("/auth/login", auth_controller_1.login);
  * @access Private
  */
 router.get("/auth/me", auth_1.authenticateToken, auth_controller_1.getProfile);
+router.put("/auth/profile", auth_1.authenticateToken, multer_1.upload.single("avatar"), auth_controller_1.updateProfile);
 exports.default = router;

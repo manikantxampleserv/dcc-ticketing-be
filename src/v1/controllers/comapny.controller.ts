@@ -2,7 +2,10 @@ import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { paginate } from "../../utils/pagination";
 import { validationResult } from "express-validator";
-import { ensureCompanySignatureColumn } from "../../utils/userSignature";
+import {
+  ensureCompanySignatureColumn,
+  processSignatureHtml,
+} from "../../utils/userSignature";
 const prisma = new PrismaClient();
 
 const serializeCompany = (
@@ -52,6 +55,11 @@ export const companyController = {
 
       await ensureCompanySignatureColumn();
 
+      const processedSignature = await processSignatureHtml(
+        signature,
+        `company-sig-${Date.now()}`,
+      );
+
       const company = await prisma.companies.create({
         data: {
           company_name,
@@ -59,10 +67,7 @@ export const companyController = {
           contact_email,
           contact_phone,
           address,
-          signature:
-            signature !== undefined && String(signature).trim()
-              ? String(signature).trim()
-              : null,
+          signature: processedSignature,
           is_active,
         },
         include: {
@@ -123,21 +128,22 @@ export const companyController = {
       }
 
       if (signature !== undefined) {
-        companyData.signature = String(signature).trim()
-          ? String(signature).trim()
-          : null;
+        companyData.signature = await processSignatureHtml(
+          signature,
+          `company-sig-${req.params.id}`,
+        );
       }
 
       const company = await prisma.companies.update({
         where: { id: Number(req.params.id) },
         data: {
           ...companyData,
-          created_at: created_at ? new Date(created_at) : new Date(),
+          ...(created_at ? { created_at: new Date(created_at) } : {}),
           updated_at: updated_at ? new Date(updated_at) : new Date(),
         },
       });
       res.success(
-        "Category updated successfully",
+        "Company updated successfully",
         serializeCompany(company),
         200
       );

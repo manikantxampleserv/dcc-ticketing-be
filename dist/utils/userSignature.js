@@ -16,8 +16,10 @@ exports.ensureUserSignatureColumn = ensureUserSignatureColumn;
 exports.ensureCompanySignatureColumn = ensureCompanySignatureColumn;
 exports.getCompanySignature = getCompanySignature;
 exports.getUserSignatureById = getUserSignatureById;
+exports.processSignatureHtml = processSignatureHtml;
 exports.formatUserSignatureHtml = formatUserSignatureHtml;
 const prisma_config_1 = __importDefault(require("./prisma.config"));
+const emailImageExtractor_1 = require("../types/emailImageExtractor");
 let columnChecked = false;
 let companyColumnChecked = false;
 /**
@@ -148,13 +150,34 @@ function escapeHtml(value) {
         .replace(/'/g, "&#39;");
 }
 /**
+ * Converts base64 images inside an HTML signature into hosted URLs so email clients render them.
+ */
+function processSignatureHtml(signature_1) {
+    return __awaiter(this, arguments, void 0, function* (signature, prefixKey = "signature") {
+        const raw = (signature || "").trim();
+        if (!raw || raw === "<p><br></p>" || raw === "<p></p>")
+            return null;
+        if (raw.includes("data:image")) {
+            try {
+                const result = yield (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(raw, prefixKey);
+                return result.html.trim() || raw;
+            }
+            catch (err) {
+                console.warn("⚠️ Failed to upload base64 image in signature, keeping inline HTML:", err);
+                return raw;
+            }
+        }
+        return raw;
+    });
+}
+/**
  * Formats a user's signature into an email-ready HTML block.
  */
 function formatUserSignatureHtml(signature) {
     const raw = (signature || "").trim();
-    if (!raw)
+    if (!raw || raw === "<p><br></p>" || raw === "<p></p>")
         return "";
-    const looksLikeHtml = /<(?:br|p|div|span|strong|b|em|i|a|table|img)\b/i.test(raw);
+    const looksLikeHtml = /<(?:br|p|div|span|strong|b|em|i|u|a|table|tr|td|img|ul|ol|li|h[1-6])\b/i.test(raw);
     const contentHtml = looksLikeHtml
         ? raw
         : escapeHtml(raw).replace(/\r?\n/g, "<br>");

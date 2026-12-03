@@ -4,7 +4,11 @@ import bcryptjs from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { AuthRequest } from "../../middlewares/auth";
 import logger from "../../config/logger";
-import { ensureUserSignatureColumn } from "../../utils/userSignature";
+import {
+  ensureUserSignatureColumn,
+  processSignatureHtml,
+} from "../../utils/userSignature";
+import { deleteFile, uploadFile } from "../../utils/blackbaze";
 
 export function sendError(
   res: Response,
@@ -297,7 +301,7 @@ export async function getProfile(
 }
 
 export async function updateProfile(
-  req: AuthRequest,
+  req: any,
   res: Response
 ): Promise<void> {
   try {
@@ -307,7 +311,7 @@ export async function updateProfile(
       return;
     }
 
-    const { first_name, last_name, phone, avatar, department_id, signature } = req.body;
+    const { first_name, last_name, email, phone, avatar, department_id, signature } = req.body;
 
     await ensureUserSignatureColumn();
 
@@ -325,14 +329,50 @@ export async function updateProfile(
       return;
     }
 
+    if (email && email !== existingUser.email) {
+      const emailExists = await prisma.users.findUnique({ where: { email: String(email).trim() } });
+      if (emailExists) {
+        res.status(409).json({ error: "User with this email already exists" });
+        return;
+      }
+    }
+
     const updateData: any = {};
-    if (first_name) updateData.first_name = first_name;
-    if (last_name) updateData.last_name = last_name;
+    if (first_name !== undefined && String(first_name).trim()) {
+      updateData.first_name = String(first_name).trim();
+    }
+    if (last_name !== undefined && String(last_name).trim()) {
+      updateData.last_name = String(last_name).trim();
+    }
+    if (email !== undefined && String(email).trim()) {
+      updateData.email = String(email).trim();
+    }
     if (phone !== undefined) updateData.phone = phone;
-    if (avatar !== undefined) updateData.avatar = avatar;
-    if (department_id !== undefined) updateData.department_id = department_id;
+    if (department_id !== undefined && department_id !== "" && !Number.isNaN(Number(department_id))) {
+      updateData.department_id = Number(department_id);
+    }
     if (signature !== undefined) {
-      updateData.signature = String(signature).trim() ? String(signature).trim() : null;
+      updateData.signature = await processSignatureHtml(
+        signature,
+        `user-sig-${userId}`,
+      );
+    }
+    if (req.file) {
+      if (existingUser.avatar) {
+        const filePath = existingUser.avatar.replace(
+          `${process.env.BACKBLAZE_BUCKET_URL}/`,
+          "",
+        );
+        await deleteFile(filePath).catch(() => {});
+      }
+      const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
+      updateData.avatar = await uploadFile(
+        req.file.buffer,
+        fileName,
+        req.file.mimetype,
+      );
+    } else if (typeof avatar === "string" && avatar.trim()) {
+      updateData.avatar = avatar;
     }
 
     const updatedUser = await prisma.users.update({

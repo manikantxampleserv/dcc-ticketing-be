@@ -286,10 +286,20 @@ class EmailService {
                     (comment === null || comment === void 0 ? void 0 : comment.user_id) ||
                     (comment === null || comment === void 0 ? void 0 : comment.senderUserId) ||
                     0);
-                const userSignature = (_h = (_f = (_e = comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users) === null || _e === void 0 ? void 0 : _e.signature) !== null && _f !== void 0 ? _f : (_g = comment === null || comment === void 0 ? void 0 : comment.users) === null || _g === void 0 ? void 0 : _g.signature) !== null && _h !== void 0 ? _h : (senderUserId ? yield (0, userSignature_1.getUserSignatureById)(senderUserId) : null);
+                const shouldIncludeSignature = !isSeparatedEmail && (comment === null || comment === void 0 ? void 0 : comment.includeSignature) !== false;
+                const userSignature = shouldIncludeSignature
+                    ? ((_h = (_f = (_e = comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users) === null || _e === void 0 ? void 0 : _e.signature) !== null && _f !== void 0 ? _f : (_g = comment === null || comment === void 0 ? void 0 : comment.users) === null || _g === void 0 ? void 0 : _g.signature) !== null && _h !== void 0 ? _h : (senderUserId ? yield (0, userSignature_1.getUserSignatureById)(senderUserId) : null))
+                    : null;
                 const signatureHtml = (0, userSignature_1.formatUserSignatureHtml)(userSignature);
-                // Download attachments and build conversation HTML in parallel
-                const [downloadedAttachments, htmlContent] = yield Promise.all([
+                const customerToList = allowedCustomerEmails;
+                const customerCcList = allowedExternalCcEmails;
+                const customerEmailSet = new Set([...customerToList, ...customerCcList]);
+                const internalToList = userToEmails.filter((e) => !customerEmailSet.has(e));
+                const internalCcList = userCcEmails.filter((e) => !customerEmailSet.has(e) && !internalToList.includes(e));
+                const hasCustomerRecipients = customerToList.length > 0 || customerCcList.length > 0;
+                const hasInternalRecipients = internalToList.length > 0 || internalCcList.length > 0;
+                // Download attachments and build clean HTML variants in parallel
+                const [downloadedAttachments, customerHtml, internalHtml] = yield Promise.all([
                     Promise.all(imageUrls.map((imageUrl, i) => __awaiter(this, void 0, void 0, function* () {
                         try {
                             const response = yield fetch(imageUrl);
@@ -309,21 +319,52 @@ class EmailService {
                             return null;
                         }
                     }))),
-                    this.ticketCommentConversation(ticket, agentName, comment, imageHtml, signatureHtml),
+                    hasCustomerRecipients
+                        ? this.ticketCommentConversation(ticket, agentName, comment, imageHtml, signatureHtml, false)
+                        : Promise.resolve(""),
+                    hasInternalRecipients || isInternal
+                        ? this.ticketCommentConversation(ticket, agentName, comment, imageHtml, signatureHtml, true)
+                        : Promise.resolve(""),
                 ]);
                 const emailAttachments = downloadedAttachments.filter(Boolean);
-                const mailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: toEmails }, (ccEmails.length > 0 ? { cc: ccEmails } : {})), { subject, html: htmlContent, messageId: newMessageId, headers: {
-                        References: referencesHeader,
-                        "In-Reply-To": parentMessageId,
-                        "Thread-Topic": ticket.subject || cleanSub,
-                        "Thread-Index": this.generateThreadIndex(ticket.id),
-                        "X-Ticket-ID": ticket.ticket_number,
-                        "X-Original-Message-ID": ticket.original_email_message_id || ticket.email_thread_id || newMessageId,
-                    } });
-                if (emailAttachments.length > 0) {
-                    mailOptions.attachments = emailAttachments;
+                const buildHeaders = (msgId) => ({
+                    References: referencesHeader,
+                    "In-Reply-To": parentMessageId,
+                    "Thread-Topic": ticket.subject || cleanSub,
+                    "Thread-Index": this.generateThreadIndex(ticket.id),
+                    "X-Ticket-ID": ticket.ticket_number,
+                    "X-Original-Message-ID": ticket.original_email_message_id || ticket.email_thread_id || msgId,
+                });
+                const sendTasks = [];
+                if (hasCustomerRecipients) {
+                    const custTo = customerToList.length > 0 ? customerToList : customerCcList;
+                    const custCc = customerToList.length > 0 ? customerCcList : [];
+                    const customerMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: custTo }, (custCc.length > 0 ? { cc: custCc } : {})), { subject, html: customerHtml, messageId: newMessageId, headers: buildHeaders(newMessageId) });
+                    if (emailAttachments.length > 0) {
+                        customerMailOptions.attachments = emailAttachments;
+                    }
+                    sendTasks.push(this.transporter.sendMail(customerMailOptions));
                 }
-                yield this.transporter.sendMail(mailOptions);
+                if (hasInternalRecipients) {
+                    const intTo = internalToList.length > 0 ? internalToList : internalCcList;
+                    const intCc = internalToList.length > 0 ? internalCcList : [];
+                    const internalMessageId = hasCustomerRecipients
+                        ? `<ticket-${ticket.id}-internal-${(comment === null || comment === void 0 ? void 0 : comment.id) || "sys"}-${Date.now()}@${domain}>`
+                        : newMessageId;
+                    const internalMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: intTo }, (intCc.length > 0 ? { cc: intCc } : {})), { subject, html: internalHtml, messageId: internalMessageId, headers: buildHeaders(internalMessageId) });
+                    if (emailAttachments.length > 0) {
+                        internalMailOptions.attachments = emailAttachments;
+                    }
+                    sendTasks.push(this.transporter.sendMail(internalMailOptions));
+                }
+                if (sendTasks.length === 0) {
+                    const fallbackMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: toEmails }, (ccEmails.length > 0 ? { cc: ccEmails } : {})), { subject, html: internalHtml || customerHtml, messageId: newMessageId, headers: buildHeaders(newMessageId) });
+                    if (emailAttachments.length > 0) {
+                        fallbackMailOptions.attachments = emailAttachments;
+                    }
+                    sendTasks.push(this.transporter.sendMail(fallbackMailOptions));
+                }
+                yield Promise.all(sendTasks);
                 if ((comment === null || comment === void 0 ? void 0 : comment.id) && !isSeparatedEmail) {
                     yield prisma.ticket_comments.update({
                         where: { id: comment.id },
@@ -360,10 +401,31 @@ class EmailService {
         const threadBorder = sourceIsEmail ? "#28a745" : "#3697feff";
         return { border, bg, threadBorder };
     }
+    getStatusBadgeBg(status) {
+        switch ((status || "").toLowerCase()) {
+            case "open":
+                return "#16a34a";
+            case "in progress":
+                return "#2563eb";
+            case "resolved":
+                return "#0d9488";
+            case "closed":
+                return "#475569";
+            case "merged":
+                return "#7c3aed";
+            default:
+                return "#d97706";
+        }
+    }
     ticketCommentConversation(ticket_1, agentName_1, comment_1, imageHtml_1) {
-        return __awaiter(this, arguments, void 0, function* (ticket, agentName, comment, imageHtml, signatureHtml = "") {
+        return __awaiter(this, arguments, void 0, function* (ticket, agentName, comment, imageHtml, signatureHtml = "", showStatus = false) {
             try {
                 const isSeparatedEmail = typeof comment === "string";
+                const isInternalNote = isSeparatedEmail
+                    ? true
+                    : (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === true ||
+                        (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === "true" ||
+                        (comment === null || comment === void 0 ? void 0 : comment.is_internal) === true;
                 const previousComments = isSeparatedEmail
                     ? null
                     : yield prisma.ticket_comments.findMany({
@@ -392,73 +454,80 @@ class EmailService {
                         },
                         take: 20,
                     });
-                const sourceIsEmail = ticket.source === "Email";
-                const threadBorderColor = sourceIsEmail ? "#28a745" : "#007bff";
-                // let html = `<div style="padding:0 20px;">${imageHtml || ""}`;
-                let html = "";
-                html += `
-         <div style="background-color: #f8f9fa;  padding: 5px; margin: 0; border-left: 5px solid #667eea;">
-           <table style="width: 100%; border-collapse: collapse;">
-             <tr>
-               <td style="vertical-align: top;">
-                 <strong style="color: #333; font-size: 16px;">Ticket #${ticket.ticket_number}</strong><br>
-                 <span style="color: #666; font-size: 14px;">Subject: ${ticket.subject}</span>
-               </td>
-               <td style="text-align: right; vertical-align: center;">
-                 ${(comment === null || comment === void 0 ? void 0 : comment.mailInternal) != "false" || isSeparatedEmail
-                    ? `<span style="background-color: #28a745; color: white;    white-space: nowrap; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight:bold;">
-                   ${(ticket.status || "Open").toUpperCase()}
-                 </span>`
-                    : ""}
-               </td>
-             </tr>
-           </table>
-         </div>
-
-         <!-- Latest Comment -->
-         <div style="margin: 5px;">
-           <h2 style="color: #28a745; margin-bottom: 10px;  font-size: 15px;">
-             <span style="color: #28a745 !important;margin-right: 10px;">💬</span>
-             Latest Comment from ${agentName}
-           </h2>
-           
-           <div style="background-color: #c1e9fd8d; padding: 10px; border-left: 5px solid #28a745; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1);">
-             <div style="font-size: 15px; line-height: 1.6; color: #333;">
-               ${isSeparatedEmail
+                const statusText = (ticket.status || "Open").toUpperCase();
+                const statusBadgeHtml = showStatus
+                    ? `<span style="display:inline-block; background-color:${this.getStatusBadgeBg(ticket.status)}; color:#ffffff; white-space:nowrap; padding:4px 12px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:0.4px;">${statusText}</span>`
+                    : "";
+                const commentBodyHtml = isSeparatedEmail
                     ? comment
-                    : ((comment === null || comment === void 0 ? void 0 : comment.comment_text) || "").replace(/\n/g, "<br>")}
-               ${signatureHtml}
-               </div>
-               </div>
-               ${imageHtml || ""}
-           <div style="padding:20p 0x;">
-         ${ticket.description
-                    ? `<div style="background-color: #f0f6f88d; padding: 10px 0;margin-top:5px;border-radius: 8px;">
-             <div style="font-size: 15px;padding:0 4px; line-height: 1.6; color: #333;">
-               ${ticket.description}
-             </div>
-           </div>`
+                    : ((comment === null || comment === void 0 ? void 0 : comment.comment_text) || "").replace(/\n/g, "<br>");
+                const cardAccent = isInternalNote ? "#d97706" : "#2563eb";
+                const cardBorder = isInternalNote ? "#fde68a" : "#dbeafe";
+                const cardBg = isInternalNote ? "#fffbeb" : "#ffffff";
+                const headingLabel = isInternalNote
+                    ? `Internal Note from ${agentName}`
+                    : `Reply from ${agentName}`;
+                let html = `
+        <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif; max-width:680px; margin:0 auto; color:#1e293b; background-color:#ffffff;">
+          <!-- Ticket Header Card -->
+          <div style="background-color:#f8fafc; border:1px solid #e2e8f0; border-left:4px solid #2563eb; border-radius:8px; padding:14px 18px; margin-bottom:16px;">
+            <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
+              <tr>
+                <td style="vertical-align:middle;">
+                  <div style="font-size:15px; font-weight:700; color:#0f172a; margin-bottom:2px;">
+                    Ticket #${ticket.ticket_number}
+                  </div>
+                  <div style="font-size:13px; color:#475569;">
+                    ${ticket.subject || "Support Ticket"}
+                  </div>
+                </td>
+                ${statusBadgeHtml
+                    ? `<td style="text-align:right; vertical-align:middle; padding-left:12px;">${statusBadgeHtml}</td>`
                     : ""}
-         </div>`;
-                if (previousComments && (previousComments === null || previousComments === void 0 ? void 0 : previousComments.length) > 0) {
+              </tr>
+            </table>
+          </div>
+
+          <!-- Latest Reply / Comment -->
+          <div style="margin-bottom:16px;">
+            <div style="font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:${cardAccent}; margin:0 0 8px 2px;">
+              ${headingLabel}
+            </div>
+            <div style="background-color:${cardBg}; border:1px solid ${cardBorder}; border-left:4px solid ${cardAccent}; border-radius:8px; padding:16px 18px;">
+              <div style="font-size:14px; line-height:1.65; color:#1e293b; word-break:break-word;">
+                ${commentBodyHtml}
+                ${signatureHtml}
+              </div>
+            </div>
+          </div>
+
+          ${imageHtml || ""}
+
+          ${ticket.description
+                    ? `<div style="margin-top:16px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:14px 16px;">
+                  <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b; margin-bottom:8px;">
+                    Original Request
+                  </div>
+                  <div style="font-size:13px; line-height:1.6; color:#334155; word-break:break-word;">
+                    ${ticket.description}
+                  </div>
+                </div>`
+                    : ""}`;
+                if (previousComments && previousComments.length > 0) {
                     html += `
-          <table width="100%" cellpadding="0" cellspacing="0" style="font-family:Arial,sans-serif; margin-top:20px;">
-            <tr>
-              <td style="padding:0 20px 0 0;">
-                <h3 style="font-size:16px; color:#333333; margin:0;">
-                  📋 Conversation History (${previousComments.length})
-                </h3>
-              </td>
-            </tr>`;
-                    previousComments === null || previousComments === void 0 ? void 0 : previousComments.forEach((pc) => {
-                        var _a, _b;
+          <div style="margin-top:20px;">
+            <div style="font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b; margin-bottom:10px;">
+              Conversation History (${previousComments.length})
+            </div>
+            <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">`;
+                    previousComments.forEach((pc) => {
+                        var _a;
                         const isCustomer = !!pc.ticket_comment_customers;
                         const author = pc.ticket_comment_customers
-                            ? `${pc.ticket_comment_customers.first_name} ${pc.ticket_comment_customers.last_name}`
+                            ? `${pc.ticket_comment_customers.first_name || ""} ${pc.ticket_comment_customers.last_name || ""}`.trim()
                             : pc.ticket_comment_users
-                                ? `${pc.ticket_comment_users.first_name} ${pc.ticket_comment_users.last_name}`
+                                ? `${pc.ticket_comment_users.first_name || ""} ${pc.ticket_comment_users.last_name || ""}`.trim()
                                 : "Support Team";
-                        // const date = this.formatDate(pc?.created_at);
                         const date = new Date(pc.created_at).toLocaleDateString("en-US", {
                             year: "numeric",
                             month: "short",
@@ -467,51 +536,34 @@ class EmailService {
                             minute: "2-digit",
                             hour12: true,
                         });
-                        const { border, bg } = this.getBorderColors(isCustomer, sourceIsEmail);
+                        const itemAccent = isCustomer ? "#16a34a" : "#2563eb";
+                        const itemBg = isCustomer ? "#f0fdf4" : "#f8fafc";
                         html += `
-            <tr>
-              <td style="padding:10px 0px;">
-                <table width="100%" cellpadding="0" cellspacing="0"
-                  style="background:${bg}; border-radius:4px; padding:10px;">
-                  <tr>
-
-                    <td style="padding-left:10px;">
-                    <div style="display:flex;align-items:start;">
-                     ${((_a = pc.ticket_comment_users) === null || _a === void 0 ? void 0 : _a.avatar)
-                            ? `<img src="${pc.ticket_comment_users.avatar}" alt="avatar" style="width:32px; height:32px; border-radius:50%;">`
-                            : `<div style="width:32px; height:32px; border-radius:50%; background:#cfd8dc; text-align:center; line-height:32px; color:#607d8b;">👤</div>`}
-                      <div style="font-size:14px; font-weight:600; margin-left:7px; color:#333333;">
-                        ${author}
-                        <div style="font-size:12px; color:#555555; margin-left:8px;">
-                          ${date}
-                        </div>
-                      </div>
-                      </div>
-                      <div style="margin-top:8px; font-size:14px; color:#333333; line-height:1.5;">
-                     <div style="margin-top:8px; font-size:14px; color:#333333; line-height:1.5;">
-  ${(_b = pc.comment_text) !== null && _b !== void 0 ? _b : ""
-                        // pc.comment_text?.replace(
-                        //   /(data:image[^"]+)/g,
-                        //   (match: any) =>
-                        //     `<img src="${match}" style="max-width:300px; display:block; margin-top:10px;">`
-                        // ) ?? ""
-                        }
-</div>
-                      </div>
-                      
-                     ${pc.attachment_urls
+              <tr>
+                <td style="padding-bottom:10px;">
+                  <div style="background-color:${itemBg}; border:1px solid #e2e8f0; border-left:3px solid ${itemAccent}; border-radius:6px; padding:12px 14px;">
+                    <div style="font-size:13px; font-weight:600; color:#0f172a; margin-bottom:4px;">
+                      ${author || "Support Team"}
+                      <span style="font-size:11px; font-weight:400; color:#64748b; margin-left:8px;">
+                        ${date}
+                      </span>
+                    </div>
+                    <div style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
+                      ${(_a = pc.comment_text) !== null && _a !== void 0 ? _a : ""}
+                    </div>
+                    ${pc.attachment_urls
                             ? (() => {
                                 try {
                                     const urls = JSON.parse(pc.attachment_urls || "[]");
-                                    if (!Array.isArray(urls))
+                                    if (!Array.isArray(urls) || urls.length === 0)
                                         return "";
                                     return urls
                                         .map((url) => `
-              <div style="margin-top:4px;">
-                📎 <a href="${url}" target="_blank" style="font-size:12px; color:#1e88e5;">
-                  ${url.split("/").pop()}
-                </a>
-              </div>`)
+                                    <div style="margin-top:6px;">
+                                      <a href="${url}" target="_blank" style="font-size:12px; color:#2563eb; text-decoration:none;">
+                                        📎 ${url.split("/").pop()}
+                                      </a>
+                                    </div>`)
                                         .join("");
                                 }
                                 catch (_a) {
@@ -519,39 +571,22 @@ class EmailService {
                                 }
                             })()
                             : ""}
-
-                    </td>
-                  </tr>
-                </table>
-              </td>
-            </tr>`;
+                  </div>
+                </td>
+              </tr>`;
                     });
-                    // Add original ticket description block
-                    const ticketDate = this.formatDate(ticket.created_at);
-                    // html += `
-                    //     <tr>
-                    //       <td style="padding:10px 20px;">
-                    //         <table width="100%" cellpadding="0" cellspacing="0"
-                    //           style="border-left:4px solid ${threadBorderColor}; background:#e8f5e9; border-radius:4px; padding:10px;">
-                    //           <tr>
-                    //             <td>
-                    //               <div style="font-size:14px; font-weight:600; color:#333333;">
-                    //                 ${ticket?.customers?.first_name} ${ticket.customers?.last_name}
-                    //                 <span style="font-size:12px; color:#555555; margin-left:8px;">
-                    //                   ${ticketDate}
-                    //                 </span>
-                    //               </div>
-                    //               <div style="margin-top:8px; font-size:14px; color:#333333; line-height:1.5;">
-                    //                 ${ticket.description}
-                    //               </div>
-                    //             </td>
-                    //           </tr>
-                    //         </table>
-                    //       </td>
-                    //     </tr>`;
-                    html += `</table>`;
+                    html += `
+            </table>
+          </div>`;
                 }
-                html += `</div>`;
+                if (!isInternalNote) {
+                    html += `
+          <div style="margin-top:18px; padding-top:12px; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
+            Simply <strong>reply directly to this email</strong> to add comments or attachments to Ticket #${ticket.ticket_number}.
+          </div>`;
+                }
+                html += `
+        </div>`;
                 return html;
             }
             catch (error) {

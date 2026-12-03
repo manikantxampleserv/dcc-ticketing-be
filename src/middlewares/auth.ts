@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
+import prisma from "../utils/prisma.config";
 
 interface JWTPayload {
   id: number;
@@ -7,8 +8,11 @@ interface JWTPayload {
   email: string;
   first_name: string;
   last_name: string;
-  role: string;
+  role?: string;
+  role_name?: string;
+  role_id_id?: number;
   department?: string;
+  department_id?: number;
 }
 
 export interface AuthRequest extends Request {
@@ -44,17 +48,43 @@ export function authenticateToken(
   }
 }
 
+async function getEffectiveRoleName(user: JWTPayload): Promise<string> {
+  const tokenRole = (user.role || user.role_name || "").trim();
+  if (tokenRole) return tokenRole;
+  if (!user.id) return "";
+  try {
+    const dbUser = await prisma.users.findUnique({
+      where: { id: user.id },
+      select: { user_role: { select: { name: true } } },
+    });
+    return (dbUser?.user_role?.name || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 export function authorizeRoles(...allowedRoles: string[]) {
-  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+  return async (
+    req: AuthRequest,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
     if (!req.user) {
       res.status(401).json({ error: "authentication_required" });
       return;
     }
 
-    if (!allowedRoles.includes(req.user.role)) {
+    const roleName = (await getEffectiveRoleName(req.user)).toLowerCase();
+    const isAllowed = allowedRoles.some((allowed) => {
+      const target = allowed.toLowerCase();
+      return roleName === target || (target === "admin" && roleName.includes("admin"));
+    });
+
+    if (!isAllowed) {
       res.status(403).json({
+        success: false,
         error: "access_denied",
-        message: `required_role: ${allowedRoles.join(" or ")}`,
+        message: `Only ${allowedRoles.join(" or ")} can perform this action`,
       });
       return;
     }
@@ -113,7 +143,8 @@ export function requireSelfOrAdmin(
 
   const targetUserId = parseInt(req.params.id);
   const isOwnProfile = req.user.id === targetUserId;
-  const isAdmin = req.user.role === "admin";
+  const roleLower = (req.user.role || req.user.role_name || "").toLowerCase();
+  const isAdmin = roleLower === "admin" || roleLower.includes("admin");
 
   if (!isOwnProfile && !isAdmin) {
     res.status(403).json({

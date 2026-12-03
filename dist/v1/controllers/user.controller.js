@@ -26,6 +26,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.getUsersList = getUsersList;
 exports.getUsersOption = getUsersOption;
 exports.getUser = getUser;
+exports.getUserReport = getUserReport;
 exports.createUser = createUser;
 exports.updateUser = updateUser;
 exports.deleteUser = deleteUser;
@@ -34,6 +35,7 @@ const prisma_config_1 = __importDefault(require("../../utils/prisma.config"));
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const blackbaze_1 = require("../../utils/blackbaze");
 const userSignature_1 = require("../../utils/userSignature");
+const ticketReport_1 = require("../../utils/ticketReport");
 const formatUserAvatar = (users) => {
     if (!users)
         return null;
@@ -68,34 +70,17 @@ function getUsersList(req, res) {
             //     }
             //   : {};
             const filters = {};
-            // Add search filters using OR condition
+            // Add search filters supporting multi-word names and emails
             if (searchLower) {
-                filters.OR = [
-                    {
-                        username: {
-                            contains: searchLower,
-                            // mode: "insensitive",
-                        },
-                    },
-                    {
-                        email: {
-                            contains: searchLower,
-                            // mode: "insensitive",
-                        },
-                    },
-                    {
-                        first_name: {
-                            contains: searchLower,
-                            // mode: "insensitive",
-                        },
-                    },
-                    {
-                        last_name: {
-                            contains: searchLower,
-                            // mode: "insensitive",
-                        },
-                    },
-                ];
+                const words = searchLower.trim().split(/\s+/);
+                filters.AND = words.map((word) => ({
+                    OR: [
+                        { username: { contains: word } },
+                        { email: { contains: word } },
+                        { first_name: { contains: word } },
+                        { last_name: { contains: word } },
+                    ],
+                }));
             }
             if (role_id)
                 filters.role_id = Number(role_id);
@@ -167,34 +152,17 @@ function getUsersOption(req, res) {
             //     }
             //   : {};
             const filters = {};
-            // Add search filters using OR condition
+            // Add search filters supporting multi-word names and emails
             if (searchLower) {
-                filters.OR = [
-                    {
-                        username: {
-                            contains: searchLower,
-                            // mode: "insensitive",
-                        },
-                    },
-                    {
-                        email: {
-                            contains: searchLower,
-                            // mode: "insensitive",
-                        },
-                    },
-                    {
-                        first_name: {
-                            contains: searchLower,
-                            // mode: "insensitive",
-                        },
-                    },
-                    {
-                        last_name: {
-                            contains: searchLower,
-                            // mode: "insensitive",
-                        },
-                    },
-                ];
+                const words = searchLower.trim().split(/\s+/);
+                filters.AND = words.map((word) => ({
+                    OR: [
+                        { username: { contains: word } },
+                        { email: { contains: word } },
+                        { first_name: { contains: word } },
+                        { last_name: { contains: word } },
+                    ],
+                }));
             }
             if (role_id)
                 filters.role_id = Number(role_id);
@@ -278,6 +246,78 @@ function getUser(req, res) {
         }
     });
 }
+function getUserReport(req, res) {
+    return __awaiter(this, void 0, void 0, function* () {
+        try {
+            const id = parseInt(req.params.id, 10);
+            if (isNaN(id)) {
+                res.status(400).json({ success: false, error: "Invalid user ID" });
+                return;
+            }
+            const user = yield prisma_config_1.default.users.findUnique({
+                where: { id },
+                include: {
+                    user_role: { select: { id: true, name: true } },
+                    user_department: { select: { id: true, department_name: true } },
+                    manager: {
+                        select: {
+                            id: true,
+                            username: true,
+                            email: true,
+                            first_name: true,
+                            last_name: true,
+                            phone: true,
+                            avatar: true,
+                        },
+                    },
+                },
+            });
+            if (!user) {
+                res.status(404).json({ success: false, error: "User not found" });
+                return;
+            }
+            const [tickets, commentsCount] = yield Promise.all([
+                prisma_config_1.default.tickets.findMany({
+                    where: { assigned_agent_id: id },
+                    orderBy: { created_at: "desc" },
+                    select: {
+                        id: true,
+                        ticket_number: true,
+                        subject: true,
+                        status: true,
+                        sla_status: true,
+                        source: true,
+                        created_at: true,
+                        updated_at: true,
+                        resolved_at: true,
+                        closed_at: true,
+                        time_spent_minutes: true,
+                        customer_satisfaction_rating: true,
+                        customer_name: true,
+                        customer_email: true,
+                        sla_priority: { select: { id: true, priority: true } },
+                        categories: { select: { id: true, category_name: true } },
+                        customers: { select: { id: true, first_name: true, last_name: true, email: true } },
+                    },
+                }),
+                prisma_config_1.default.ticket_comments.count({ where: { user_id: id } }),
+            ]);
+            const report = (0, ticketReport_1.buildTicketReportAnalytics)(tickets, req.query.year);
+            res.status(200).json({
+                success: true,
+                message: "User report generated successfully",
+                data: Object.assign({ user: formatUserAvatar(user), total_comments: commentsCount }, report),
+            });
+        }
+        catch (error) {
+            console.error("Error generating user report:", error);
+            res.status(500).json({
+                success: false,
+                error: (error === null || error === void 0 ? void 0 : error.message) || "Internal Server Error",
+            });
+        }
+    });
+}
 function createUser(req, res) {
     return __awaiter(this, void 0, void 0, function* () {
         try {
@@ -304,6 +344,10 @@ function createUser(req, res) {
             //   return;
             // }
             const hashed_password = yield bcryptjs_1.default.hash(password_hash, 10);
+            const processedSignature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${Date.now()}`);
+            const parsedRoleId = Number(role_id);
+            const parsedDeptId = Number(department_id);
+            const parsedManagerId = Number(manager_id);
             const user = yield prisma_config_1.default.users.create({
                 data: {
                     username: email === null || email === void 0 ? void 0 : email.split("@")[0],
@@ -311,12 +355,12 @@ function createUser(req, res) {
                     password_hash: hashed_password,
                     first_name,
                     last_name,
-                    role_id: Number(role_id),
-                    department_id: Number(department_id),
+                    role_id: parsedRoleId,
+                    department_id: parsedDeptId,
                     phone,
-                    manager_id: Number(manager_id),
+                    manager_id: parsedManagerId > 0 ? parsedManagerId : null,
                     avatar: avatarUrl,
-                    signature: signature !== undefined && String(signature).trim() ? String(signature).trim() : null,
+                    signature: processedSignature,
                     created_by,
                 },
                 include: {
@@ -390,18 +434,29 @@ function updateUser(req, res) {
                 update_data.first_name = first_name;
             if (last_name)
                 update_data.last_name = last_name;
-            if (role_id)
+            if (role_id !== undefined && role_id !== "" && !Number.isNaN(Number(role_id)) && Number(role_id) > 0) {
                 update_data.role_id = Number(role_id);
-            if (department_id)
+            }
+            if (department_id !== undefined && department_id !== "" && !Number.isNaN(Number(department_id)) && Number(department_id) > 0) {
                 update_data.department_id = Number(department_id);
+            }
             if (phone !== undefined)
                 update_data.phone = phone;
-            if (manager_id !== undefined)
-                update_data.manager_id = Number(manager_id);
-            if (is_active !== undefined)
-                update_data.is_active = Boolean(is_active);
+            if (manager_id !== undefined) {
+                const parsedManagerId = Number(manager_id);
+                if (manager_id === "" || manager_id === null || manager_id === "null") {
+                    update_data.manager_id = null;
+                }
+                else if (!Number.isNaN(parsedManagerId) && parsedManagerId > 0) {
+                    update_data.manager_id = parsedManagerId;
+                }
+            }
+            if (is_active !== undefined && is_active !== "") {
+                update_data.is_active =
+                    is_active === true || String(is_active).toLowerCase() === "true";
+            }
             if (signature !== undefined) {
-                update_data.signature = String(signature).trim() ? String(signature).trim() : null;
+                update_data.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${id}`);
             }
             if (password)
                 update_data.password_hash = yield bcryptjs_1.default.hash(password, 10);

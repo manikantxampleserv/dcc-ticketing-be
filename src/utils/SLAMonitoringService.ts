@@ -76,6 +76,7 @@ export class BusinessHoursAwareSLAMonitoringService {
         agents_user: {
           select: {
             email: true,
+            is_active: true,
             manager: true,
             first_name: true,
             last_name: true,
@@ -99,6 +100,7 @@ export class BusinessHoursAwareSLAMonitoringService {
         agents_user: {
           select: {
             email: true,
+            is_active: true,
             manager: true,
             first_name: true,
             last_name: true,
@@ -126,6 +128,7 @@ export class BusinessHoursAwareSLAMonitoringService {
         agents_user: {
           select: {
             email: true,
+            is_active: true,
             manager: true,
             first_name: true,
             last_name: true,
@@ -180,15 +183,18 @@ export class BusinessHoursAwareSLAMonitoringService {
 
       // Breach
       if (delta <= 0 && sla.status === "Pending") {
-        // Update history (store time_to_breach in minutes to avoid INT overflow)
-        await prisma.sla_history.update({
-          where: { id: sla.id },
+        // Atomically claim the Pending SLA row so concurrent cron runs don't duplicate alerts
+        const claimed = await prisma.sla_history.updateMany({
+          where: { id: sla.id, status: "Pending" },
           data: {
             status: "Breached",
             time_to_breach: Math.floor(Math.abs(delta) / 60000),
             actual_time: now,
           },
         });
+        if (claimed.count === 0) {
+          continue;
+        }
         // Update ticket
         await prisma.tickets.update({
           where: { id: ticket.id },
@@ -196,8 +202,14 @@ export class BusinessHoursAwareSLAMonitoringService {
         });
         if (!this.sentNotifications.has(breachKey)) {
           this.sentNotifications.add(breachKey);
-          const agentName = ticket?.agents_user
-            ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim()
+          const hasAssignedUser = Boolean(
+            ticket.assigned_agent_id &&
+              ticket?.agents_user?.email &&
+              ticket?.agents_user?.is_active !== false,
+          );
+          const agentName = hasAssignedUser
+            ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim() ||
+              ticket.agents_user.email
             : "Unassigned";
 
           // Add system comment
@@ -210,15 +222,15 @@ export class BusinessHoursAwareSLAMonitoringService {
               is_internal: true,
             },
           });
-          this.sendNotification({
+          await this.sendNotification({
             ticket_id: ticket.id,
-            userId: ticket.assigned_agent_id,
+            userId: hasAssignedUser ? ticket.assigned_agent_id : null,
             title: `SLA Breached for ticket ${ticket.ticket_number}`,
             message: `The ${sla.sla_type} SLA has been breached.`,
             type: "sla_warning",
           });
-          if (ticket?.agents_user?.manager?.id) {
-            this.sendNotification({
+          if (hasAssignedUser && ticket?.agents_user?.manager?.id) {
+            await this.sendNotification({
               ticket_id: ticket.id,
               userId: ticket.agents_user.manager.id,
               title: `SLA Breached for ticket ${ticket.ticket_number} by Agent ${agentName}`,
@@ -228,18 +240,40 @@ export class BusinessHoursAwareSLAMonitoringService {
           }
 
           try {
-            const managerEmails = ticket?.agents_user?.manager?.email
-              ? [ticket.agents_user.manager.email]
-              : [];
-            await emailService.sendCommentEmailToCustomer(
-              ticket,
-              {
-                ...breachComment,
-                comment_text: `SLA Breach Alert: Ticket ${ticket.ticket_number} (${sla.sla_type}) missed by Agent ${agentName}.`,
-                mailInternal: true,
-              },
-              managerEmails,
-            );
+            let additionalRecipients: string[] = [];
+            let ticketForEmail = ticket;
+
+            if (hasAssignedUser) {
+              additionalRecipients = ticket?.agents_user?.manager?.email
+                ? [ticket.agents_user.manager.email]
+                : [];
+            } else {
+              const adminUsers = await this.getActiveAdminUsers();
+              additionalRecipients = adminUsers
+                .map((u) => u.email)
+                .filter((email): email is string => Boolean(email));
+              ticketForEmail = { ...ticket, agents_user: null };
+            }
+
+            if (hasAssignedUser || additionalRecipients.length > 0) {
+              const alertCommentText = hasAssignedUser
+                ? `SLA Breach Alert: Ticket ${ticket.ticket_number} (${sla.sla_type}) missed by Agent ${agentName}.`
+                : `SLA Breach Alert: Ticket ${ticket.ticket_number} (${sla.sla_type}) has breached SLA and is currently Unassigned.`;
+
+              await emailService.sendCommentEmailToCustomer(
+                ticketForEmail,
+                {
+                  ...breachComment,
+                  comment_text: alertCommentText,
+                  mailInternal: true,
+                },
+                additionalRecipients,
+              );
+            } else {
+              console.warn(
+                `⚠️ No assigned user or active admin email found for SLA breach on ticket ${ticket.ticket_number}`,
+              );
+            }
           } catch (emailErr) {
             console.error("❌ Failed to send SLA breach email:", emailErr);
           }
@@ -393,6 +427,29 @@ export class BusinessHoursAwareSLAMonitoringService {
     }
   }
 
+  private static async getActiveAdminUsers() {
+    const users = await prisma.users.findMany({
+      where: {
+        is_active: { not: false },
+      },
+      select: {
+        id: true,
+        email: true,
+        first_name: true,
+        last_name: true,
+        user_role: {
+          select: {
+            name: true,
+          },
+        },
+      },
+    });
+
+    return users.filter((user) =>
+      user.user_role?.name?.toLowerCase().includes("admin"),
+    );
+  }
+
   // 9. Email notification helper with business hours context
   static async sendNotification(emailData: any) {
     try {
@@ -409,30 +466,22 @@ export class BusinessHoursAwareSLAMonitoringService {
           },
         });
       } else {
-        const users = await prisma.users.findMany({
-          include: {
-            user_role: true,
-          },
-        });
+        const adminUsers = await this.getActiveAdminUsers();
 
-        const adminUser = users.find((user) =>
-          user.user_role?.name?.toLowerCase().includes("admin"),
-        );
-
-        if (!adminUser) {
+        if (adminUsers.length === 0) {
           console.warn("No admin found");
           return;
         }
-        await prisma.notifications.create({
-          data: {
-            user_id: emailData.userId || adminUser.id,
+        await prisma.notifications.createMany({
+          data: adminUsers.map((adminUser) => ({
+            user_id: adminUser.id,
             type: emailData.type,
             title: emailData.title,
             message: emailData.message,
             ticket_id: emailData.ticket_id,
             read: false,
             sent_via: "in_app",
-          },
+          })),
         });
       }
     } catch (error) {
@@ -813,6 +862,7 @@ export class BusinessHoursAwareSLAMonitoringService {
           agents_user: {
             select: {
               email: true,
+              is_active: true,
               manager: true,
               first_name: true,
               last_name: true,

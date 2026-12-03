@@ -1,4 +1,5 @@
 import prisma from "./prisma.config";
+import { replaceBase64ImagesWithUrls } from "../types/emailImageExtractor";
 
 let columnChecked = false;
 let companyColumnChecked = false;
@@ -140,13 +141,38 @@ function escapeHtml(value: string): string {
 }
 
 /**
+ * Converts base64 images inside an HTML signature into hosted URLs so email clients render them.
+ */
+export async function processSignatureHtml(
+  signature?: string | null,
+  prefixKey: string = "signature",
+): Promise<string | null> {
+  const raw = (signature || "").trim();
+  if (!raw || raw === "<p><br></p>" || raw === "<p></p>") return null;
+
+  if (raw.includes("data:image")) {
+    try {
+      const result = await replaceBase64ImagesWithUrls(raw, prefixKey);
+      return result.html.trim() || raw;
+    } catch (err) {
+      console.warn("⚠️ Failed to upload base64 image in signature, keeping inline HTML:", err);
+      return raw;
+    }
+  }
+
+  return raw;
+}
+
+/**
  * Formats a user's signature into an email-ready HTML block.
  */
 export function formatUserSignatureHtml(signature?: string | null): string {
   const raw = (signature || "").trim();
-  if (!raw) return "";
+  if (!raw || raw === "<p><br></p>" || raw === "<p></p>") return "";
 
-  const looksLikeHtml = /<(?:br|p|div|span|strong|b|em|i|a|table|img)\b/i.test(raw);
+  const looksLikeHtml = /<(?:br|p|div|span|strong|b|em|i|u|a|table|tr|td|img|ul|ol|li|h[1-6])\b/i.test(
+    raw,
+  );
   const contentHtml = looksLikeHtml
     ? raw
     : escapeHtml(raw).replace(/\r?\n/g, "<br>");

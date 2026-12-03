@@ -3,6 +3,7 @@ import {
   createUser,
   deleteUser,
   getUser,
+  getUserReport,
   getUsersList,
   getUsersOption,
   updateUser,
@@ -26,6 +27,10 @@ routes.get("/users", authenticateToken, (req, res) => getUsersList(req, res));
 
 routes.get("/users-option", authenticateToken, (req, res) =>
   getUsersOption(req, res),
+);
+
+routes.get("/users/:id/report", authenticateToken, (req, res) =>
+  getUserReport(req, res),
 );
 
 routes.get("/users/:id", authenticateToken, (req, res) => getUser(req, res));

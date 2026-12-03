@@ -1194,7 +1194,7 @@ class SimpleEmailTicketSystem {
       })
       : null;
 
-    const cleanedBody = this.cleanBody(body);
+    const cleanedBody = this.stripQuotedEmailReply(body);
     const attachment_urls = JSON.stringify(
       attachments?.map((val: any) => val.fileUrl) || [],
     );
@@ -1213,7 +1213,7 @@ class SimpleEmailTicketSystem {
       },
     });
 
-    const safeBodyText = (bodyText || "").trim();
+    const safeBodyText = this.stripQuotedPlainText(bodyText || "");
     const words = safeBodyText ? safeBodyText.split(/\s+/) : [];
     const sortComment =
       words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
@@ -1484,7 +1484,7 @@ class SimpleEmailTicketSystem {
         ticketNumber: finalTicketNumber,
         requesterName: senderNames || "",
         subject: createdTicket.subject,
-        description: createdTicket.description,
+        description: createdTicket.description || bodyText,
         companyId: customer?.company_id || null,
         originalMessageId: emailMessageId,
       })
@@ -1650,6 +1650,90 @@ class SimpleEmailTicketSystem {
 
   private cleanBody(body: string): string {
     return body.replace(/\r\n/g, "\n").trim() || "No content available";
+  }
+
+  private hasMeaningfulEmailContent(htmlOrText: string): boolean {
+    const plain = (htmlOrText || "")
+      .replace(/<[^>]*>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .trim();
+    return Boolean(plain) || /<img\s/i.test(htmlOrText || "");
+  }
+
+  private stripQuotedPlainText(text: string): string {
+    const normalized = (text || "").replace(/\r\n/g, "\n").trim();
+    if (!normalized) return "";
+
+    const lines = normalized.split("\n");
+    const kept: string[] = [];
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (
+        /^on\s+.+\s+wrote:\s*$/i.test(trimmed) ||
+        /^-{2,}\s*original message\s*-{2,}$/i.test(trimmed) ||
+        /^_{6,}$/.test(trimmed) ||
+        /^from:\s+.+@.+$/i.test(trimmed) ||
+        /^>/.test(trimmed)
+      ) {
+        break;
+      }
+      kept.push(line);
+    }
+
+    const stripped = kept.join("\n").trim();
+    return stripped || normalized;
+  }
+
+  /**
+   * Removes quoted previous email history from incoming reply emails so comments
+   * store only the newly written message (with full raw backup kept in email_body_text).
+   */
+  private stripQuotedEmailReply(body: string): string {
+    const normalized = this.cleanBody(body);
+    if (!normalized || normalized === "No content available") {
+      return normalized;
+    }
+
+    const quoteStartPatterns: RegExp[] = [
+      /<div[^>]*class=["'][^"']*(?:gmail_quote|gmail_extra|gmail_attr|yahoo_quoted)[^"']*["'][^>]*>/i,
+      /<div[^>]*id=["'](?:appendonsend|divRplyFwdMsg)["'][^>]*>/i,
+      /<hr[^>]*tabindex=["']-1["'][^>]*>/i,
+      /<div[^>]*style=["'][^"']*border-top:\s*solid\s*#(?:e1e1e1|b5c4df)[^"']*["'][^>]*>/i,
+      /<blockquote[^>]*type=["']cite["'][^>]*>/i,
+      /<blockquote[^>]*class=["'][^"']*gmail_quote[^"']*["'][^>]*>/i,
+      /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2}[\/-]\d{1,2}|[A-Z][a-z]{2,8}\s+\d{1,2})[\s\S]{5,200}?wrote:\s*(?:<\/(?:div|p|span)>|<br\s*\/?>|\n|$)/i,
+      /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*-{2,}\s*Original Message\s*-{2,}/i,
+      /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*_{6,}/i,
+      /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*(?:<b>|<strong>)?From:(?:<\/b>|<\/strong>)?\s*[\s\S]{3,160}?(?:<b>|<strong>)?(?:Sent|Date):(?:<\/b>|<\/strong>)?/i,
+      /<div[^>]*border-left:\s*4px solid #2563eb[^>]*>[\s\S]{0,400}?Ticket\s*#/i,
+      /<h2[^>]*>\s*(?:💬\s*)?(?:Latest Comment from|Ticket Created Successfully)/i,
+    ];
+
+    let earliestCut = -1;
+    for (const pattern of quoteStartPatterns) {
+      const match = pattern.exec(normalized);
+      if (match && match.index > 0) {
+        if (earliestCut === -1 || match.index < earliestCut) {
+          earliestCut = match.index;
+        }
+      }
+    }
+
+    if (earliestCut <= 0) {
+      return normalized;
+    }
+
+    let candidate = normalized
+      .slice(0, earliestCut)
+      .replace(/(?:<br\s*\/?>|\s|<(?:p|div)[^>]*>(?:\s|&nbsp;|<br\s*\/?>)*<\/(?:p|div)>)+$/gi, "")
+      .trim();
+
+    if (this.hasMeaningfulEmailContent(candidate)) {
+      return candidate;
+    }
+
+    return normalized;
   }
 
   stop(): void {

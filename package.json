@@ -9,6 +9,7 @@
     "serve": "node dist/index.js",
     "seed-create": "ts-node prisma/seed.create.ts",
     "seed-clean": "ts-node prisma/seed.clean.ts",
+    "seed-microservices": "ts-node prisma/seed.microservices.ts",
     "seed": "ts-node prisma/seed.clean.ts && ts-node prisma/seed.create.ts"
   },
   "keywords": [
