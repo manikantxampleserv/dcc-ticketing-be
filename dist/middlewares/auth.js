@@ -20,6 +20,7 @@ exports.requireManagerOrAdmin = requireManagerOrAdmin;
 exports.requireSelfOrAdmin = requireSelfOrAdmin;
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const prisma_config_1 = __importDefault(require("../utils/prisma.config"));
+const rolePermissions_1 = require("../utils/rolePermissions");
 function authenticateToken(req, res, next) {
     const authHeader = req.headers["authorization"];
     const token = authHeader && authHeader.split(" ")[1];
@@ -74,7 +75,8 @@ function authorizeRoles(...allowedRoles) {
         const roleName = (yield getEffectiveRoleName(req.user)).toLowerCase();
         const isAllowed = allowedRoles.some((allowed) => {
             const target = allowed.toLowerCase();
-            return roleName === target || (target === "admin" && roleName.includes("admin"));
+            return (roleName === target ||
+                (target === "admin" && (0, rolePermissions_1.isPrivilegedRoleName)(roleName)));
         });
         if (!isAllowed) {
             res.status(403).json({
@@ -111,20 +113,22 @@ function requireManagerOrAdmin(req, res, next) {
     authorizeRoles("manager", "admin")(req, res, next);
 }
 function requireSelfOrAdmin(req, res, next) {
-    if (!req.user) {
-        res.status(401).json({ error: "authentication_required" });
-        return;
-    }
-    const targetUserId = parseInt(req.params.id);
-    const isOwnProfile = req.user.id === targetUserId;
-    const roleLower = (req.user.role || req.user.role_name || "").toLowerCase();
-    const isAdmin = roleLower === "admin" || roleLower.includes("admin");
-    if (!isOwnProfile && !isAdmin) {
-        res.status(403).json({
-            error: "access_denied",
-            message: "you_can_only_access_your_own_profile_or_must_be_admin",
-        });
-        return;
-    }
-    next();
+    return __awaiter(this, void 0, void 0, function* () {
+        if (!req.user) {
+            res.status(401).json({ error: "authentication_required" });
+            return;
+        }
+        const targetUserId = parseInt(req.params.id);
+        const isOwnProfile = req.user.id === targetUserId;
+        const roleLower = (yield getEffectiveRoleName(req.user)).toLowerCase();
+        const isAdmin = (0, rolePermissions_1.isPrivilegedRoleName)(roleLower);
+        if (!isOwnProfile && !isAdmin) {
+            res.status(403).json({
+                error: "access_denied",
+                message: "you_can_only_access_your_own_profile_or_must_be_admin",
+            });
+            return;
+        }
+        next();
+    });
 }

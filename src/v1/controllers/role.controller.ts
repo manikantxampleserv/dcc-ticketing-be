@@ -2,6 +2,14 @@ import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { paginate } from "../../utils/pagination";
 import { validationResult } from "express-validator";
+import { AuthRequest } from "../../middlewares/auth";
+import {
+  APP_SECTIONS,
+  getAllRolesWithPermissions,
+  getPermissionsForRole,
+  isPrivilegedRoleName,
+  saveRolePermissions,
+} from "../../utils/rolePermissions";
 const prisma = new PrismaClient();
 
 const serializeRole = (
@@ -160,6 +168,129 @@ export const roleController = {
       });
     } catch (error: any) {
       res.status(500).send({
+        success: false,
+        error: error.message,
+      });
+    }
+  },
+
+  async getRolePermissions(_req: Request, res: Response): Promise<void> {
+    try {
+      const roles = await getAllRolesWithPermissions();
+      res.status(200).send({
+        success: true,
+        message: "Role permissions retrieved successfully",
+        data: {
+          sections: APP_SECTIONS,
+          roles,
+        },
+      });
+    } catch (error: any) {
+      res.status(500).send({
+        success: false,
+        error: error.message,
+      });
+    }
+  },
+
+  async getMyPermissions(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ success: false, error: "Unauthorized" });
+        return;
+      }
+
+      const dbUser = await prisma.users.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          role_id: true,
+          user_role: { select: { id: true, name: true } },
+        },
+      });
+
+      if (!dbUser) {
+        res.status(404).json({ success: false, error: "User not found" });
+        return;
+      }
+
+      const roleName = dbUser.user_role?.name || "";
+      const permissions = await getPermissionsForRole(dbUser.role_id, roleName);
+
+      res.status(200).json({
+        success: true,
+        data: {
+          role_id: dbUser.role_id,
+          role_name: roleName,
+          is_admin_equivalent: isPrivilegedRoleName(roleName),
+          permissions,
+          sections: APP_SECTIONS,
+        },
+      });
+    } catch (error: any) {
+      res.status(500).json({
+        success: false,
+        error: error.message,
+      });
+    }
+  },
+
+  async updateRolePermissions(req: AuthRequest, res: Response): Promise<void> {
+    try {
+      const userId = req.user?.id;
+      if (!userId) {
+        res.status(401).json({ success: false, error: "Unauthorized" });
+        return;
+      }
+
+      const dbUser = await prisma.users.findUnique({
+        where: { id: userId },
+        select: {
+          role_id: true,
+          user_role: { select: { name: true } },
+        },
+      });
+
+      const callerRoleName = dbUser?.user_role?.name || "";
+      const callerPermissions = dbUser
+        ? await getPermissionsForRole(dbUser.role_id, callerRoleName)
+        : [];
+
+      if (
+        !isPrivilegedRoleName(callerRoleName) &&
+        !callerPermissions.includes("roles")
+      ) {
+        res.status(403).json({
+          success: false,
+          error: "access_denied",
+          message: "You do not have permission to update role permissions",
+        });
+        return;
+      }
+
+      const roleId = Number(req.params.roleId);
+      if (!Number.isFinite(roleId) || roleId <= 0) {
+        res.status(400).json({ success: false, error: "Invalid roleId" });
+        return;
+      }
+
+      const { permissions, resetToDefault } = req.body || {};
+      const updated = await saveRolePermissions(
+        roleId,
+        permissions,
+        Boolean(resetToDefault),
+      );
+
+      res.status(200).json({
+        success: true,
+        message: resetToDefault
+          ? "Role permissions reset to default"
+          : "Role permissions updated successfully",
+        data: updated,
+      });
+    } catch (error: any) {
+      res.status(500).json({
         success: false,
         error: error.message,
       });

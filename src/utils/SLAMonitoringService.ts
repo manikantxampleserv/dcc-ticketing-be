@@ -244,12 +244,19 @@ export class BusinessHoursAwareSLAMonitoringService {
             let ticketForEmail = ticket;
 
             if (hasAssignedUser) {
-              additionalRecipients = ticket?.agents_user?.manager?.email
-                ? [ticket.agents_user.manager.email]
-                : [];
+              additionalRecipients =
+                ticket?.agents_user?.manager?.email &&
+                ticket?.agents_user?.manager?.is_active !== false
+                  ? [ticket.agents_user.manager.email]
+                  : [];
             } else {
-              const adminUsers = await this.getActiveAdminUsers();
-              additionalRecipients = adminUsers
+              const supportHeadUsers =
+                await this.getActiveUsersByRole("support head");
+              const fallbackUsers =
+                supportHeadUsers.length > 0
+                  ? supportHeadUsers
+                  : await this.getActiveUsersByRole("admin");
+              additionalRecipients = fallbackUsers
                 .map((u) => u.email)
                 .filter((email): email is string => Boolean(email));
               ticketForEmail = { ...ticket, agents_user: null };
@@ -427,7 +434,8 @@ export class BusinessHoursAwareSLAMonitoringService {
     }
   }
 
-  private static async getActiveAdminUsers() {
+  private static async getActiveUsersByRole(roleKeyword: string) {
+    const keyword = roleKeyword.trim().toLowerCase();
     const users = await prisma.users.findMany({
       where: {
         is_active: { not: false },
@@ -445,9 +453,10 @@ export class BusinessHoursAwareSLAMonitoringService {
       },
     });
 
-    return users.filter((user) =>
-      user.user_role?.name?.toLowerCase().includes("admin"),
-    );
+    return users.filter((user) => {
+      const roleName = (user.user_role?.name || "").trim().toLowerCase();
+      return roleName === keyword || roleName.includes(keyword);
+    });
   }
 
   // 9. Email notification helper with business hours context
@@ -466,15 +475,20 @@ export class BusinessHoursAwareSLAMonitoringService {
           },
         });
       } else {
-        const adminUsers = await this.getActiveAdminUsers();
+        const supportHeadUsers =
+          await this.getActiveUsersByRole("support head");
+        const targetUsers =
+          supportHeadUsers.length > 0
+            ? supportHeadUsers
+            : await this.getActiveUsersByRole("admin");
 
-        if (adminUsers.length === 0) {
-          console.warn("No admin found");
+        if (targetUsers.length === 0) {
+          console.warn("No Support Head or admin found");
           return;
         }
         await prisma.notifications.createMany({
-          data: adminUsers.map((adminUser) => ({
-            user_id: adminUser.id,
+          data: targetUsers.map((targetUser) => ({
+            user_id: targetUser.id,
             type: emailData.type,
             title: emailData.title,
             message: emailData.message,

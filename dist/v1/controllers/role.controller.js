@@ -24,6 +24,7 @@ exports.roleController = void 0;
 const client_1 = require("@prisma/client");
 const pagination_1 = require("../../utils/pagination");
 const express_validator_1 = require("express-validator");
+const rolePermissions_1 = require("../../utils/rolePermissions");
 const prisma = new client_1.PrismaClient();
 const serializeRole = (role, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign({ id: role.id, name: role.name, is_active: Boolean(role.is_active) }, (includeCreatedAt && { created_at: role.created_at })), (includeUpdatedAt && { updated_at: role.updated_at })));
 exports.roleController = {
@@ -171,6 +172,121 @@ exports.roleController = {
             }
             catch (error) {
                 res.status(500).send({
+                    success: false,
+                    error: error.message,
+                });
+            }
+        });
+    },
+    getRolePermissions(_req, res) {
+        return __awaiter(this, void 0, void 0, function* () {
+            try {
+                const roles = yield (0, rolePermissions_1.getAllRolesWithPermissions)();
+                res.status(200).send({
+                    success: true,
+                    message: "Role permissions retrieved successfully",
+                    data: {
+                        sections: rolePermissions_1.APP_SECTIONS,
+                        roles,
+                    },
+                });
+            }
+            catch (error) {
+                res.status(500).send({
+                    success: false,
+                    error: error.message,
+                });
+            }
+        });
+    },
+    getMyPermissions(req, res) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b;
+            try {
+                const userId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id;
+                if (!userId) {
+                    res.status(401).json({ success: false, error: "Unauthorized" });
+                    return;
+                }
+                const dbUser = yield prisma.users.findUnique({
+                    where: { id: userId },
+                    select: {
+                        id: true,
+                        role_id: true,
+                        user_role: { select: { id: true, name: true } },
+                    },
+                });
+                if (!dbUser) {
+                    res.status(404).json({ success: false, error: "User not found" });
+                    return;
+                }
+                const roleName = ((_b = dbUser.user_role) === null || _b === void 0 ? void 0 : _b.name) || "";
+                const permissions = yield (0, rolePermissions_1.getPermissionsForRole)(dbUser.role_id, roleName);
+                res.status(200).json({
+                    success: true,
+                    data: {
+                        role_id: dbUser.role_id,
+                        role_name: roleName,
+                        is_admin_equivalent: (0, rolePermissions_1.isPrivilegedRoleName)(roleName),
+                        permissions,
+                        sections: rolePermissions_1.APP_SECTIONS,
+                    },
+                });
+            }
+            catch (error) {
+                res.status(500).json({
+                    success: false,
+                    error: error.message,
+                });
+            }
+        });
+    },
+    updateRolePermissions(req, res) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b;
+            try {
+                const userId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id;
+                if (!userId) {
+                    res.status(401).json({ success: false, error: "Unauthorized" });
+                    return;
+                }
+                const dbUser = yield prisma.users.findUnique({
+                    where: { id: userId },
+                    select: {
+                        role_id: true,
+                        user_role: { select: { name: true } },
+                    },
+                });
+                const callerRoleName = ((_b = dbUser === null || dbUser === void 0 ? void 0 : dbUser.user_role) === null || _b === void 0 ? void 0 : _b.name) || "";
+                const callerPermissions = dbUser
+                    ? yield (0, rolePermissions_1.getPermissionsForRole)(dbUser.role_id, callerRoleName)
+                    : [];
+                if (!(0, rolePermissions_1.isPrivilegedRoleName)(callerRoleName) &&
+                    !callerPermissions.includes("roles")) {
+                    res.status(403).json({
+                        success: false,
+                        error: "access_denied",
+                        message: "You do not have permission to update role permissions",
+                    });
+                    return;
+                }
+                const roleId = Number(req.params.roleId);
+                if (!Number.isFinite(roleId) || roleId <= 0) {
+                    res.status(400).json({ success: false, error: "Invalid roleId" });
+                    return;
+                }
+                const { permissions, resetToDefault } = req.body || {};
+                const updated = yield (0, rolePermissions_1.saveRolePermissions)(roleId, permissions, Boolean(resetToDefault));
+                res.status(200).json({
+                    success: true,
+                    message: resetToDefault
+                        ? "Role permissions reset to default"
+                        : "Role permissions updated successfully",
+                    data: updated,
+                });
+            }
+            catch (error) {
+                res.status(500).json({
                     success: false,
                     error: error.message,
                 });

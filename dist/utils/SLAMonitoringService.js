@@ -167,7 +167,7 @@ class BusinessHoursAwareSLAMonitoringService {
     // 7. Main SLA check
     static checkTicketSLAStatus(ticket_1) {
         return __awaiter(this, arguments, void 0, function* (ticket, isCritical = false) {
-            var _a, _b, _c, _d, _e, _f, _g;
+            var _a, _b, _c, _d, _e, _f, _g, _h, _j;
             if (ticket.sla_status === "Paused" || !ticket.sla_priority) {
                 return;
             }
@@ -244,13 +244,18 @@ class BusinessHoursAwareSLAMonitoringService {
                             let additionalRecipients = [];
                             let ticketForEmail = ticket;
                             if (hasAssignedUser) {
-                                additionalRecipients = ((_g = (_f = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _f === void 0 ? void 0 : _f.manager) === null || _g === void 0 ? void 0 : _g.email)
-                                    ? [ticket.agents_user.manager.email]
-                                    : [];
+                                additionalRecipients =
+                                    ((_g = (_f = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _f === void 0 ? void 0 : _f.manager) === null || _g === void 0 ? void 0 : _g.email) &&
+                                        ((_j = (_h = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _h === void 0 ? void 0 : _h.manager) === null || _j === void 0 ? void 0 : _j.is_active) !== false
+                                        ? [ticket.agents_user.manager.email]
+                                        : [];
                             }
                             else {
-                                const adminUsers = yield this.getActiveAdminUsers();
-                                additionalRecipients = adminUsers
+                                const supportHeadUsers = yield this.getActiveUsersByRole("support head");
+                                const fallbackUsers = supportHeadUsers.length > 0
+                                    ? supportHeadUsers
+                                    : yield this.getActiveUsersByRole("admin");
+                                additionalRecipients = fallbackUsers
                                     .map((u) => u.email)
                                     .filter((email) => Boolean(email));
                                 ticketForEmail = Object.assign(Object.assign({}, ticket), { agents_user: null });
@@ -395,8 +400,9 @@ class BusinessHoursAwareSLAMonitoringService {
             }
         });
     }
-    static getActiveAdminUsers() {
+    static getActiveUsersByRole(roleKeyword) {
         return __awaiter(this, void 0, void 0, function* () {
+            const keyword = roleKeyword.trim().toLowerCase();
             const users = yield prisma.users.findMany({
                 where: {
                     is_active: { not: false },
@@ -413,7 +419,11 @@ class BusinessHoursAwareSLAMonitoringService {
                     },
                 },
             });
-            return users.filter((user) => { var _a, _b; return (_b = (_a = user.user_role) === null || _a === void 0 ? void 0 : _a.name) === null || _b === void 0 ? void 0 : _b.toLowerCase().includes("admin"); });
+            return users.filter((user) => {
+                var _a;
+                const roleName = (((_a = user.user_role) === null || _a === void 0 ? void 0 : _a.name) || "").trim().toLowerCase();
+                return roleName === keyword || roleName.includes(keyword);
+            });
         });
     }
     // 9. Email notification helper with business hours context
@@ -434,14 +444,17 @@ class BusinessHoursAwareSLAMonitoringService {
                     });
                 }
                 else {
-                    const adminUsers = yield this.getActiveAdminUsers();
-                    if (adminUsers.length === 0) {
-                        console.warn("No admin found");
+                    const supportHeadUsers = yield this.getActiveUsersByRole("support head");
+                    const targetUsers = supportHeadUsers.length > 0
+                        ? supportHeadUsers
+                        : yield this.getActiveUsersByRole("admin");
+                    if (targetUsers.length === 0) {
+                        console.warn("No Support Head or admin found");
                         return;
                     }
                     yield prisma.notifications.createMany({
-                        data: adminUsers.map((adminUser) => ({
-                            user_id: adminUser.id,
+                        data: targetUsers.map((targetUser) => ({
+                            user_id: targetUser.id,
                             type: emailData.type,
                             title: emailData.title,
                             message: emailData.message,

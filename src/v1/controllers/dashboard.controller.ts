@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
+import { isPrivilegedRoleName } from "../../utils/rolePermissions";
 
 const prisma = new PrismaClient();
 
@@ -94,7 +95,7 @@ async function getUserScope(req: Request) {
         isAdmin: false,
         error: "User not found",
       };
-    const isAdmin = (user.user_role?.name || "").toLowerCase().includes("admin");
+    const isAdmin = isPrivilegedRoleName(user.user_role?.name);
     const filter = isAdmin ? {} : { assigned_agent_id: user.id };
     return { filter, requestingUserId: user.id, isAdmin, error: null };
   }
@@ -114,7 +115,7 @@ async function getUserScope(req: Request) {
         isAdmin: false,
         error: "Authenticated user not found",
       };
-    const isAdmin = (user.user_role?.name || "").toLowerCase().includes("admin");
+    const isAdmin = isPrivilegedRoleName(user.user_role?.name);
     const filter = isAdmin ? {} : { assigned_agent_id: user.id };
     return { filter, requestingUserId: user.id, isAdmin, error: null };
   }

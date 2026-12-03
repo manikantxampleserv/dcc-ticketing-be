@@ -11,4 +11,7 @@ router.get("/role/:id", auth_1.authenticateToken, role_controller_1.roleControll
 router.get("/role", auth_1.authenticateToken, role_controller_1.roleController.getAllRole);
 router.put("/role/:id", auth_1.authenticateToken, role_validator_1.updateRoleValidation, validate_1.validate, role_controller_1.roleController.updateRole);
 router.delete("/role/:id", auth_1.authenticateToken, role_controller_1.roleController.deleteRole);
+router.get("/role-permissions", auth_1.authenticateToken, role_controller_1.roleController.getRolePermissions);
+router.get("/my-permissions", auth_1.authenticateToken, role_controller_1.roleController.getMyPermissions);
+router.put("/role-permissions/:roleId", auth_1.authenticateToken, role_controller_1.roleController.updateRolePermissions);
 exports.default = router;

@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import prisma from "../utils/prisma.config";
+import { isPrivilegedRoleName } from "../utils/rolePermissions";
 
 interface JWTPayload {
   id: number;
@@ -77,7 +78,10 @@ export function authorizeRoles(...allowedRoles: string[]) {
     const roleName = (await getEffectiveRoleName(req.user)).toLowerCase();
     const isAllowed = allowedRoles.some((allowed) => {
       const target = allowed.toLowerCase();
-      return roleName === target || (target === "admin" && roleName.includes("admin"));
+      return (
+        roleName === target ||
+        (target === "admin" && isPrivilegedRoleName(roleName))
+      );
     });
 
     if (!isAllowed) {
@@ -131,11 +135,11 @@ export function requireManagerOrAdmin(
   authorizeRoles("manager", "admin")(req, res, next);
 }
 
-export function requireSelfOrAdmin(
+export async function requireSelfOrAdmin(
   req: AuthRequest,
   res: Response,
   next: NextFunction
-): void {
+): Promise<void> {
   if (!req.user) {
     res.status(401).json({ error: "authentication_required" });
     return;
@@ -143,8 +147,8 @@ export function requireSelfOrAdmin(
 
   const targetUserId = parseInt(req.params.id);
   const isOwnProfile = req.user.id === targetUserId;
-  const roleLower = (req.user.role || req.user.role_name || "").toLowerCase();
-  const isAdmin = roleLower === "admin" || roleLower.includes("admin");
+  const roleLower = (await getEffectiveRoleName(req.user)).toLowerCase();
+  const isAdmin = isPrivilegedRoleName(roleLower);
 
   if (!isOwnProfile && !isAdmin) {
     res.status(403).json({

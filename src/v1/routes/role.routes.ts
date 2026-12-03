@@ -31,4 +31,22 @@ router.put(
 
 router.delete("/role/:id", authenticateToken, roleController.deleteRole);
 
+router.get(
+  "/role-permissions",
+  authenticateToken,
+  roleController.getRolePermissions
+);
+
+router.get(
+  "/my-permissions",
+  authenticateToken,
+  roleController.getMyPermissions
+);
+
+router.put(
+  "/role-permissions/:roleId",
+  authenticateToken,
+  roleController.updateRolePermissions
+);
+
 export default router;

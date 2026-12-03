@@ -11,6 +11,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.dashboardController = void 0;
 const client_1 = require("@prisma/client");
+const rolePermissions_1 = require("../../utils/rolePermissions");
 const prisma = new client_1.PrismaClient();
 /** Helpers */
 function parseDateRange(query) {
@@ -94,7 +95,7 @@ function getUserScope(req) {
                     isAdmin: false,
                     error: "User not found",
                 };
-            const isAdmin = (((_a = user.user_role) === null || _a === void 0 ? void 0 : _a.name) || "").toLowerCase().includes("admin");
+            const isAdmin = (0, rolePermissions_1.isPrivilegedRoleName)((_a = user.user_role) === null || _a === void 0 ? void 0 : _a.name);
             const filter = isAdmin ? {} : { assigned_agent_id: user.id };
             return { filter, requestingUserId: user.id, isAdmin, error: null };
         }
@@ -113,7 +114,7 @@ function getUserScope(req) {
                     isAdmin: false,
                     error: "Authenticated user not found",
                 };
-            const isAdmin = (((_b = user.user_role) === null || _b === void 0 ? void 0 : _b.name) || "").toLowerCase().includes("admin");
+            const isAdmin = (0, rolePermissions_1.isPrivilegedRoleName)((_b = user.user_role) === null || _b === void 0 ? void 0 : _b.name);
             const filter = isAdmin ? {} : { assigned_agent_id: user.id };
             return { filter, requestingUserId: user.id, isAdmin, error: null };
         }
