@@ -16,6 +16,7 @@ import notificationRoutes from "../v1/routes/notification.routes";
 import notificationSettingRoutes from "../v1/routes/notificationSetting.routes";
 import publicRoutes from "../v1/routes/public.routes";
 import microServiceRoutes from "../v1/routes/microService.routes";
+import aivaRoutes from "../v1/routes/aiva.routes";
 import {
   ensureEmailSystemRunning,
   getEmailSystemStatus,
@@ -60,5 +61,6 @@ routes.use("/v1", notificationSettingRoutes);
 routes.use("/v1", notificationRoutes);
 routes.use("/v1", publicRoutes);
 routes.use("/v1", microServiceRoutes);
+routes.use("/v1", aivaRoutes);
 
 export default routes;

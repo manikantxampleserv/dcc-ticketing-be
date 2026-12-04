@@ -553,53 +553,137 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
   }
 }
 
-export async function deleteUser(req: Request, res: Response): Promise<void> {
+async function deleteUsersSafely(targetIds: number[]) {
+  return prisma.$transaction(async (tx) => {
+    await Promise.all([
+      tx.users.updateMany({
+        where: { manager_id: { in: targetIds } },
+        data: { manager_id: null },
+      }),
+      tx.users.updateMany({
+        where: { created_by: { in: targetIds } },
+        data: { created_by: null },
+      }),
+      tx.agents.updateMany({
+        where: { user_id: { in: targetIds } },
+        data: { user_id: null },
+      }),
+      tx.tickets.updateMany({
+        where: { assigned_agent_id: { in: targetIds } },
+        data: { assigned_agent_id: null },
+      }),
+      tx.tickets.updateMany({
+        where: { assigned_by: { in: targetIds } },
+        data: { assigned_by: null },
+      }),
+      tx.ticket_comments.updateMany({
+        where: { user_id: { in: targetIds } },
+        data: { user_id: null },
+      }),
+      tx.cc_of_ticket.updateMany({
+        where: { created_by: { in: targetIds } },
+        data: { created_by: null },
+      }),
+      tx.ticket_attachments.updateMany({
+        where: { uploaded_by: { in: targetIds } },
+        data: { uploaded_by: null },
+      }),
+      tx.ticket_allocations.updateMany({
+        where: { from_user_id: { in: targetIds } },
+        data: { from_user_id: null },
+      }),
+    ]);
+
+    await Promise.all([
+      tx.user_sessions.deleteMany({ where: { user_id: { in: targetIds } } }),
+      tx.user_permissions.deleteMany({
+        where: {
+          OR: [
+            { user_id: { in: targetIds } },
+            { granted_by: { in: targetIds } },
+          ],
+        },
+      }),
+      tx.notification_settings.deleteMany({
+        where: { agent_id: { in: targetIds } },
+      }),
+      tx.notifications.deleteMany({ where: { user_id: { in: targetIds } } }),
+      tx.cc_of_ticket.deleteMany({ where: { user_id: { in: targetIds } } }),
+      tx.ticket_allocations.deleteMany({
+        where: {
+          OR: [
+            { allocated_by: { in: targetIds } },
+            { to_user_id: { in: targetIds } },
+          ],
+        },
+      }),
+      tx.ticket_merges.deleteMany({ where: { merged_by: { in: targetIds } } }),
+      tx.ticket_reopens.deleteMany({
+        where: { reopened_by: { in: targetIds } },
+      }),
+    ]);
+
+    return tx.users.deleteMany({
+      where: { id: { in: targetIds } },
+    });
+  });
+}
+
+export async function deleteUser(req: any, res: Response): Promise<void> {
   try {
-    const { ids } = req.body;
+    const { ids } = req.body || {};
     const paramId = req.params.id ? parseInt(req.params.id, 10) : null;
-    console.log(
-      "ids ???????????????11111",
-      ids,
-      Array.isArray(ids) && ids.length > 0,
-      paramId,
-    );
+
+    const targetIds: number[] =
+      paramId && !isNaN(paramId)
+        ? [paramId]
+        : Array.isArray(ids)
+          ? ids
+              .map((id: any) => Number(id))
+              .filter((id: number) => Number.isFinite(id) && id > 0)
+          : [];
+
+    if (targetIds.length === 0) {
+      res.status(400).json({ error: "Invalid id provided" });
+      return;
+    }
+
+    const currentUserId = Number(req.user?.id || 0);
+    if (currentUserId && targetIds.includes(currentUserId)) {
+      res.status(400).json({
+        success: false,
+        error: "You cannot delete your own account",
+        message: "You cannot delete your own account",
+      });
+      return;
+    }
+
     if (paramId && !isNaN(paramId)) {
       const user = await prisma.users.findUnique({ where: { id: paramId } });
       if (!user) {
         res.status(404).json({ error: "user not found" });
         return;
       }
-
-      await prisma.users.delete({ where: { id: paramId } });
-
-      res.status(200).json({
-        message: "user deleted successfully",
-        deleted_id: paramId,
-      });
-      return;
-    }
-    console.log(
-      "ids ???????????????",
-      ids,
-      Array.isArray(ids) && ids.length > 0,
-    );
-
-    if (Array.isArray(ids) && ids.length > 0) {
-      const deleted_users = await prisma.users.deleteMany({
-        where: { id: { in: ids } },
-      });
-
-      res.status(200).json({
-        success: true,
-        message: "Users deleted successfully",
-      });
-      return;
     }
 
-    res.status(400).json({ error: "Invalid id provided" });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: "Internal server error" });
+    const result = await deleteUsersSafely(targetIds);
+
+    res.status(200).json({
+      success: true,
+      message:
+        targetIds.length === 1
+          ? "user deleted successfully"
+          : "Users deleted successfully",
+      deleted_count: result.count,
+      ...(targetIds.length === 1 ? { deleted_id: targetIds[0] } : {}),
+    });
+  } catch (error: any) {
+    console.error("Error deleting user(s):", error);
+    res.status(500).json({
+      success: false,
+      error: error?.message || "Internal server error",
+      message: error?.message || "Internal server error",
+    });
   }
 }
 

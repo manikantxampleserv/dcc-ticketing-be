@@ -1,0 +1,11 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const express_1 = require("express");
+const auth_1 = require("../../middlewares/auth");
+const aiva_controller_1 = require("../controllers/aiva.controller");
+const router = (0, express_1.Router)();
+router.get("/aiva/history", auth_1.authenticateToken, aiva_controller_1.aivaController.getHistory);
+router.post("/aiva/sessions", auth_1.authenticateToken, aiva_controller_1.aivaController.createSession);
+router.post("/aiva/ask", auth_1.authenticateToken, aiva_controller_1.aivaController.ask);
+router.delete("/aiva/history", auth_1.authenticateToken, aiva_controller_1.aivaController.clearHistory);
+exports.default = router;

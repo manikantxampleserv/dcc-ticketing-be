@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { authenticateToken } from "../../middlewares/auth";
+import { authenticateToken, requireAdmin } from "../../middlewares/auth";
 import { validate } from "../../middlewares/validate";
 import {
   handleUploadErrors,
@@ -80,27 +80,43 @@ router.get("/remove-duplicate", async (req, res) => {
     });
   }
 });
-router.get("/import-zendesk-tickets", async (req, res) => {
+const startZendeskImportHandler = async (req: any, res: any) => {
   try {
-    // ✅ Run in background
+    const current = await ZendeskTicketImportService.getImportStatus();
+    if (current.isImporting) {
+      res.status(200).json({
+        success: true,
+        message: "Zendesk ticket import is already running",
+        data: current,
+      });
+      return;
+    }
+
+    const excludeSolved =
+      req.query?.excludeSolved === "true" || req.body?.excludeSolved === true;
+    const createdFrom =
+      (req.body?.createdFrom || req.query?.createdFrom || null) as string | null;
+    const excludedStatuses = Array.isArray(req.body?.excludedStatuses)
+      ? req.body.excludedStatuses
+      : typeof req.query?.excludedStatuses === "string"
+        ? req.query.excludedStatuses.split(",")
+        : undefined;
+
+    // Run in background
     setImmediate(() => {
-      ZendeskTicketImportService.importTickets()
+      ZendeskTicketImportService.importTickets({
+        createdFrom,
+        excludedStatuses,
+        excludeSolved,
+      })
         .then(() => console.log("Import completed"))
         .catch((err) => console.error("Import failed:", err));
     });
-    // ZendeskTicketImportService.importTickets();
-    // res.setHeader(
-    //   "Content-Type",
-    //   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    // );
-    // res.setHeader(
-    //   "Content-Disposition",
-    //   "attachment; filename=all-ticket-email.xlsx",
-    // );
-    // res.send(buffer);
+
     res.json({
       success: true,
-      message: "Zendesk ticket import started",
+      message: "Zendesk initial ticket import started",
+      data: await ZendeskTicketImportService.getImportStatus(),
     });
   } catch (error) {
     res.status(500).json({
@@ -108,7 +124,33 @@ router.get("/import-zendesk-tickets", async (req, res) => {
       message: "Import failed",
     });
   }
-});
+};
+
+router.get(
+  "/import-zendesk-tickets",
+  authenticateToken,
+  requireAdmin,
+  startZendeskImportHandler,
+);
+
+router.post(
+  "/import-zendesk-tickets",
+  authenticateToken,
+  requireAdmin,
+  startZendeskImportHandler,
+);
+
+router.get(
+  "/import-zendesk-tickets/status",
+  authenticateToken,
+  requireAdmin,
+  async (_req, res) => {
+    res.json({
+      success: true,
+      data: await ZendeskTicketImportService.getImportStatus(),
+    });
+  },
+);
 const cleanDuplicateTickets = async () => {
   const duplicates = await prisma.tickets.groupBy({
     by: ["zendesk_ticket_id"],

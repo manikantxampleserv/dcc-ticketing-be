@@ -568,3 +568,29 @@ model micro_services {
   @@index([is_active])
   @@index([service_name])
 }
+
+model ai_chat_sessions {
+  id         String             @id @db.NVarChar(100)
+  user_id    Int
+  title      String             @default("New Chat") @db.NVarChar(255)
+  created_at DateTime           @default(now())
+  updated_at DateTime           @default(now())
+  messages   ai_chat_messages[]
+
+  @@index([user_id, updated_at(sort: Desc)])
+}
+
+model ai_chat_messages {
+  id         String           @id @db.NVarChar(100)
+  session_id String           @db.NVarChar(100)
+  user_id    Int
+  role       String           @db.NVarChar(20)
+  content    String           @db.NVarChar(Max)
+  reason     String?          @db.NVarChar(Max)
+  links      String?          @db.NVarChar(Max)
+  created_at DateTime         @default(now())
+  session    ai_chat_sessions @relation(fields: [session_id], references: [id], onDelete: Cascade)
+
+  @@index([session_id, created_at])
+  @@index([user_id, created_at])
+}

@@ -21,6 +21,7 @@ const notification_routes_1 = __importDefault(require("../v1/routes/notification
 const notificationSetting_routes_1 = __importDefault(require("../v1/routes/notificationSetting.routes"));
 const public_routes_1 = __importDefault(require("../v1/routes/public.routes"));
 const microService_routes_1 = __importDefault(require("../v1/routes/microService.routes"));
+const aiva_routes_1 = __importDefault(require("../v1/routes/aiva.routes"));
 const email_1 = require("../types/email");
 const routes = (0, express_1.Router)();
 routes.get("/v1/health", (_, res) => {
@@ -58,4 +59,5 @@ routes.use("/v1", notificationSetting_routes_1.default);
 routes.use("/v1", notification_routes_1.default);
 routes.use("/v1", public_routes_1.default);
 routes.use("/v1", microService_routes_1.default);
+routes.use("/v1", aiva_routes_1.default);
 exports.default = routes;
