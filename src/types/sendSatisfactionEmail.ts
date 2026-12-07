@@ -76,29 +76,64 @@ export const sendSatisfactionEmail = async ({
   });
   const companySignatureHtml = formatUserSignatureHtml(companySignature);
 
-  const html =
-    (body === "Resolved" ? "" : body) +
-    `
-    <p>Hi ${requesterName || ""},</p>
- <p>Your ticket <strong>#${ticketNumber}</strong> has been resolved. </p>
- ${
-   body !== "Resolved"
-     ? `<p>The solution was generated and reviewed with the help of our AI assistant to speed up the process and give you a quicker response.</p>`
-     : ""
- }
-<p>Please let us know whether the solution worked for you. Your feedback helps us improve our service.</p>
- <p>
-      <a href="${yesUrl}" style="background:#16a34a;color:#fff;padding:10px 14px;border-radius:8px;text-decoration:none">
-        <span style="font-weight:700; font-size:16px;">✓</span> I’m satisfied
-      </a>
-      &nbsp;
-      <a href="${noUrl}" style="background:#ef4444;color:#fff;padding:10px 14px;border-radius:8px;text-decoration:none">
-     <span style="font-weight:700; font-size:16px;"> ✕ </span> Not satisfied
-      </a>
-    </p>
-    <p style="font-size:12px;color:#666">This is a one-click link to record your response.</p>
-    ${companySignatureHtml}
-  `;
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    body { margin:0; padding:0; background-color:#ffffff; width:100% !important; -webkit-text-size-adjust:100%; }
+    img { max-width:100% !important; height:auto !important; }
+    @media only screen and (max-width: 600px) {
+      .zd-pad { padding: 14px 12px !important; }
+      .zd-btn { display:block !important; width:100% !important; text-align:center !important; margin-bottom:8px !important; }
+    }
+  </style>
+</head>
+<body style="margin:0; padding:0; background-color:#ffffff; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; color:#1e293b;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#ffffff;">
+    <tr>
+      <td class="zd-pad" style="padding:18px 24px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
+          <tr>
+            <td style="padding:0 0 12px 0; border-bottom:1px solid #e2e8f0;">
+              <span style="font-size:14px; font-weight:700; color:#0f172a;">Ticket #${ticketNumber}</span>
+              <span style="display:inline-block; background-color:#dcfce7; color:#15803d; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; margin-left:8px;">RESOLVED</span>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:18px 0; font-size:14px; line-height:1.65; color:#1e293b;">
+              ${body === "Resolved" ? "" : `<div style="margin-bottom:14px;">${body}</div>`}
+              <p style="margin:0 0 10px 0;">Hi ${requesterName || "Customer"},</p>
+              <p style="margin:0 0 10px 0;">Your ticket <strong>#${ticketNumber}</strong> has been resolved.</p>
+              ${
+                body !== "Resolved"
+                  ? `<p style="margin:0 0 10px 0; color:#475569;">The solution was generated and reviewed with the help of our AI assistant to speed up the process and give you a quicker response.</p>`
+                  : ""
+              }
+              <p style="margin:0 0 16px 0;">Please let us know whether the solution worked for you. Your feedback helps us improve our service.</p>
+              <div style="margin:16px 0;">
+                <a class="zd-btn" href="${yesUrl}" style="display:inline-block; background-color:#16a34a; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600; margin-right:8px;">
+                  ✓ I’m satisfied
+                </a>
+                <a class="zd-btn" href="${noUrl}" style="display:inline-block; background-color:#ef4444; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">
+                  ✕ Not satisfied
+                </a>
+              </div>
+              ${companySignatureHtml}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
+              This is a one-click link to record your response.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
 
   const fromAddress =
     process.env.MAIL_FROM ||

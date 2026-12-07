@@ -17,6 +17,7 @@ import { BusinessHoursAwareSLAMonitoringService } from "utils/SLAMonitoringServi
 import { replaceBase64ImagesWithUrls } from "types/emailImageExtractor";
 import { emitTicketCreated, emitTicketUpdated } from "../../utils/realtime";
 import { ensureCustomerExtendedColumns } from "../../utils/customerColumns";
+import { isPrivilegedRoleName } from "../../utils/rolePermissions";
 
 const prisma = new PrismaClient();
 
@@ -1680,10 +1681,11 @@ export const ticketController = {
       let customerTicketCount = 0;
       let customerYearTicketCount = 0;
       let customerTicketHistory: any[] = [];
+      let customerSupportLevelCounts: Record<string, number> = {};
 
       if (historyWhere) {
         const yearStart = new Date(new Date().getFullYear(), 0, 1);
-        const [countRes, yearCountRes, historyRes] = await Promise.all([
+        const [countRes, yearCountRes, historyRes, supportGroups] = await Promise.all([
           prisma.tickets.count({ where: historyWhere }),
           prisma.tickets.count({
             where: {
@@ -1704,10 +1706,19 @@ export const ticketController = {
               sla_priority: { select: { id: true, priority: true } },
             },
           }),
+          prisma.tickets.groupBy({
+            by: ["support_level_id"],
+            where: historyWhere,
+            _count: { _all: true },
+          }),
         ]);
         customerTicketCount = countRes;
         customerYearTicketCount = yearCountRes;
         customerTicketHistory = historyRes;
+        for (const grp of supportGroups) {
+          const key = (grp.support_level_id || "OTHER").trim().toUpperCase();
+          customerSupportLevelCounts[key] = (customerSupportLevelCounts[key] || 0) + (grp._count?._all || 0);
+        }
       }
 
       const serialized = {
@@ -1716,6 +1727,7 @@ export const ticketController = {
         customer_ticket_count: customerTicketCount,
         customer_year_ticket_count: customerYearTicketCount,
         customer_ticket_history: customerTicketHistory,
+        customer_support_level_counts: customerSupportLevelCounts,
       };
 
       res.success("Ticket fetched successfully", serialized, 200);
@@ -3091,6 +3103,211 @@ export const ticketController = {
     } catch (error: any) {
       console.error(error);
       res.error(error.message);
+    }
+  },
+
+  async getUnsolvedTicketsByUser(_req: any, res: Response): Promise<void> {
+    try {
+      const whereClause: any = {
+        status: { notIn: ["Closed", "Resolved", "Merged"] },
+      };
+
+      const [unsolvedTickets, activeUsers] = await Promise.all([
+        prisma.tickets.findMany({
+          where: whereClause,
+          orderBy: { created_at: "desc" },
+          select: {
+            id: true,
+            ticket_number: true,
+            subject: true,
+            status: true,
+            sla_status: true,
+            created_at: true,
+            updated_at: true,
+            customer_name: true,
+            customer_email: true,
+            assigned_agent_id: true,
+            customers: {
+              select: {
+                id: true,
+                first_name: true,
+                last_name: true,
+                email: true,
+              },
+            },
+            sla_priority: {
+              select: {
+                priority: true,
+              },
+            },
+            agents_user: {
+              select: {
+                id: true,
+                first_name: true,
+                last_name: true,
+                email: true,
+                user_role: { select: { name: true } },
+                user_department: { select: { department_name: true } },
+              },
+            },
+          },
+        }),
+        prisma.users.findMany({
+          where: { is_active: { not: false } },
+          orderBy: { id: "asc" },
+          select: {
+            id: true,
+            first_name: true,
+            last_name: true,
+            email: true,
+            user_role: { select: { name: true } },
+            user_department: { select: { department_name: true } },
+          },
+        }),
+      ]);
+
+      const supportHeadCandidate =
+        activeUsers.find((u) => {
+          const r = (u.user_role?.name || "").trim().toLowerCase();
+          return r.includes("support head") || r.includes("head support");
+        }) ||
+        activeUsers.find((u) => isPrivilegedRoleName(u.user_role?.name));
+
+      const supportHeadUser = supportHeadCandidate
+        ? {
+            id: supportHeadCandidate.id,
+            name: `${supportHeadCandidate.first_name || ""} ${supportHeadCandidate.last_name || ""}`.trim(),
+            email: supportHeadCandidate.email,
+            role: supportHeadCandidate.user_role?.name || "Support Head",
+            department: supportHeadCandidate.user_department?.department_name || "",
+          }
+        : {
+            id: 0,
+            name: "Support Head",
+            email: "",
+            role: "Support Head",
+            department: "",
+          };
+
+      const groupMap = new Map<
+        number,
+        {
+          user: {
+            id: number;
+            name: string;
+            email: string;
+            role: string;
+            department: string;
+            isSupportHead: boolean;
+          };
+          totalUnsolved: number;
+          openCount: number;
+          inProgressCount: number;
+          breachedCount: number;
+          unassignedCount: number;
+          tickets: any[];
+        }
+      >();
+
+      let assignedCount = 0;
+      let unassignedToHeadCount = 0;
+      let breachedCount = 0;
+
+      for (const t of unsolvedTickets) {
+        const isUnassigned = !t.assigned_agent_id || !t.agents_user;
+        const targetUser = isUnassigned
+          ? supportHeadUser
+          : {
+              id: t.agents_user!.id,
+              name: `${t.agents_user!.first_name || ""} ${t.agents_user!.last_name || ""}`.trim(),
+              email: t.agents_user!.email,
+              role: t.agents_user!.user_role?.name || "Agent",
+              department: t.agents_user!.user_department?.department_name || "",
+            };
+
+        if (isUnassigned) {
+          unassignedToHeadCount += 1;
+        } else {
+          assignedCount += 1;
+        }
+
+        const isBreached = (t.sla_status || "").toLowerCase() === "breached";
+        if (isBreached) breachedCount += 1;
+
+        if (!groupMap.has(targetUser.id)) {
+          groupMap.set(targetUser.id, {
+            user: {
+              ...targetUser,
+              isSupportHead: targetUser.id === supportHeadUser.id,
+            },
+            totalUnsolved: 0,
+            openCount: 0,
+            inProgressCount: 0,
+            breachedCount: 0,
+            unassignedCount: 0,
+            tickets: [],
+          });
+        }
+
+        const group = groupMap.get(targetUser.id)!;
+        group.totalUnsolved += 1;
+        if ((t.status || "").toLowerCase() === "open") group.openCount += 1;
+        if ((t.status || "").toLowerCase() === "in progress") {
+          group.inProgressCount += 1;
+        }
+        if (isBreached) group.breachedCount += 1;
+        if (isUnassigned) group.unassignedCount += 1;
+
+        const customerName =
+          t.customers
+            ? `${t.customers.first_name || ""} ${t.customers.last_name || ""}`.trim() ||
+              t.customers.email ||
+              t.customer_name ||
+              t.customer_email ||
+              "—"
+            : t.customer_name || t.customer_email || "—";
+
+        group.tickets.push({
+          id: Number(t.id),
+          ticket_number: t.ticket_number,
+          subject: t.subject,
+          status: t.status,
+          sla_status: t.sla_status || "Within",
+          priority: t.sla_priority?.priority || "Medium",
+          customer_name: customerName,
+          customer_email: t.customers?.email || t.customer_email || "",
+          created_at: t.created_at,
+          updated_at: t.updated_at,
+          is_unassigned: isUnassigned,
+        });
+      }
+
+      const groups = Array.from(groupMap.values()).sort((a, b) => {
+        if (a.user.isSupportHead && !b.user.isSupportHead) return -1;
+        if (!a.user.isSupportHead && b.user.isSupportHead) return 1;
+        return b.totalUnsolved - a.totalUnsolved;
+      });
+
+      res.status(200).json({
+        success: true,
+        data: {
+          summary: {
+            totalUnsolved: unsolvedTickets.length,
+            assignedCount,
+            unassignedToHeadCount,
+            breachedCount,
+            userCount: groups.length,
+          },
+          supportHeadUser,
+          groups,
+        },
+      });
+    } catch (error: any) {
+      console.error("Error fetching unsolved tickets by user:", error);
+      res.status(500).json({
+        success: false,
+        message: error?.message || "Failed to load unsolved tickets",
+      });
     }
   },
 };

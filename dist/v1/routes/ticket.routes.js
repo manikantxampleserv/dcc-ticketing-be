@@ -34,6 +34,7 @@ router.get("/ticket/:id", auth_1.authenticateToken, ticketController_controller_
 router.get("/ticket", auth_1.authenticateToken, ticketController_controller_1.ticketController.getAllTicket);
 router.get("/ticket-for-customer", auth_1.authenticateToken, ticketController_controller_1.ticketController.getAllTicketForCutomer);
 router.get("/ticket-list", auth_1.authenticateToken, ticketController_controller_1.ticketController.getListTicket);
+router.get("/ticket-unsolved-by-user", auth_1.authenticateToken, ticketController_controller_1.ticketController.getUnsolvedTicketsByUser);
 router.delete("/ticket", validate_1.validate, ticketController_controller_1.ticketController.deleteTicket);
 router.get("/remove-duplicate", (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {

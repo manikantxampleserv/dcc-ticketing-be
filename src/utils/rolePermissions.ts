@@ -99,7 +99,7 @@ export function isPrivilegedRoleName(roleName?: string | null): boolean {
   const normalized = (roleName || "").trim().toLowerCase();
   if (!normalized) return false;
   if (normalized.includes("admin")) return true;
-  if (normalized === "support head" || normalized.includes("support head")) {
+  if (normalized === "support head" || normalized.includes("support head") || normalized.includes("head support")) {
     return true;
   }
   if (normalized === "head") return true;

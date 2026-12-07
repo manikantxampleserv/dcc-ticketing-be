@@ -559,6 +559,13 @@ class EmailService {
     }
   }
 
+  private getInitials(name: string): string {
+    const parts = (name || "S").trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return "S";
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  }
+
   public async ticketCommentConversation(
     ticket: any,
     agentName: string,
@@ -581,7 +588,7 @@ class EmailService {
             where: {
               ticket_id: ticket.id,
               is_internal: false,
-              id: { not: comment?.id }, // Exclude current comment
+              id: { not: comment?.id },
             },
             include: {
               ticket_comment_users: {
@@ -608,152 +615,241 @@ class EmailService {
       const statusBadgeHtml = showStatus
         ? `<span style="display:inline-block; background-color:${this.getStatusBadgeBg(
             ticket.status,
-          )}; color:#ffffff; white-space:nowrap; padding:4px 12px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:0.4px;">${statusText}</span>`
+          )}; color:#ffffff; white-space:nowrap; padding:3px 10px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:0.4px;">${statusText}</span>`
         : "";
 
       const commentBodyHtml = isSeparatedEmail
         ? comment
         : (comment?.comment_text || "").replace(/\n/g, "<br>");
 
+      const currentDate = this.formatDate(
+        comment?.created_at || new Date().toISOString(),
+      );
+      const avatarBg = isInternalNote ? "#d97706" : "#2563eb";
       const cardAccent = isInternalNote ? "#d97706" : "#2563eb";
-      const cardBorder = isInternalNote ? "#fde68a" : "#dbeafe";
-      const cardBg = isInternalNote ? "#fffbeb" : "#ffffff";
-      const headingLabel = isInternalNote
-        ? `Internal Note from ${agentName}`
-        : `Reply from ${agentName}`;
+      const noteBg = isInternalNote ? "#fffbeb" : "#ffffff";
+      const rolePill = isInternalNote
+        ? `<span style="display:inline-block; background-color:#fef3c7; color:#b45309; border:1px solid #fde68a; padding:1px 7px; border-radius:999px; font-size:10px; font-weight:700; margin-left:6px; vertical-align:middle;">INTERNAL NOTE</span>`
+        : `<span style="display:inline-block; background-color:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; padding:1px 7px; border-radius:999px; font-size:10px; font-weight:600; margin-left:6px; vertical-align:middle;">Support</span>`;
 
-      let html = `
-        <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif; max-width:680px; margin:0 auto; color:#1e293b; background-color:#ffffff;">
-          <!-- Ticket Header Card -->
-          <div style="background-color:#f8fafc; border:1px solid #e2e8f0; border-left:4px solid #2563eb; border-radius:8px; padding:14px 18px; margin-bottom:16px;">
-            <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
-              <tr>
-                <td style="vertical-align:middle;">
-                  <div style="font-size:15px; font-weight:700; color:#0f172a; margin-bottom:2px;">
-                    Ticket #${ticket.ticket_number}
-                  </div>
-                  <div style="font-size:13px; color:#475569;">
-                    ${ticket.subject || "Support Ticket"}
-                  </div>
-                </td>
-                ${
-                  statusBadgeHtml
-                    ? `<td style="text-align:right; vertical-align:middle; padding-left:12px;">${statusBadgeHtml}</td>`
-                    : ""
-                }
-              </tr>
-            </table>
-          </div>
+      const requesterDisplay =
+        ticket.customer_name ||
+        (ticket.customers
+          ? `${ticket.customers.first_name || ""} ${ticket.customers.last_name || ""}`.trim()
+          : "") ||
+        ticket.customer_email ||
+        "Requester";
+      const requesterDate = ticket.created_at
+        ? this.formatDate(ticket.created_at)
+        : "";
 
-          <!-- Latest Reply / Comment -->
-          <div style="margin-bottom:16px;">
-            <div style="font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:${cardAccent}; margin:0 0 8px 2px;">
-              ${headingLabel}
-            </div>
-            <div style="background-color:${cardBg}; border:1px solid ${cardBorder}; border-left:4px solid ${cardAccent}; border-radius:8px; padding:16px 18px;">
-              <div style="font-size:14px; line-height:1.65; color:#1e293b; word-break:break-word;">
-                ${commentBodyHtml}
-                ${signatureHtml}
-              </div>
-            </div>
-          </div>
-
-          ${imageHtml || ""}
-
-          ${
-            ticket.description
-              ? `<div style="margin-top:16px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:14px 16px;">
-                  <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b; margin-bottom:8px;">
-                    Original Request
-                  </div>
-                  <div style="font-size:13px; line-height:1.6; color:#334155; word-break:break-word;">
-                    ${ticket.description}
-                  </div>
-                </div>`
-              : ""
-          }`;
-
+      let nestedThreadHtml = "";
       if (previousComments && previousComments.length > 0) {
-        html += `
-          <div style="margin-top:20px;">
-            <div style="font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b; margin-bottom:10px;">
-              Conversation History (${previousComments.length})
-            </div>
-            <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">`;
+        nestedThreadHtml += previousComments
+          .map((pc: any) => {
+            const isCustomer = !!pc.ticket_comment_customers;
+            const author = pc.ticket_comment_customers
+              ? `${pc.ticket_comment_customers.first_name || ""} ${pc.ticket_comment_customers.last_name || ""}`.trim()
+              : pc.ticket_comment_users
+                ? `${pc.ticket_comment_users.first_name || ""} ${pc.ticket_comment_users.last_name || ""}`.trim()
+                : "Support Team";
+            const authorLabel = author || "Support Team";
+            const date = this.formatDate(pc.created_at);
+            const itemAvatarBg = isCustomer ? "#16a34a" : "#2563eb";
+            const threadLineColor = isCustomer ? "#bbf7d0" : "#cbd5e1";
+            const roleTag = isCustomer
+              ? `<span style="display:inline-block; background-color:#f0fdf4; color:#15803d; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:600; margin-left:6px;">Customer</span>`
+              : `<span style="display:inline-block; background-color:#f1f5f9; color:#475569; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:600; margin-left:6px;">Agent</span>`;
 
-        previousComments.forEach((pc: any) => {
-          const isCustomer = !!pc.ticket_comment_customers;
-          const author = pc.ticket_comment_customers
-            ? `${pc.ticket_comment_customers.first_name || ""} ${pc.ticket_comment_customers.last_name || ""}`.trim()
-            : pc.ticket_comment_users
-              ? `${pc.ticket_comment_users.first_name || ""} ${pc.ticket_comment_users.last_name || ""}`.trim()
-              : "Support Team";
-          const date = new Date(pc.created_at).toLocaleDateString("en-US", {
-            year: "numeric",
-            month: "short",
-            day: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-          });
-          const itemAccent = isCustomer ? "#16a34a" : "#2563eb";
-          const itemBg = isCustomer ? "#f0fdf4" : "#f8fafc";
+            let attHtml = "";
+            if (pc.attachment_urls) {
+              try {
+                const urls = JSON.parse(pc.attachment_urls || "[]");
+                if (Array.isArray(urls) && urls.length > 0) {
+                  attHtml = urls
+                    .map(
+                      (url: string) => `
+                        <div style="margin-top:6px;">
+                          <a href="${url}" target="_blank" style="font-size:12px; color:#2563eb; text-decoration:none;">
+                            📎 ${url.split("/").pop()}
+                          </a>
+                        </div>`,
+                    )
+                    .join("");
+                }
+              } catch {
+                attHtml = "";
+              }
+            }
 
-          html += `
+            return `
               <tr>
-                <td style="padding-bottom:10px;">
-                  <div style="background-color:${itemBg}; border:1px solid #e2e8f0; border-left:3px solid ${itemAccent}; border-radius:6px; padding:12px 14px;">
-                    <div style="font-size:13px; font-weight:600; color:#0f172a; margin-bottom:4px;">
-                      ${author || "Support Team"}
-                      <span style="font-size:11px; font-weight:400; color:#64748b; margin-left:8px;">
-                        ${date}
-                      </span>
-                    </div>
-                    <div style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
-                      ${pc.comment_text ?? ""}
-                    </div>
-                    ${
-                      pc.attachment_urls
-                        ? (() => {
-                            try {
-                              const urls = JSON.parse(pc.attachment_urls || "[]");
-                              if (!Array.isArray(urls) || urls.length === 0) return "";
-                              return urls
-                                .map(
-                                  (url: string) => `
-                                    <div style="margin-top:6px;">
-                                      <a href="${url}" target="_blank" style="font-size:12px; color:#2563eb; text-decoration:none;">
-                                        📎 ${url.split("/").pop()}
-                                      </a>
-                                    </div>`,
-                                )
-                                .join("");
-                            } catch {
-                              return "";
-                            }
-                          })()
-                        : ""
-                    }
+                <td style="padding:12px 0 12px 14px; border-left:2px solid ${threadLineColor}; border-bottom:1px solid #f1f5f9;">
+                  <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                    <tr>
+                      <td width="30" valign="top" style="padding-right:10px;">
+                        <div style="width:28px; height:28px; border-radius:999px; background-color:${itemAvatarBg}; color:#ffffff; font-size:11px; font-weight:700; line-height:28px; text-align:center;">
+                          ${this.getInitials(authorLabel)}
+                        </div>
+                      </td>
+                      <td valign="middle">
+                        <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
+                          ${authorLabel}${roleTag}
+                        </div>
+                        <div style="font-size:11px; color:#64748b; margin-top:1px;">
+                          ${date}
+                        </div>
+                      </td>
+                    </tr>
+                  </table>
+                  <div class="zd-indent-sm" style="padding:8px 0 0 38px; font-size:13px; color:#334155; line-height:1.6; word-break:break-word;">
+                    ${pc.comment_text ?? ""}
+                    ${attHtml}
                   </div>
                 </td>
               </tr>`;
-        });
-
-        html += `
-            </table>
-          </div>`;
+          })
+          .join("");
       }
 
-      if (!isInternalNote) {
-        html += `
-          <div style="margin-top:18px; padding-top:12px; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
-            Simply <strong>reply directly to this email</strong> to add comments or attachments to Ticket #${ticket.ticket_number}.
-          </div>`;
-      }
+      const originalRequestHtml = ticket.description
+        ? `
+          <tr>
+            <td style="padding:14px 0 6px 14px; border-left:2px solid #e2e8f0;">
+              <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                <tr>
+                  <td width="30" valign="top" style="padding-right:10px;">
+                    <div style="width:28px; height:28px; border-radius:999px; background-color:#475569; color:#ffffff; font-size:11px; font-weight:700; line-height:28px; text-align:center;">
+                      ${this.getInitials(requesterDisplay)}
+                    </div>
+                  </td>
+                  <td valign="middle">
+                    <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
+                      ${requesterDisplay}
+                      <span style="display:inline-block; background-color:#f1f5f9; color:#475569; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:600; margin-left:6px;">Original Request</span>
+                    </div>
+                    ${
+                      requesterDate
+                        ? `<div style="font-size:11px; color:#64748b; margin-top:1px;">${requesterDate}</div>`
+                        : ""
+                    }
+                  </td>
+                </tr>
+              </table>
+              <div class="zd-indent-sm" style="padding:8px 0 0 38px; font-size:13px; color:#334155; line-height:1.6; word-break:break-word;">
+                ${ticket.description}
+              </div>
+            </td>
+          </tr>`
+        : "";
 
-      html += `
-        </div>`;
-      return html;
+      return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    body { margin:0; padding:0; background-color:#ffffff; width:100% !important; -webkit-text-size-adjust:100%; -ms-text-size-adjust:100%; }
+    img { max-width:100% !important; height:auto !important; }
+    table { border-collapse:collapse; }
+    @media only screen and (max-width: 600px) {
+      .zd-outer-pad { padding: 12px 10px !important; }
+      .zd-indent { padding-left: 0 !important; }
+      .zd-indent-sm { padding-left: 0 !important; }
+      .zd-stack { display:block !important; width:100% !important; text-align:left !important; margin-top:6px !important; }
+    }
+  </style>
+</head>
+<body style="margin:0; padding:0; background-color:#ffffff; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; color:#1e293b;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#ffffff;">
+    <tr>
+      <td class="zd-outer-pad" style="padding:16px 24px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
+          <!-- Subtle Zendesk-style Ticket Context Bar -->
+          <tr>
+            <td style="padding:0 0 12px 0; border-bottom:1px solid #e2e8f0;">
+              <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="vertical-align:middle;">
+                    <span style="font-size:13px; font-weight:700; color:#0f172a;">Ticket #${ticket.ticket_number}</span>
+                    <span style="font-size:13px; color:#64748b; margin-left:6px;">· ${ticket.subject || "Support Ticket"}</span>
+                  </td>
+                  ${
+                    statusBadgeHtml
+                      ? `<td class="zd-stack" style="text-align:right; vertical-align:middle;">${statusBadgeHtml}</td>`
+                      : ""
+                  }
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Latest Reply / Internal Note -->
+          <tr>
+            <td style="padding:18px 0; background-color:${noteBg}; border-bottom:1px solid #e2e8f0; ${
+              isInternalNote ? `border-left:3px solid ${cardAccent}; padding-left:14px;` : ""
+            }">
+              <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td width="44" valign="top" style="padding-right:12px;">
+                    <div style="width:36px; height:36px; border-radius:999px; background-color:${avatarBg}; color:#ffffff; font-size:13px; font-weight:700; line-height:36px; text-align:center;">
+                      ${this.getInitials(agentName)}
+                    </div>
+                  </td>
+                  <td valign="middle">
+                    <div style="font-size:14px; font-weight:700; color:#0f172a; line-height:1.3;">
+                      ${agentName}${rolePill}
+                    </div>
+                    <div style="font-size:12px; color:#64748b; margin-top:2px;">
+                      ${currentDate}
+                    </div>
+                  </td>
+                </tr>
+              </table>
+
+              <div class="zd-indent" style="padding:12px 0 0 48px; font-size:14px; line-height:1.65; color:#1e293b; word-break:break-word;">
+                ${commentBodyHtml}
+                ${imageHtml || ""}
+                ${signatureHtml || ""}
+              </div>
+            </td>
+          </tr>
+
+          <!-- Nested Conversation History (Zendesk Thread) -->
+          ${
+            nestedThreadHtml || originalRequestHtml
+              ? `
+                <tr>
+                  <td style="padding:16px 0 6px 0;">
+                    <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#94a3b8; margin-bottom:10px;">
+                      Ticket Thread
+                    </div>
+                    <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                      ${nestedThreadHtml}
+                      ${originalRequestHtml}
+                    </table>
+                  </td>
+                </tr>`
+              : ""
+          }
+
+          <!-- Zendesk-style Footer -->
+          ${
+            !isInternalNote
+              ? `
+                <tr>
+                  <td style="padding:16px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b; line-height:1.5;">
+                    Simply <strong>reply directly to this email</strong> to add comments or attachments to Ticket #${ticket.ticket_number}.
+                  </td>
+                </tr>`
+              : ""
+          }
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
     } catch (error) {
       console.error("Error generating ticket conversation HTML:", error);
       return `<div style="color:#d32f2f; padding:20px;">Unable to load conversation history.</div>`;
@@ -1005,20 +1101,20 @@ class EmailService {
   <!-- Outer table for full width background -->
   <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="background-color: #F5F5F5;">
     <tr>
-      <td align="center" class="main-container" style="padding: 40px 20px;">
+      <td align="center" class="main-container" style="padding: 16px 12px;">
         
-        <!-- Main email container -->
-        <div class="email-container" style=" width: 100%; margin: auto; border: 1px solid #b3b1b1b2; background-color: #FFFFFF; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);">
+        <!-- Main email container (full-width responsive) -->
+        <div class="email-container" style="width: 100%; margin: 0; border: 1px solid #e2e8f0; background-color: #FFFFFF; border-radius: 8px; overflow: hidden;">
           
           <!-- Header Section -->
           <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
             <tr>
-              <td style="background-color: #052e5699; padding: 40px 30px; text-align: center;" class="mobile-padding">
-                <h1 class="mobile-font-large" style="color: #FFFFFF; margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -0.5px;">
+              <td style="background-color: #1e3a8a; padding: 24px 28px; text-align: left;" class="mobile-padding">
+                <h1 class="mobile-font-large" style="color: #FFFFFF; margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.3px;">
                   Support Ticket Confirmation
                 </h1>
-                <p class="mobile-font-small" style="color: rgba(255, 255, 255, 0.9); margin: 10px 0 0 0; font-size: 14px;">
-                  Your request has been successfully submitted
+                <p class="mobile-font-small" style="color: #dbeafe; margin: 6px 0 0 0; font-size: 13px;">
+                  Your request has been received by our support team
                 </p>
               </td>
             </tr>

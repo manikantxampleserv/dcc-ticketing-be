@@ -61,6 +61,11 @@ router.get(
   ticketController.getAllTicketForCutomer,
 );
 router.get("/ticket-list", authenticateToken, ticketController.getListTicket);
+router.get(
+  "/ticket-unsolved-by-user",
+  authenticateToken,
+  ticketController.getUnsolvedTicketsByUser,
+);
 
 router.delete("/ticket", validate, ticketController.deleteTicket);
 router.get("/remove-duplicate", async (req, res) => {

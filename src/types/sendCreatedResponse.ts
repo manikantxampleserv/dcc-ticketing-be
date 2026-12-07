@@ -302,22 +302,51 @@ export const sendTicketCreatedEmail = async ({
 
     const companySignatureHtml = formatUserSignatureHtml(companySignature);
 
-    const htmlContent = `
-      <div style="font-family: Arial, sans-serif; padding: 16px; color: #333; line-height: 1.5;">
-        <h2 style="margin-top: 0; color: #1f2937;">Ticket Created Successfully</h2>
-        <p>Hi ${requesterName || "Customer"},</p>
-        ${customReplyBlock}
-        <div style="background: #f8fafc; border-left: 4px solid #2563eb; padding: 12px 16px; margin: 16px 0;">
-          <p style="margin: 4px 0;"><b>Ticket Number:</b> #${ticketNumber}</p>
-          <p style="margin: 4px 0;"><b>Subject:</b> ${subject}</p>
-        </div>
-        ${descriptionBlock}
-        <p>Our team will review your request and respond shortly. Simply <strong>reply directly to this email</strong> to add comments or attachments to this ticket.</p>
-        ${companySignatureHtml}
-        <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;" />
-        <small style="color: #6b7280;">Please keep the ticket reference [#${ticketNumber}] in the subject line when replying.</small>
-      </div>
-    `;
+    const htmlContent = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    body { margin:0; padding:0; background-color:#ffffff; width:100% !important; -webkit-text-size-adjust:100%; }
+    img { max-width:100% !important; height:auto !important; }
+    @media only screen and (max-width: 600px) {
+      .zd-pad { padding: 14px 12px !important; }
+    }
+  </style>
+</head>
+<body style="margin:0; padding:0; background-color:#ffffff; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; color:#1e293b;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#ffffff;">
+    <tr>
+      <td class="zd-pad" style="padding:18px 24px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
+          <tr>
+            <td style="padding:0 0 12px 0; border-bottom:1px solid #e2e8f0;">
+              <span style="font-size:14px; font-weight:700; color:#0f172a;">Ticket #${ticketNumber}</span>
+              <span style="font-size:13px; color:#64748b; margin-left:6px;">· ${subject}</span>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:18px 0; font-size:14px; line-height:1.65; color:#1e293b;">
+              <p style="margin:0 0 12px 0;">Hi ${requesterName || "Customer"},</p>
+              ${customReplyBlock}
+              <p style="margin:12px 0;">Your request has been logged as <strong>Ticket #${ticketNumber}</strong>. Our team will review it and respond shortly.</p>
+              ${descriptionBlock}
+              <p style="margin:12px 0 0 0;">Simply <strong>reply directly to this email</strong> to add comments or attachments to this ticket.</p>
+              ${companySignatureHtml}
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
+              Please keep the ticket reference [#${ticketNumber}] in the subject line when replying.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
 
     const cleanSub = subject.replace(/^(Re:|RE:)\s*/i, "").trim();
     const threadedSubject = cleanSub.includes(`[#${ticketNumber}]`)

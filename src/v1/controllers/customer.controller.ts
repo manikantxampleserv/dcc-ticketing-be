@@ -655,6 +655,7 @@ export const customerController = {
           subject: true,
           status: true,
           sla_status: true,
+          support_level_id: true,
           source: true,
           created_at: true,
           updated_at: true,
@@ -671,6 +672,11 @@ export const customerController = {
       });
 
       const report = buildTicketReportAnalytics(tickets, req.query.year);
+      const supportLevelCounts: Record<string, number> = {};
+      for (const t of tickets) {
+        const key = (t.support_level_id || "OTHER").trim().toUpperCase();
+        supportLevelCounts[key] = (supportLevelCounts[key] || 0) + 1;
+      }
 
       res.status(200).json({
         success: true,
@@ -678,6 +684,7 @@ export const customerController = {
         data: {
           customer: serializeCustomer(customer, true, true),
           total_ticket_limit: customer.total_ticket_limit ?? null,
+          support_level_counts: supportLevelCounts,
           ...report,
         },
       });
