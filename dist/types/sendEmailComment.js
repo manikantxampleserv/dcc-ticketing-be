@@ -165,7 +165,7 @@ class EmailService {
     }
     sendCommentEmailToCustomer(ticket, comment, additionalEmails) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f, _g, _h;
+            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
             try {
                 const isSeparatedEmail = typeof comment === "string";
                 const isInternal = isSeparatedEmail
@@ -299,6 +299,13 @@ class EmailService {
                 const hasCustomerRecipients = customerToList.length > 0 || customerCcList.length > 0;
                 const hasInternalRecipients = internalToList.length > 0 || internalCcList.length > 0;
                 // Download attachments and build clean HTML variants in parallel
+                const companyFooter = hasCustomerRecipients
+                    ? yield (0, userSignature_1.getCompanyFooter)({
+                        companyId: (_j = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _j === void 0 ? void 0 : _j.company_id,
+                        requesterEmail: (ticket === null || ticket === void 0 ? void 0 : ticket.customer_email) || ((_k = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _k === void 0 ? void 0 : _k.email),
+                    })
+                    : null;
+                const companyFooterHtml = (0, userSignature_1.formatCompanyFooterHtml)(companyFooter);
                 const [downloadedAttachments, customerHtml, internalHtml] = yield Promise.all([
                     Promise.all(imageUrls.map((imageUrl, i) => __awaiter(this, void 0, void 0, function* () {
                         try {
@@ -320,7 +327,7 @@ class EmailService {
                         }
                     }))),
                     hasCustomerRecipients
-                        ? this.ticketCommentConversation(ticket, agentName, comment, imageHtml, signatureHtml, false)
+                        ? this.ticketCommentConversation(ticket, agentName, comment, imageHtml, signatureHtml, false, companyFooterHtml)
                         : Promise.resolve(""),
                     hasInternalRecipients || isInternal
                         ? this.ticketCommentConversation(ticket, agentName, comment, imageHtml, signatureHtml, true)
@@ -426,7 +433,7 @@ class EmailService {
         return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
     }
     ticketCommentConversation(ticket_1, agentName_1, comment_1, imageHtml_1) {
-        return __awaiter(this, arguments, void 0, function* (ticket, agentName, comment, imageHtml, signatureHtml = "", showStatus = false) {
+        return __awaiter(this, arguments, void 0, function* (ticket, agentName, comment, imageHtml, signatureHtml = "", showStatus = false, companyFooterHtml = "") {
             try {
                 const isSeparatedEmail = typeof comment === "string";
                 const isInternalNote = isSeparatedEmail
@@ -669,6 +676,7 @@ class EmailService {
                 <tr>
                   <td style="padding:16px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b; line-height:1.5;">
                     Simply <strong>reply directly to this email</strong> to add comments or attachments to Ticket #${ticket.ticket_number}.
+                    ${companyFooterHtml || ""}
                   </td>
                 </tr>`
                     : ""}

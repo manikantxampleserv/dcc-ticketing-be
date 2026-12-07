@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import { paginate } from "../../utils/pagination";
 import { validationResult } from "express-validator";
 import {
+  ensureCompanyFooterColumn,
   ensureCompanySignatureColumn,
   processSignatureHtml,
 } from "../../utils/userSignature";
@@ -20,6 +21,7 @@ const serializeCompany = (
   contact_phone: company.contact_phone,
   address: company.address,
   signature: company.signature || "",
+  footer: company.footer || "",
   is_active: company.is_active ? "Y" : "N",
   ...(includeCreatedAt && { created_at: company.created_at }),
   ...(includeUpdatedAt && { updated_at: company.updated_at }),
@@ -50,15 +52,19 @@ export const companyController = {
         contact_phone,
         address,
         signature,
+        footer,
         is_active,
       } = req.body;
 
-      await ensureCompanySignatureColumn();
+      await Promise.all([
+        ensureCompanySignatureColumn(),
+        ensureCompanyFooterColumn(),
+      ]);
 
-      const processedSignature = await processSignatureHtml(
-        signature,
-        `company-sig-${Date.now()}`,
-      );
+      const [processedSignature, processedFooter] = await Promise.all([
+        processSignatureHtml(signature, `company-sig-${Date.now()}`),
+        processSignatureHtml(footer, `company-footer-${Date.now()}`),
+      ]);
 
       const company = await prisma.companies.create({
         data: {
@@ -68,6 +74,7 @@ export const companyController = {
           contact_phone,
           address,
           signature: processedSignature,
+          footer: processedFooter,
           is_active,
         },
         include: {
@@ -95,7 +102,10 @@ export const companyController = {
 
         return;
       }
-      await ensureCompanySignatureColumn();
+      await Promise.all([
+        ensureCompanySignatureColumn(),
+        ensureCompanyFooterColumn(),
+      ]);
       const id = Number(req.params.id);
       const company = await prisma.companies.findUnique({ where: { id } });
 
@@ -115,8 +125,11 @@ export const companyController = {
 
   async updateCompany(req: Request, res: Response): Promise<void> {
     try {
-      await ensureCompanySignatureColumn();
-      const { created_at, updated_at, signature, ...companyData } = req.body;
+      await Promise.all([
+        ensureCompanySignatureColumn(),
+        ensureCompanyFooterColumn(),
+      ]);
+      const { created_at, updated_at, signature, footer, ...companyData } = req.body;
 
       if ("id" in companyData) {
         delete companyData.id;
@@ -131,6 +144,12 @@ export const companyController = {
         companyData.signature = await processSignatureHtml(
           signature,
           `company-sig-${req.params.id}`,
+        );
+      }
+      if (footer !== undefined) {
+        companyData.footer = await processSignatureHtml(
+          footer,
+          `company-footer-${req.params.id}`,
         );
       }
 
@@ -232,7 +251,10 @@ export const companyController = {
 
   async getAllCompany(req: Request, res: Response): Promise<void> {
     try {
-      await ensureCompanySignatureColumn();
+      await Promise.all([
+        ensureCompanySignatureColumn(),
+        ensureCompanyFooterColumn(),
+      ]);
       const { page = "1", limit = "10", search = "" } = req.query;
       const page_num = parseInt(page as string, 10);
       const limit_num = parseInt(limit as string, 10);

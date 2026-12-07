@@ -6,7 +6,9 @@ import {
   normalizeUniqueEmails,
 } from "../utils/emailWhitelist";
 import {
+  formatCompanyFooterHtml,
   formatUserSignatureHtml,
+  getCompanyFooter,
   getUserSignatureById,
 } from "../utils/userSignature";
 const prisma = new PrismaClient();
@@ -383,6 +385,14 @@ class EmailService {
         internalToList.length > 0 || internalCcList.length > 0;
 
       // Download attachments and build clean HTML variants in parallel
+      const companyFooter = hasCustomerRecipients
+        ? await getCompanyFooter({
+            companyId: ticket?.customers?.company_id,
+            requesterEmail: ticket?.customer_email || ticket?.customers?.email,
+          })
+        : null;
+      const companyFooterHtml = formatCompanyFooterHtml(companyFooter);
+
       const [downloadedAttachments, customerHtml, internalHtml] =
         await Promise.all([
           Promise.all(
@@ -413,6 +423,7 @@ class EmailService {
                 imageHtml,
                 signatureHtml,
                 false,
+                companyFooterHtml,
               )
             : Promise.resolve(""),
           hasInternalRecipients || isInternal
@@ -573,6 +584,7 @@ class EmailService {
     imageHtml: string,
     signatureHtml: string = "",
     showStatus: boolean = false,
+    companyFooterHtml: string = "",
   ): Promise<string> {
     try {
       const isSeparatedEmail = typeof comment === "string";
@@ -840,6 +852,7 @@ class EmailService {
                 <tr>
                   <td style="padding:16px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b; line-height:1.5;">
                     Simply <strong>reply directly to this email</strong> to add comments or attachments to Ticket #${ticket.ticket_number}.
+                    ${companyFooterHtml || ""}
                   </td>
                 </tr>`
               : ""

@@ -47,11 +47,12 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
             pass: process.env.SMTP_PASSWORD,
         },
     });
-    const companySignature = yield (0, userSignature_1.getCompanySignature)({
-        companyId,
-        requesterEmail,
-    });
+    const [companySignature, companyFooter] = yield Promise.all([
+        (0, userSignature_1.getCompanySignature)({ companyId, requesterEmail }),
+        (0, userSignature_1.getCompanyFooter)({ companyId, requesterEmail }),
+    ]);
     const companySignatureHtml = (0, userSignature_1.formatUserSignatureHtml)(companySignature);
+    const companyFooterHtml = (0, userSignature_1.formatCompanyFooterHtml)(companyFooter);
     const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -100,6 +101,7 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
           <tr>
             <td style="padding:14px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
               This is a one-click link to record your response.
+              ${companyFooterHtml}
             </td>
           </tr>
         </table>

@@ -26,7 +26,7 @@ const pagination_1 = require("../../utils/pagination");
 const express_validator_1 = require("express-validator");
 const userSignature_1 = require("../../utils/userSignature");
 const prisma = new client_1.PrismaClient();
-const serializeCompany = (company, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign(Object.assign({ id: company.id, company_name: company.company_name, domain: company.domain, contact_email: company.contact_email, contact_phone: company.contact_phone, address: company.address, signature: company.signature || "", is_active: company.is_active ? "Y" : "N" }, (includeCreatedAt && { created_at: company.created_at })), (includeUpdatedAt && { updated_at: company.updated_at })), { customers: company.customers
+const serializeCompany = (company, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign(Object.assign({ id: company.id, company_name: company.company_name, domain: company.domain, contact_email: company.contact_email, contact_phone: company.contact_phone, address: company.address, signature: company.signature || "", footer: company.footer || "", is_active: company.is_active ? "Y" : "N" }, (includeCreatedAt && { created_at: company.created_at })), (includeUpdatedAt && { updated_at: company.updated_at })), { customers: company.customers
         ? {
             id: company.customers.id,
             first_name: company.customers.first_name,
@@ -43,9 +43,15 @@ exports.companyController = {
                     res.error(firstError.msg, 400);
                     return;
                 }
-                const { company_name, domain, contact_email, contact_phone, address, signature, is_active, } = req.body;
-                yield (0, userSignature_1.ensureCompanySignatureColumn)();
-                const processedSignature = yield (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${Date.now()}`);
+                const { company_name, domain, contact_email, contact_phone, address, signature, footer, is_active, } = req.body;
+                yield Promise.all([
+                    (0, userSignature_1.ensureCompanySignatureColumn)(),
+                    (0, userSignature_1.ensureCompanyFooterColumn)(),
+                ]);
+                const [processedSignature, processedFooter] = yield Promise.all([
+                    (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${Date.now()}`),
+                    (0, userSignature_1.processSignatureHtml)(footer, `company-footer-${Date.now()}`),
+                ]);
                 const company = yield prisma.companies.create({
                     data: {
                         company_name,
@@ -54,6 +60,7 @@ exports.companyController = {
                         contact_phone,
                         address,
                         signature: processedSignature,
+                        footer: processedFooter,
                         is_active,
                     },
                     include: {
@@ -77,7 +84,10 @@ exports.companyController = {
                     res.error(firstError.msg, 400);
                     return;
                 }
-                yield (0, userSignature_1.ensureCompanySignatureColumn)();
+                yield Promise.all([
+                    (0, userSignature_1.ensureCompanySignatureColumn)(),
+                    (0, userSignature_1.ensureCompanyFooterColumn)(),
+                ]);
                 const id = Number(req.params.id);
                 const company = yield prisma.companies.findUnique({ where: { id } });
                 if (!company) {
@@ -94,8 +104,11 @@ exports.companyController = {
     updateCompany(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                yield (0, userSignature_1.ensureCompanySignatureColumn)();
-                const _a = req.body, { created_at, updated_at, signature } = _a, companyData = __rest(_a, ["created_at", "updated_at", "signature"]);
+                yield Promise.all([
+                    (0, userSignature_1.ensureCompanySignatureColumn)(),
+                    (0, userSignature_1.ensureCompanyFooterColumn)(),
+                ]);
+                const _a = req.body, { created_at, updated_at, signature, footer } = _a, companyData = __rest(_a, ["created_at", "updated_at", "signature", "footer"]);
                 if ("id" in companyData) {
                     delete companyData.id;
                 }
@@ -105,6 +118,9 @@ exports.companyController = {
                 }
                 if (signature !== undefined) {
                     companyData.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${req.params.id}`);
+                }
+                if (footer !== undefined) {
+                    companyData.footer = yield (0, userSignature_1.processSignatureHtml)(footer, `company-footer-${req.params.id}`);
                 }
                 const company = yield prisma.companies.update({
                     where: { id: Number(req.params.id) },
@@ -182,7 +198,10 @@ exports.companyController = {
     getAllCompany(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                yield (0, userSignature_1.ensureCompanySignatureColumn)();
+                yield Promise.all([
+                    (0, userSignature_1.ensureCompanySignatureColumn)(),
+                    (0, userSignature_1.ensureCompanyFooterColumn)(),
+                ]);
                 const { page = "1", limit = "10", search = "" } = req.query;
                 const page_num = parseInt(page, 10);
                 const limit_num = parseInt(limit, 10);

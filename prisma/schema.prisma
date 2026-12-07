@@ -187,6 +187,7 @@ model companies {
   contact_phone String?     @db.NVarChar(50)
   address       String?     @db.NVarChar(500)
   signature     String?     @db.NVarChar(Max)
+  footer        String?     @db.NVarChar(Max)
   is_active     Boolean?    @default(true)
   created_at    DateTime?   @default(now(), map: "DF__Companies__Creat__267ABA7A")
   updated_at    DateTime?   @default(now(), map: "DF__Companies__Updat__276EDEB3")

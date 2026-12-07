@@ -14,14 +14,18 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ensureUserSignatureColumn = ensureUserSignatureColumn;
 exports.ensureCompanySignatureColumn = ensureCompanySignatureColumn;
+exports.ensureCompanyFooterColumn = ensureCompanyFooterColumn;
 exports.getCompanySignature = getCompanySignature;
+exports.getCompanyFooter = getCompanyFooter;
 exports.getUserSignatureById = getUserSignatureById;
 exports.processSignatureHtml = processSignatureHtml;
 exports.formatUserSignatureHtml = formatUserSignatureHtml;
+exports.formatCompanyFooterHtml = formatCompanyFooterHtml;
 const prisma_config_1 = __importDefault(require("./prisma.config"));
 const emailImageExtractor_1 = require("../types/emailImageExtractor");
 let columnChecked = false;
 let companyColumnChecked = false;
+let companyFooterColumnChecked = false;
 /**
  * Ensures `users.signature` exists in SQL Server without requiring manual migration.
  */
@@ -55,64 +59,133 @@ function ensureCompanySignatureColumn() {
     });
 }
 /**
- * Resolves a company email signature by explicit companyId, customer/domain match,
- * or default active company with a signature.
+ * Ensures `companies.footer` exists in SQL Server without requiring manual migration.
  */
-function getCompanySignature(_a) {
-    return __awaiter(this, arguments, void 0, function* ({ companyId, requesterEmail, }) {
+function ensureCompanyFooterColumn() {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (companyFooterColumnChecked)
+            return;
+        try {
+            yield prisma_config_1.default.$executeRawUnsafe("IF COL_LENGTH('companies', 'footer') IS NULL ALTER TABLE companies ADD footer NVARCHAR(MAX) NULL;");
+            companyFooterColumnChecked = true;
+        }
+        catch (err) {
+            console.warn("⚠️ Could not verify companies.footer column:", err);
+        }
+    });
+}
+/**
+ * Resolves a company email signature or footer by explicit companyId, customer/domain match,
+ * or default active company with a configured value.
+ */
+function resolveCompanyField(field_1, _a) {
+    return __awaiter(this, arguments, void 0, function* (field, { companyId, requesterEmail, }) {
         var _b, _c, _d, _e, _f, _g, _h, _j;
-        yield ensureCompanySignatureColumn();
+        if (field === "signature") {
+            yield ensureCompanySignatureColumn();
+        }
+        else {
+            yield ensureCompanyFooterColumn();
+        }
         try {
             if (companyId) {
-                const rows = yield prisma_config_1.default.$queryRaw `
-        SELECT TOP 1 signature FROM companies WHERE id = ${Number(companyId)}
-      `;
-                const sig = (_c = (_b = rows === null || rows === void 0 ? void 0 : rows[0]) === null || _b === void 0 ? void 0 : _b.signature) === null || _c === void 0 ? void 0 : _c.trim();
-                if (sig)
-                    return sig;
+                const rows = field === "signature"
+                    ? yield prisma_config_1.default.$queryRaw `
+              SELECT TOP 1 signature AS val FROM companies WHERE id = ${Number(companyId)}
+            `
+                    : yield prisma_config_1.default.$queryRaw `
+              SELECT TOP 1 footer AS val FROM companies WHERE id = ${Number(companyId)}
+            `;
+                const val = (_c = (_b = rows === null || rows === void 0 ? void 0 : rows[0]) === null || _b === void 0 ? void 0 : _b.val) === null || _c === void 0 ? void 0 : _c.trim();
+                if (val)
+                    return val;
             }
             const email = (requesterEmail || "").trim().toLowerCase();
             if (email) {
-                const customerCompanyRows = yield prisma_config_1.default.$queryRaw `
-        SELECT TOP 1 co.signature
-        FROM customers c
-        INNER JOIN companies co ON co.id = c.company_id
-        WHERE LOWER(c.email) = ${email}
-          AND co.signature IS NOT NULL
-          AND LTRIM(RTRIM(CAST(co.signature AS NVARCHAR(MAX)))) <> ''
-      `;
-                const custSig = (_e = (_d = customerCompanyRows === null || customerCompanyRows === void 0 ? void 0 : customerCompanyRows[0]) === null || _d === void 0 ? void 0 : _d.signature) === null || _e === void 0 ? void 0 : _e.trim();
-                if (custSig)
-                    return custSig;
+                const customerCompanyRows = field === "signature"
+                    ? yield prisma_config_1.default.$queryRaw `
+              SELECT TOP 1 co.signature AS val
+              FROM customers c
+              INNER JOIN companies co ON co.id = c.company_id
+              WHERE LOWER(c.email) = ${email}
+                AND co.signature IS NOT NULL
+                AND LTRIM(RTRIM(CAST(co.signature AS NVARCHAR(MAX)))) <> ''
+            `
+                    : yield prisma_config_1.default.$queryRaw `
+              SELECT TOP 1 co.footer AS val
+              FROM customers c
+              INNER JOIN companies co ON co.id = c.company_id
+              WHERE LOWER(c.email) = ${email}
+                AND co.footer IS NOT NULL
+                AND LTRIM(RTRIM(CAST(co.footer AS NVARCHAR(MAX)))) <> ''
+            `;
+                const custVal = (_e = (_d = customerCompanyRows === null || customerCompanyRows === void 0 ? void 0 : customerCompanyRows[0]) === null || _d === void 0 ? void 0 : _d.val) === null || _e === void 0 ? void 0 : _e.trim();
+                if (custVal)
+                    return custVal;
                 const domain = email.includes("@") ? email.split("@")[1] : "";
                 if (domain) {
-                    const domainRows = yield prisma_config_1.default.$queryRaw `
-          SELECT TOP 1 signature
-          FROM companies
-          WHERE LOWER(domain) = ${domain}
-            AND signature IS NOT NULL
-            AND LTRIM(RTRIM(CAST(signature AS NVARCHAR(MAX)))) <> ''
-        `;
-                    const domainSig = (_g = (_f = domainRows === null || domainRows === void 0 ? void 0 : domainRows[0]) === null || _f === void 0 ? void 0 : _f.signature) === null || _g === void 0 ? void 0 : _g.trim();
-                    if (domainSig)
-                        return domainSig;
+                    const domainRows = field === "signature"
+                        ? yield prisma_config_1.default.$queryRaw `
+                SELECT TOP 1 signature AS val
+                FROM companies
+                WHERE LOWER(domain) = ${domain}
+                  AND signature IS NOT NULL
+                  AND LTRIM(RTRIM(CAST(signature AS NVARCHAR(MAX)))) <> ''
+              `
+                        : yield prisma_config_1.default.$queryRaw `
+                SELECT TOP 1 footer AS val
+                FROM companies
+                WHERE LOWER(domain) = ${domain}
+                  AND footer IS NOT NULL
+                  AND LTRIM(RTRIM(CAST(footer AS NVARCHAR(MAX)))) <> ''
+              `;
+                    const domainVal = (_g = (_f = domainRows === null || domainRows === void 0 ? void 0 : domainRows[0]) === null || _f === void 0 ? void 0 : _f.val) === null || _g === void 0 ? void 0 : _g.trim();
+                    if (domainVal)
+                        return domainVal;
                 }
             }
-            const defaultRows = yield prisma_config_1.default.$queryRaw `
-      SELECT TOP 1 signature
-      FROM companies
-      WHERE (is_active = 1 OR is_active IS NULL)
-        AND signature IS NOT NULL
-        AND LTRIM(RTRIM(CAST(signature AS NVARCHAR(MAX)))) <> ''
-      ORDER BY id ASC
-    `;
-            const defaultSig = (_j = (_h = defaultRows === null || defaultRows === void 0 ? void 0 : defaultRows[0]) === null || _h === void 0 ? void 0 : _h.signature) === null || _j === void 0 ? void 0 : _j.trim();
-            return defaultSig || null;
+            const defaultRows = field === "signature"
+                ? yield prisma_config_1.default.$queryRaw `
+            SELECT TOP 1 signature AS val
+            FROM companies
+            WHERE (is_active = 1 OR is_active IS NULL)
+              AND signature IS NOT NULL
+              AND LTRIM(RTRIM(CAST(signature AS NVARCHAR(MAX)))) <> ''
+            ORDER BY id ASC
+          `
+                : yield prisma_config_1.default.$queryRaw `
+            SELECT TOP 1 footer AS val
+            FROM companies
+            WHERE (is_active = 1 OR is_active IS NULL)
+              AND footer IS NOT NULL
+              AND LTRIM(RTRIM(CAST(footer AS NVARCHAR(MAX)))) <> ''
+            ORDER BY id ASC
+          `;
+            const defaultVal = (_j = (_h = defaultRows === null || defaultRows === void 0 ? void 0 : defaultRows[0]) === null || _h === void 0 ? void 0 : _h.val) === null || _j === void 0 ? void 0 : _j.trim();
+            return defaultVal || null;
         }
         catch (err) {
-            console.warn("⚠️ Failed to load company signature:", err);
+            console.warn(`⚠️ Failed to load company ${field}:`, err);
             return null;
         }
+    });
+}
+/**
+ * Resolves a company email signature by explicit companyId, customer/domain match,
+ * or default active company with a signature.
+ */
+function getCompanySignature(params) {
+    return __awaiter(this, void 0, void 0, function* () {
+        return resolveCompanyField("signature", params);
+    });
+}
+/**
+ * Resolves a company email footer by explicit companyId, customer/domain match,
+ * or default active company with a footer.
+ */
+function getCompanyFooter(params) {
+    return __awaiter(this, void 0, void 0, function* () {
+        return resolveCompanyField("footer", params);
     });
 }
 /**
@@ -183,6 +256,23 @@ function formatUserSignatureHtml(signature) {
         : escapeHtml(raw).replace(/\r?\n/g, "<br>");
     return `
     <div style="margin-top: 14px; padding-top: 10px; border-top: 1px solid #d1d5db; font-size: 13px; color: #4b5563; line-height: 1.5;">
+      ${contentHtml}
+    </div>
+  `;
+}
+/**
+ * Formats a company's footer into an email-ready HTML block.
+ */
+function formatCompanyFooterHtml(footer) {
+    const raw = (footer || "").trim();
+    if (!raw || raw === "<p><br></p>" || raw === "<p></p>")
+        return "";
+    const looksLikeHtml = /<(?:br|p|div|span|strong|b|em|i|u|a|table|tr|td|img|ul|ol|li|h[1-6])\b/i.test(raw);
+    const contentHtml = looksLikeHtml
+        ? raw
+        : escapeHtml(raw).replace(/\r?\n/g, "<br>");
+    return `
+    <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #475569; line-height: 1.55;">
       ${contentHtml}
     </div>
   `;

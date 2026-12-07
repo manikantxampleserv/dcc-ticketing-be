@@ -3,7 +3,9 @@ import jwt from "jsonwebtoken";
 import nodemailer from "nodemailer";
 import { isEmailAllowed } from "../utils/emailWhitelist";
 import {
+  formatCompanyFooterHtml,
   formatUserSignatureHtml,
+  getCompanyFooter,
   getCompanySignature,
 } from "../utils/userSignature";
 
@@ -70,11 +72,12 @@ export const sendSatisfactionEmail = async ({
     },
   });
 
-  const companySignature = await getCompanySignature({
-    companyId,
-    requesterEmail,
-  });
+  const [companySignature, companyFooter] = await Promise.all([
+    getCompanySignature({ companyId, requesterEmail }),
+    getCompanyFooter({ companyId, requesterEmail }),
+  ]);
   const companySignatureHtml = formatUserSignatureHtml(companySignature);
+  const companyFooterHtml = formatCompanyFooterHtml(companyFooter);
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -126,6 +129,7 @@ export const sendSatisfactionEmail = async ({
           <tr>
             <td style="padding:14px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
               This is a one-click link to record your response.
+              ${companyFooterHtml}
             </td>
           </tr>
         </table>
