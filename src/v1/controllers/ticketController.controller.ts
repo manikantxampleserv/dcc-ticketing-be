@@ -1834,6 +1834,7 @@ export const ticketController = {
         priority = "",
         assigned_agent_id = "",
         customer_id = "",
+        support_level_id = "",
         end_date = "",
         start_date = "",
       } = req.query;
@@ -1942,6 +1943,23 @@ export const ticketController = {
           not: null,
           gt: 0,
         };
+      }
+      if (support_level_id) {
+        const levelVal = String(support_level_id).trim().toUpperCase();
+        if (levelVal === "OTHER") {
+          filters.AND = [
+            ...(filters.AND || []),
+            {
+              OR: [
+                { support_level_id: null },
+                { support_level_id: "" },
+                { support_level_id: "OT" },
+              ],
+            },
+          ];
+        } else {
+          filters.support_level_id = { equals: levelVal };
+        }
       }
       if (statusFilter === "SLA Breached") {
         filters.sla_status = {
@@ -2197,6 +2215,7 @@ export const ticketController = {
         priority = "",
         assigned_agent_id = "",
         customer_id = "",
+        support_level_id = "",
         end_date = "",
         start_date = "",
       } = req.query;
@@ -2305,6 +2324,23 @@ export const ticketController = {
           not: null,
           gt: 0,
         };
+      }
+      if (support_level_id) {
+        const levelVal = String(support_level_id).trim().toUpperCase();
+        if (levelVal === "OTHER") {
+          filters.AND = [
+            ...(filters.AND || []),
+            {
+              OR: [
+                { support_level_id: null },
+                { support_level_id: "" },
+                { support_level_id: "OT" },
+              ],
+            },
+          ];
+        } else {
+          filters.support_level_id = { equals: levelVal };
+        }
       }
       if (statusFilter === "SLA Breached") {
         filters.sla_status = {

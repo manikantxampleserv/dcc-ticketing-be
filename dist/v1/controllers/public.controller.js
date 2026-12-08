@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getFeedback = getFeedback;
+exports.getFrontendBaseUrl = getFrontendBaseUrl;
 const client_1 = require("@prisma/client");
 const sendEmailComment_1 = __importDefault(require("../../types/sendEmailComment"));
 const realtime_1 = require("../../utils/realtime");
@@ -480,3 +481,9 @@ The ticket remains assigned to Agent ${(_h = ticket === null || ticket === void 
 //   }
 // });
 // module.exports = router;
+function getFrontendBaseUrl(_req, res) {
+    const frontendUrl = (process.env.FRONTEND_URL || "").trim();
+    res.status(200).json({
+        frontend_url: frontendUrl,
+    });
+}

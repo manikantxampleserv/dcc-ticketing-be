@@ -1531,7 +1531,7 @@ exports.ticketController = {
     getAllTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                const { page = "1", limit = "10", search = "", status = "", reopen_count = "", priority = "", assigned_agent_id = "", customer_id = "", end_date = "", start_date = "", } = req.query;
+                const { page = "1", limit = "10", search = "", status = "", reopen_count = "", priority = "", assigned_agent_id = "", customer_id = "", support_level_id = "", end_date = "", start_date = "", } = req.query;
                 const page_num = parseInt(page, 10);
                 const limit_num = parseInt(limit, 10);
                 const searchTerm = search.toLowerCase().trim();
@@ -1633,6 +1633,24 @@ exports.ticketController = {
                         not: null,
                         gt: 0,
                     };
+                }
+                if (support_level_id) {
+                    const levelVal = String(support_level_id).trim().toUpperCase();
+                    if (levelVal === "OTHER") {
+                        filters.AND = [
+                            ...(filters.AND || []),
+                            {
+                                OR: [
+                                    { support_level_id: null },
+                                    { support_level_id: "" },
+                                    { support_level_id: "OT" },
+                                ],
+                            },
+                        ];
+                    }
+                    else {
+                        filters.support_level_id = { equals: levelVal };
+                    }
                 }
                 if (statusFilter === "SLA Breached") {
                     filters.sla_status = {
@@ -1863,7 +1881,7 @@ exports.ticketController = {
     getAllTicketForCutomer(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                const { page = "1", limit = "10", search = "", status = "", reopen_count = "", priority = "", assigned_agent_id = "", customer_id = "", end_date = "", start_date = "", } = req.query;
+                const { page = "1", limit = "10", search = "", status = "", reopen_count = "", priority = "", assigned_agent_id = "", customer_id = "", support_level_id = "", end_date = "", start_date = "", } = req.query;
                 const page_num = parseInt(page, 10);
                 const limit_num = parseInt(limit, 10);
                 const searchTerm = search.toLowerCase().trim();
@@ -1965,6 +1983,24 @@ exports.ticketController = {
                         not: null,
                         gt: 0,
                     };
+                }
+                if (support_level_id) {
+                    const levelVal = String(support_level_id).trim().toUpperCase();
+                    if (levelVal === "OTHER") {
+                        filters.AND = [
+                            ...(filters.AND || []),
+                            {
+                                OR: [
+                                    { support_level_id: null },
+                                    { support_level_id: "" },
+                                    { support_level_id: "OT" },
+                                ],
+                            },
+                        ];
+                    }
+                    else {
+                        filters.support_level_id = { equals: levelVal };
+                    }
                 }
                 if (statusFilter === "SLA Breached") {
                     filters.sla_status = {

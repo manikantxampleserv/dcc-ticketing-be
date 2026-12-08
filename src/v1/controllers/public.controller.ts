@@ -492,3 +492,10 @@ The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket
 // });
 
 // module.exports = router;
+
+export function getFrontendBaseUrl(_req: any, res: any): void {
+  const frontendUrl = (process.env.FRONTEND_URL || "").trim();
+  res.status(200).json({
+    frontend_url: frontendUrl,
+  });
+}
