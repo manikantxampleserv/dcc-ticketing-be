@@ -713,6 +713,51 @@ export const ticketController = {
           dataToUpdate[field] = req.body[field];
         }
       }
+
+      // Coerce numeric fields when sent via multipart/form-data
+      for (const numField of [
+        "customer_id",
+        "category_id",
+        "priority",
+        "time_spent_minutes",
+      ]) {
+        if (dataToUpdate[numField] !== undefined && dataToUpdate[numField] !== "") {
+          const parsed = Number(dataToUpdate[numField]);
+          if (!Number.isNaN(parsed)) dataToUpdate[numField] = parsed;
+        }
+      }
+      for (const nullableNumField of ["assigned_agent_id", "merged_into_ticket_id"]) {
+        if (dataToUpdate[nullableNumField] !== undefined) {
+          const raw = dataToUpdate[nullableNumField];
+          dataToUpdate[nullableNumField] =
+            raw === "" || raw === "null" || raw === null ? null : Number(raw) || null;
+        }
+      }
+
+      // Handle newly uploaded attachment file on ticket edit
+      if (req.file) {
+        const fileName = `${existing.ticket_number}/${Date.now()}_${req.file.originalname}`;
+        const uploadedUrl = await uploadFile(
+          req.file.buffer,
+          fileName,
+          req.file.mimetype,
+        );
+        let existingUrls: string[] = [];
+        if (existing.attachment_urls) {
+          try {
+            const parsed =
+              typeof existing.attachment_urls === "string"
+                ? JSON.parse(existing.attachment_urls)
+                : existing.attachment_urls;
+            if (Array.isArray(parsed)) existingUrls = parsed;
+          } catch {
+            if (typeof existing.attachment_urls === "string" && existing.attachment_urls.trim()) {
+              existingUrls = [existing.attachment_urls.trim()];
+            }
+          }
+        }
+        dataToUpdate.attachment_urls = JSON.stringify([...existingUrls, uploadedUrl]);
+      }
       // 3) Handle time tracking logic
       const prevStatus = existing?.status;
       const newStatus = req?.body?.status as string | undefined;

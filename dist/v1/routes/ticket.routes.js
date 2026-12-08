@@ -26,7 +26,7 @@ fileUpload_1.handleUploadErrors, // 👈 IMPORTANT
 // uploadSingleFile("attachment"),
 //   upload.single("attachment"),
 ticketController_controller_1.ticketController.createComment);
-router.put("/ticket/:id", auth_1.authenticateToken, ticketController_controller_1.ticketController.updateTicket);
+router.put("/ticket/:id", auth_1.authenticateToken, (0, fileUpload_1.uploadSingleFile)("attachment_urls"), ticketController_controller_1.ticketController.updateTicket);
 router.put("/ticket-action/:id", auth_1.authenticateToken, ticketController_controller_1.ticketController.actionsTicket);
 router.put("/ticket-merge/:id", auth_1.authenticateToken, ticketController_controller_1.ticketController.mergeTicket);
 router.put("/ticket-cc-add/:id", auth_1.authenticateToken, ticketController_controller_1.ticketController.addCCTicket);

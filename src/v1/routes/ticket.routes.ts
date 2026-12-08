@@ -34,7 +34,12 @@ router.post(
   ticketController.createComment,
 );
 
-router.put("/ticket/:id", authenticateToken, ticketController.updateTicket);
+router.put(
+  "/ticket/:id",
+  authenticateToken,
+  uploadSingleFile("attachment_urls"),
+  ticketController.updateTicket,
+);
 router.put(
   "/ticket-action/:id",
   authenticateToken,
