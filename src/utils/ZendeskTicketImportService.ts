@@ -13,12 +13,46 @@ const prisma = new PrismaClient();
 
 const ZENDESK_DOMAIN =
   process.env.ZENDESK_DOMAIN || "https://dcctz.zendesk.com";
+const ZENDESK_CLIENT_ID = process.env.ZENDESK_CLIENT_ID || "";
+const ZENDESK_CLIENT_SECRET = process.env.ZENDESK_CLIENT_SECRET || "";
 
-const AUTH = {
-  username:
-    process.env.ZENDESK_USERNAME || "ashok.kumar@doubleclick.co.tz/token", // Zendesk email
-  password:
-    process.env.ZENDESK_API_TOKEN || "mhk7W7m0sM5THqFYjQ6FjvW4c97X01IbhQ1x8xyR", // Zendesk API token
+// Token cache in memory
+let cachedAccessToken: string | null = null;
+let tokenExpiresAt = 0;
+
+const getZendeskAccessToken = async (forceRefresh = false): Promise<string> => {
+  const now = Date.now();
+
+  // Return cached token if still valid (with a 60-second safety buffer)
+  if (!forceRefresh && cachedAccessToken && now < tokenExpiresAt - 60_000) {
+    return cachedAccessToken;
+  }
+
+  if (!ZENDESK_CLIENT_ID || !ZENDESK_CLIENT_SECRET) {
+    throw new Error(
+      "Missing ZENDESK_CLIENT_ID or ZENDESK_CLIENT_SECRET in environment variables."
+    );
+  }
+
+  const response = await axios.post(
+    `${ZENDESK_DOMAIN}/oauth/tokens`,
+    {
+      grant_type: "client_credentials",
+      client_id: ZENDESK_CLIENT_ID,
+      client_secret: ZENDESK_CLIENT_SECRET,
+      scope: "read",
+    },
+    {
+      headers: { "Content-Type": "application/json" },
+    }
+  );
+
+  cachedAccessToken = response.data.access_token;
+  // expires_in is returned in seconds (typically 3600)
+  const expiresInMs = (response.data.expires_in || 3600) * 1000;
+  tokenExpiresAt = now + expiresInMs;
+
+  return cachedAccessToken!;
 };
 
 const mapZendeskStatus = (status?: string): string => {
@@ -47,10 +81,11 @@ const zendeskToSLAPriority: any = {
 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 let lastRequestTime = 0;
 
 const safeAxios = async (url: string, options: any = {}, retries = 5) => {
+  let tokenRefreshed = false;
+
   while (retries > 0) {
     try {
       // ✅ GLOBAL THROTTLE (200ms gap)
@@ -63,11 +98,19 @@ const safeAxios = async (url: string, options: any = {}, retries = 5) => {
 
       lastRequestTime = Date.now();
 
+      // Get valid Bearer token
+      const token = await getZendeskAccessToken();
+
       return await axios.get(url, {
-        auth: AUTH,
         ...options,
+        headers: {
+          ...options.headers,
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
       });
     } catch (err: any) {
+      // Handle Rate Limiting (429)
       if (err.response?.status === 429) {
         const retryAfter = err.response.headers["retry-after"];
         const wait = retryAfter ? Number(retryAfter) * 1000 : 10000;
@@ -75,7 +118,14 @@ const safeAxios = async (url: string, options: any = {}, retries = 5) => {
         console.log(`429 → waiting ${wait / 1000}s`);
         await sleep(wait);
         retries--;
-      } else {
+      } 
+      // Handle Expired Token Mid-Run (401)
+      else if (err.response?.status === 401 && !tokenRefreshed) {
+        console.log("401 → refreshing Zendesk OAuth token...");
+        await getZendeskAccessToken(true);
+        tokenRefreshed = true;
+      } 
+      else {
         throw err;
       }
     }

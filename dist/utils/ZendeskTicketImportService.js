@@ -24,10 +24,34 @@ const p_limit_1 = __importDefault(require("p-limit"));
 const limit = (0, p_limit_1.default)(2); // max 2 parallel requests
 const prisma = new client_1.PrismaClient();
 const ZENDESK_DOMAIN = process.env.ZENDESK_DOMAIN || "https://dcctz.zendesk.com";
-const AUTH = {
-    username: process.env.ZENDESK_USERNAME || "ashok.kumar@doubleclick.co.tz/token", // Zendesk email
-    password: process.env.ZENDESK_API_TOKEN || "mhk7W7m0sM5THqFYjQ6FjvW4c97X01IbhQ1x8xyR", // Zendesk API token
-};
+const ZENDESK_CLIENT_ID = process.env.ZENDESK_CLIENT_ID || "";
+const ZENDESK_CLIENT_SECRET = process.env.ZENDESK_CLIENT_SECRET || "";
+// Token cache in memory
+let cachedAccessToken = null;
+let tokenExpiresAt = 0;
+const getZendeskAccessToken = (...args_1) => __awaiter(void 0, [...args_1], void 0, function* (forceRefresh = false) {
+    const now = Date.now();
+    // Return cached token if still valid (with a 60-second safety buffer)
+    if (!forceRefresh && cachedAccessToken && now < tokenExpiresAt - 60000) {
+        return cachedAccessToken;
+    }
+    if (!ZENDESK_CLIENT_ID || !ZENDESK_CLIENT_SECRET) {
+        throw new Error("Missing ZENDESK_CLIENT_ID or ZENDESK_CLIENT_SECRET in environment variables.");
+    }
+    const response = yield axios_1.default.post(`${ZENDESK_DOMAIN}/oauth/tokens`, {
+        grant_type: "client_credentials",
+        client_id: ZENDESK_CLIENT_ID,
+        client_secret: ZENDESK_CLIENT_SECRET,
+        scope: "read",
+    }, {
+        headers: { "Content-Type": "application/json" },
+    });
+    cachedAccessToken = response.data.access_token;
+    // expires_in is returned in seconds (typically 3600)
+    const expiresInMs = (response.data.expires_in || 3600) * 1000;
+    tokenExpiresAt = now + expiresInMs;
+    return cachedAccessToken;
+});
 const mapZendeskStatus = (status) => {
     switch ((status || "").toLowerCase()) {
         case "pending":
@@ -54,7 +78,8 @@ const zendeskToSLAPriority = {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let lastRequestTime = 0;
 const safeAxios = (url_1, ...args_1) => __awaiter(void 0, [url_1, ...args_1], void 0, function* (url, options = {}, retries = 5) {
-    var _a;
+    var _a, _b;
+    let tokenRefreshed = false;
     while (retries > 0) {
         try {
             // ✅ GLOBAL THROTTLE (200ms gap)
@@ -64,15 +89,24 @@ const safeAxios = (url_1, ...args_1) => __awaiter(void 0, [url_1, ...args_1], vo
                 yield sleep(200 - diff);
             }
             lastRequestTime = Date.now();
-            return yield axios_1.default.get(url, Object.assign({ auth: AUTH }, options));
+            // Get valid Bearer token
+            const token = yield getZendeskAccessToken();
+            return yield axios_1.default.get(url, Object.assign(Object.assign({}, options), { headers: Object.assign(Object.assign({}, options.headers), { Authorization: `Bearer ${token}`, Accept: "application/json" }) }));
         }
         catch (err) {
+            // Handle Rate Limiting (429)
             if (((_a = err.response) === null || _a === void 0 ? void 0 : _a.status) === 429) {
                 const retryAfter = err.response.headers["retry-after"];
                 const wait = retryAfter ? Number(retryAfter) * 1000 : 10000;
                 console.log(`429 → waiting ${wait / 1000}s`);
                 yield sleep(wait);
                 retries--;
+            }
+            // Handle Expired Token Mid-Run (401)
+            else if (((_b = err.response) === null || _b === void 0 ? void 0 : _b.status) === 401 && !tokenRefreshed) {
+                console.log("401 → refreshing Zendesk OAuth token...");
+                yield getZendeskAccessToken(true);
+                tokenRefreshed = true;
             }
             else {
                 throw err;
