@@ -1,6 +1,7 @@
 import { authenticateToken } from "../../middlewares/auth";
 import { customerController } from "../controllers/customer.controller";
 import { Router } from "express";
+import multer from "multer";
 import { validate } from "../../middlewares/validate";
 import {
   createCustomerValidation,
@@ -8,6 +9,7 @@ import {
 } from "../../v1/validators/customer.validator";
 
 const router = Router();
+const excelUpload = multer({ storage: multer.memoryStorage() });
 
 router.post(
   "/customers",
@@ -33,6 +35,22 @@ router.get(
 );
 
 router.get("/customers", authenticateToken, customerController.getAllCustomer);
+router.get(
+  "/customers-export",
+  authenticateToken,
+  customerController.exportCustomers,
+);
+router.get(
+  "/customers-import-sample",
+  authenticateToken,
+  customerController.downloadImportSample,
+);
+router.post(
+  "/customers-import",
+  authenticateToken,
+  excelUpload.single("file"),
+  customerController.importCustomers,
+);
 router.get(
   "/customers-options",
   authenticateToken,
