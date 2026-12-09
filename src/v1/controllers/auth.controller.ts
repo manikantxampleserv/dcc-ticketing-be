@@ -276,21 +276,110 @@ export async function getProfile(
       res.status(401).json({ error: "Account is deactivated" });
       return;
     }
-    const totals = await prisma.tickets.count({
-      where: { OR: [{ assigned_agent_id: userId }, { assigned_by: userId }] },
-    });
-    const ActiveTotals = await prisma.tickets.count({
-      where: {
-        OR: [{ assigned_agent_id: userId }, { assigned_by: userId }],
-        status: {
-          in: ["Open", "In Progress"],
-        },
+    const userTicketsWhere = {
+      OR: [{ assigned_agent_id: userId }, { assigned_by: userId }],
+    };
+
+    const userTicketsForStats = await prisma.tickets.findMany({
+      where: userTicketsWhere,
+      select: {
+        id: true,
+        ticket_number: true,
+        subject: true,
+        status: true,
+        priority: true,
+        sla_status: true,
+        source: true,
+        created_at: true,
+        updated_at: true,
+        first_response_at: true,
+        resolved_at: true,
+        sla_priority: { select: { priority: true } },
       },
+      orderBy: { updated_at: "desc" },
     });
+
+    const totals = userTicketsForStats.length;
+    const ActiveTotals = userTicketsForStats.filter((t) =>
+      ["open", "in progress"].includes((t.status || "").toLowerCase())
+    ).length;
+    const resolvedTotals = userTicketsForStats.filter((t) =>
+      ["resolved", "closed"].includes((t.status || "").toLowerCase())
+    ).length;
+
+    const responseDurationsHours = userTicketsForStats
+      .filter((t) => t.first_response_at && t.created_at)
+      .map(
+        (t) =>
+          (new Date(t.first_response_at!).getTime() -
+            new Date(t.created_at!).getTime()) /
+          (1000 * 60 * 60)
+      )
+      .filter((h) => h >= 0);
+
+    const avgResponseHours =
+      responseDurationsHours.length > 0
+        ? Number(
+            (
+              responseDurationsHours.reduce((sum, h) => sum + h, 0) /
+              responseDurationsHours.length
+            ).toFixed(1)
+          )
+        : 0;
+
+    const slaBreachedCount = userTicketsForStats.filter(
+      (t) => (t.sla_status || "").toLowerCase() === "breached"
+    ).length;
+    const slaCompliance =
+      totals > 0 ? Math.round(((totals - slaBreachedCount) / totals) * 100) : 100;
+
+    const statusCounts: Record<string, number> = {};
+    const priorityCounts: Record<string, number> = {};
+    for (const t of userTicketsForStats) {
+      const st = t.status || "Unknown";
+      statusCounts[st] = (statusCounts[st] || 0) + 1;
+
+      const pr = t.sla_priority?.priority || t.priority || "Normal";
+      priorityCounts[pr] = (priorityCounts[pr] || 0) + 1;
+    }
+
+    const recentActivity = userTicketsForStats.slice(0, 6).map((t) => ({
+      id: t.id,
+      ticket_number: t.ticket_number,
+      subject: t.subject,
+      status: t.status,
+      priority: t.sla_priority?.priority || t.priority || "Normal",
+      sla_status: t.sla_status,
+      updated_at: t.updated_at,
+      created_at: t.created_at,
+    }));
 
     res.json({
       message: "Profile retrieved successfully",
-      user: { ...user, total_tickets: totals, active_tickets: ActiveTotals },
+      user: {
+        ...user,
+        total_tickets: totals,
+        active_tickets: ActiveTotals,
+        resolved_tickets: resolvedTotals,
+        avg_response_hours: avgResponseHours,
+        sla_compliance: slaCompliance,
+        activity_stats: {
+          total_tickets: totals,
+          active_tickets: ActiveTotals,
+          resolved_tickets: resolvedTotals,
+          avg_response_hours: avgResponseHours,
+          sla_compliance: slaCompliance,
+          by_status: Object.entries(statusCounts).map(([name, value]) => ({
+            name,
+            value,
+          })),
+          by_priority: Object.entries(priorityCounts).map(([name, value]) => ({
+            name,
+            value,
+          })),
+          recent_activity: recentActivity,
+        },
+      },
     });
   } catch (error) {
     logger.error(`Get profile error: ${error}`);

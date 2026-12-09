@@ -654,6 +654,17 @@ class EmailService {
             </td>
           </tr>
 
+          <!-- Zendesk-style Footer -->
+          ${!isInternalNote
+                    ? `
+                <tr>
+                  <td style="padding:12px 0; border-bottom:1px solid #e2e8f0; font-size:12px; color:#64748b; line-height:1.5;">
+                    Simply <strong>reply directly to this email</strong> to add comments or attachments to Ticket #${ticket.ticket_number}.
+                    ${companyFooterHtml || ""}
+                  </td>
+                </tr>`
+                    : ""}
+
           <!-- Nested Conversation History (Zendesk Thread) -->
           ${nestedThreadHtml || originalRequestHtml
                     ? `
@@ -666,17 +677,6 @@ class EmailService {
                       ${nestedThreadHtml}
                       ${originalRequestHtml}
                     </table>
-                  </td>
-                </tr>`
-                    : ""}
-
-          <!-- Zendesk-style Footer -->
-          ${!isInternalNote
-                    ? `
-                <tr>
-                  <td style="padding:16px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b; line-height:1.5;">
-                    Simply <strong>reply directly to this email</strong> to add comments or attachments to Ticket #${ticket.ticket_number}.
-                    ${companyFooterHtml || ""}
                   </td>
                 </tr>`
                     : ""}
