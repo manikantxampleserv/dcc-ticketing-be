@@ -716,8 +716,6 @@ export const ticketController = {
 
       // Coerce numeric fields when sent via multipart/form-data
       for (const numField of [
-        "customer_id",
-        "category_id",
         "priority",
         "time_spent_minutes",
       ]) {
@@ -726,7 +724,12 @@ export const ticketController = {
           if (!Number.isNaN(parsed)) dataToUpdate[numField] = parsed;
         }
       }
-      for (const nullableNumField of ["assigned_agent_id", "merged_into_ticket_id"]) {
+      for (const nullableNumField of [
+        "customer_id",
+        "assigned_agent_id",
+        "merged_into_ticket_id",
+        "category_id",
+      ]) {
         if (dataToUpdate[nullableNumField] !== undefined) {
           const raw = dataToUpdate[nullableNumField];
           dataToUpdate[nullableNumField] =
