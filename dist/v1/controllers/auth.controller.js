@@ -17,6 +17,7 @@ exports.register = register;
 exports.login = login;
 exports.getProfile = getProfile;
 exports.updateProfile = updateProfile;
+exports.logout = logout;
 const axios_1 = __importDefault(require("axios"));
 const prisma_config_1 = __importDefault(require("../../utils/prisma.config"));
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
@@ -477,6 +478,25 @@ function updateProfile(req, res) {
             res
                 .status(500)
                 .json({ error: "Internal server error while updating profile" });
+        }
+    });
+}
+function logout(req, res) {
+    return __awaiter(this, void 0, void 0, function* () {
+        var _a, _b;
+        try {
+            const userIdentifier = ((_a = req.user) === null || _a === void 0 ? void 0 : _a.email) || ((_b = req.user) === null || _b === void 0 ? void 0 : _b.id) || "unknown";
+            logger_1.default.info(`Logout successful for user: ${userIdentifier}`);
+            res.json({
+                success: true,
+                message: "Logout successful",
+            });
+        }
+        catch (error) {
+            logger_1.default.error(`Logout error: ${error}`);
+            res
+                .status(500)
+                .json({ error: "Internal server error during logout" });
         }
     });
 }

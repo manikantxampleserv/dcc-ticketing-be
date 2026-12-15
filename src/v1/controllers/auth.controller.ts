@@ -560,3 +560,22 @@ export async function updateProfile(
       .json({ error: "Internal server error while updating profile" });
   }
 }
+
+export async function logout(
+  req: AuthRequest,
+  res: Response
+): Promise<void> {
+  try {
+    const userIdentifier = req.user?.email || req.user?.id || "unknown";
+    logger.info(`Logout successful for user: ${userIdentifier}`);
+    res.json({
+      success: true,
+      message: "Logout successful",
+    });
+  } catch (error) {
+    logger.error(`Logout error: ${error}`);
+    res
+      .status(500)
+      .json({ error: "Internal server error during logout" });
+  }
+}

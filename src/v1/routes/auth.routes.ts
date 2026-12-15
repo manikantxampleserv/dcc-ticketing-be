@@ -7,7 +7,7 @@
  */
 
 import { Router } from "express";
-import { login, register, getProfile, updateProfile } from "../controllers/auth.controller";
+import { login, register, getProfile, updateProfile, logout } from "../controllers/auth.controller";
 import { authenticateToken } from "../../middlewares/auth";
 import { upload } from "../../utils/multer";
 
@@ -26,6 +26,13 @@ router.post("/auth/register", register);
  * @access Public
  */
 router.post("/auth/login", login);
+
+/**
+ * @route POST /auth/logout
+ * @desc Logout current user
+ * @access Private
+ */
+router.post("/auth/logout", authenticateToken, logout);
 
 /**
  * @route GET /auth/me

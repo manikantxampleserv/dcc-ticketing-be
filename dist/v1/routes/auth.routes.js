@@ -25,6 +25,12 @@ router.post("/auth/register", auth_controller_1.register);
  */
 router.post("/auth/login", auth_controller_1.login);
 /**
+ * @route POST /auth/logout
+ * @desc Logout current user
+ * @access Private
+ */
+router.post("/auth/logout", auth_1.authenticateToken, auth_controller_1.logout);
+/**
  * @route GET /auth/me
  * @desc Get current user's profile
  * @access Private
