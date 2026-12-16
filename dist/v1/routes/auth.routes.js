@@ -19,6 +19,12 @@ const router = (0, express_1.Router)();
  */
 router.post("/auth/register", auth_controller_1.register);
 /**
+ * @route GET /auth/captcha
+ * @desc Generate a new SVG captcha challenge
+ * @access Public
+ */
+router.get("/auth/captcha", auth_controller_1.getCaptcha);
+/**
  * @route POST /auth/login
  * @desc Login user and return JWT
  * @access Public

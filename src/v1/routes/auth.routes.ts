@@ -7,7 +7,14 @@
  */
 
 import { Router } from "express";
-import { login, register, getProfile, updateProfile, logout } from "../controllers/auth.controller";
+import {
+  login,
+  register,
+  getProfile,
+  updateProfile,
+  logout,
+  getCaptcha,
+} from "../controllers/auth.controller";
 import { authenticateToken } from "../../middlewares/auth";
 import { upload } from "../../utils/multer";
 
@@ -19,6 +26,13 @@ const router = Router();
  * @access Public
  */
 router.post("/auth/register", register);
+
+/**
+ * @route GET /auth/captcha
+ * @desc Generate a new SVG captcha challenge
+ * @access Public
+ */
+router.get("/auth/captcha", getCaptcha);
 
 /**
  * @route POST /auth/login

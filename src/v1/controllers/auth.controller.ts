@@ -1,4 +1,3 @@
-import axios from "axios";
 import prisma from "../../utils/prisma.config";
 import { Request, Response } from "express";
 import bcryptjs from "bcryptjs";
@@ -10,6 +9,10 @@ import {
   processSignatureHtml,
 } from "../../utils/userSignature";
 import { deleteFile, uploadFile } from "../../utils/blackbaze";
+import {
+  createCaptchaChallenge,
+  verifyCaptchaChallenge,
+} from "../../utils/captcha";
 
 export function sendError(
   res: Response,
@@ -115,30 +118,20 @@ export async function register(req: Request, res: Response): Promise<void> {
   }
 }
 
-async function verifyTurnstileToken(
-  token: string,
-  remoteIp?: string
-): Promise<boolean> {
-  const secretKey = process.env.TURNSTILE_SECRET_KEY;
-  if (!secretKey) return true;
-
-  const params = new URLSearchParams();
-  params.append("secret", secretKey);
-  params.append("response", token);
-  if (remoteIp) {
-    params.append("remoteip", remoteIp);
+export async function getCaptcha(req: Request, res: Response): Promise<void> {
+  try {
+    const challenge = createCaptchaChallenge();
+    res.json({
+      success: true,
+      ...challenge,
+    });
+  } catch (error) {
+    logger.error(`Error generating captcha: ${error}`);
+    res.status(500).json({
+      success: false,
+      error: "Failed to generate captcha",
+    });
   }
-
-  const response = await axios.post<{ success: boolean; "error-codes"?: string[] }>(
-    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-    params.toString(),
-    {
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      timeout: 8000,
-    }
-  );
-
-  return Boolean(response.data?.success);
 }
 
 export async function login(req: Request, res: Response): Promise<void> {
@@ -146,9 +139,11 @@ export async function login(req: Request, res: Response): Promise<void> {
     const rawEmail = req.body?.email;
     const email = typeof rawEmail === "string" ? rawEmail.trim() : "";
     const password = req.body?.password ? String(req.body.password) : "";
-    const captchaToken =
-      typeof req.body?.captchaToken === "string"
-        ? req.body.captchaToken.trim()
+    const captchaId =
+      typeof req.body?.captchaId === "string" ? req.body.captchaId.trim() : "";
+    const captchaInput =
+      typeof req.body?.captchaInput === "string"
+        ? req.body.captchaInput.trim()
         : "";
     logger.info(`Login attempt for email: ${email}`);
 
@@ -162,35 +157,27 @@ export async function login(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    if (process.env.TURNSTILE_SECRET_KEY) {
-      if (!captchaToken) {
-        res.status(400).json({
-          success: false,
-          message: "Please complete the security verification.",
-          error: "Missing captcha token",
-        });
-        return;
-      }
+    if (!captchaId || !captchaInput) {
+      res.status(400).json({
+        success: false,
+        message: "Please enter the captcha code.",
+        error: "Please enter the captcha code.",
+      });
+      return;
+    }
 
-      try {
-        const isCaptchaValid = await verifyTurnstileToken(captchaToken, req.ip);
-        if (!isCaptchaValid) {
-          res.status(403).json({
-            success: false,
-            message: "Security verification failed. Please try again.",
-            error: "Invalid captcha token",
-          });
-          return;
-        }
-      } catch (captchaErr) {
-        logger.error(`Turnstile verification request failed: ${captchaErr}`);
-        res.status(502).json({
-          success: false,
-          message: "Unable to verify security check. Please try again.",
-          error: "Captcha verification service error",
-        });
-        return;
-      }
+    const captchaResult = verifyCaptchaChallenge(captchaId, captchaInput);
+    if (!captchaResult.valid) {
+      const errorMsg =
+        captchaResult.reason === "expired"
+          ? "Captcha expired. Please enter the new code."
+          : "Invalid captcha code. Please try again.";
+      res.status(400).json({
+        success: false,
+        message: errorMsg,
+        error: errorMsg,
+      });
+      return;
     }
 
     await ensureUserSignatureColumn();
