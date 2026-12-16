@@ -14,18 +14,17 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sendError = sendError;
 exports.register = register;
-exports.getCaptcha = getCaptcha;
 exports.login = login;
 exports.getProfile = getProfile;
 exports.updateProfile = updateProfile;
 exports.logout = logout;
+const axios_1 = __importDefault(require("axios"));
 const prisma_config_1 = __importDefault(require("../../utils/prisma.config"));
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const logger_1 = __importDefault(require("../../config/logger"));
 const userSignature_1 = require("../../utils/userSignature");
 const blackbaze_1 = require("../../utils/blackbaze");
-const captcha_1 = require("../../utils/captcha");
 function sendError(res, status, code, message, extra = {}) {
     return res.status(status).json({
         success: false,
@@ -108,31 +107,34 @@ function register(req, res) {
         }
     });
 }
-function getCaptcha(req, res) {
+function verifyTurnstileToken(token, remoteIp) {
     return __awaiter(this, void 0, void 0, function* () {
-        try {
-            const challenge = (0, captcha_1.createCaptchaChallenge)();
-            res.json(Object.assign({ success: true }, challenge));
+        var _a;
+        const secretKey = process.env.TURNSTILE_SECRET_KEY;
+        if (!secretKey)
+            return true;
+        const params = new URLSearchParams();
+        params.append("secret", secretKey);
+        params.append("response", token);
+        if (remoteIp) {
+            params.append("remoteip", remoteIp);
         }
-        catch (error) {
-            logger_1.default.error(`Error generating captcha: ${error}`);
-            res.status(500).json({
-                success: false,
-                error: "Failed to generate captcha",
-            });
-        }
+        const response = yield axios_1.default.post("https://challenges.cloudflare.com/turnstile/v0/siteverify", params.toString(), {
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            timeout: 8000,
+        });
+        return Boolean((_a = response.data) === null || _a === void 0 ? void 0 : _a.success);
     });
 }
 function login(req, res) {
     return __awaiter(this, void 0, void 0, function* () {
-        var _a, _b, _c, _d, _e;
+        var _a, _b, _c, _d;
         try {
             const rawEmail = (_a = req.body) === null || _a === void 0 ? void 0 : _a.email;
             const email = typeof rawEmail === "string" ? rawEmail.trim() : "";
             const password = ((_b = req.body) === null || _b === void 0 ? void 0 : _b.password) ? String(req.body.password) : "";
-            const captchaId = typeof ((_c = req.body) === null || _c === void 0 ? void 0 : _c.captchaId) === "string" ? req.body.captchaId.trim() : "";
-            const captchaInput = typeof ((_d = req.body) === null || _d === void 0 ? void 0 : _d.captchaInput) === "string"
-                ? req.body.captchaInput.trim()
+            const captchaToken = typeof ((_c = req.body) === null || _c === void 0 ? void 0 : _c.captchaToken) === "string"
+                ? req.body.captchaToken.trim()
                 : "";
             logger_1.default.info(`Login attempt for email: ${email}`);
             if (!email || !password) {
@@ -144,25 +146,35 @@ function login(req, res) {
                 });
                 return;
             }
-            if (!captchaId || !captchaInput) {
-                res.status(400).json({
-                    success: false,
-                    message: "Please enter the captcha code.",
-                    error: "Please enter the captcha code.",
-                });
-                return;
-            }
-            const captchaResult = (0, captcha_1.verifyCaptchaChallenge)(captchaId, captchaInput);
-            if (!captchaResult.valid) {
-                const errorMsg = captchaResult.reason === "expired"
-                    ? "Captcha expired. Please enter the new code."
-                    : "Invalid captcha code. Please try again.";
-                res.status(400).json({
-                    success: false,
-                    message: errorMsg,
-                    error: errorMsg,
-                });
-                return;
+            if (process.env.TURNSTILE_SECRET_KEY) {
+                if (!captchaToken) {
+                    res.status(400).json({
+                        success: false,
+                        message: "Please complete the security verification.",
+                        error: "Missing captcha token",
+                    });
+                    return;
+                }
+                try {
+                    const isCaptchaValid = yield verifyTurnstileToken(captchaToken, req.ip);
+                    if (!isCaptchaValid) {
+                        res.status(403).json({
+                            success: false,
+                            message: "Security verification failed. Please try again.",
+                            error: "Invalid captcha token",
+                        });
+                        return;
+                    }
+                }
+                catch (captchaErr) {
+                    logger_1.default.error(`Turnstile verification request failed: ${captchaErr}`);
+                    res.status(502).json({
+                        success: false,
+                        message: "Unable to verify security check. Please try again.",
+                        error: "Captcha verification service error",
+                    });
+                    return;
+                }
             }
             yield (0, userSignature_1.ensureUserSignatureColumn)();
             const user = yield prisma_config_1.default.users.findUnique({
@@ -208,7 +220,7 @@ function login(req, res) {
                 last_name: user.last_name,
                 role_id_id: user.role_id,
                 department_id: user.department_id,
-                role_name: ((_e = user.user_role) === null || _e === void 0 ? void 0 : _e.name) || "",
+                role_name: ((_d = user.user_role) === null || _d === void 0 ? void 0 : _d.name) || "",
                 signature: user.signature || "",
             };
             const token = jsonwebtoken_1.default.sign(payload, JWT_SECRET, { expiresIn: "24h" });
