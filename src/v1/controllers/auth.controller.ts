@@ -115,12 +115,22 @@ export async function register(req: Request, res: Response): Promise<void> {
   }
 }
 
+const CLOUDFLARE_TEST_SECRET_KEY = "1x0000000000000000000000000000000AA";
+const isDevTsRuntime =
+  process.env.NODE_ENV !== "production" && __filename.endsWith(".ts");
+
 async function verifyTurnstileToken(
   token: string,
   remoteIp?: string
 ): Promise<boolean> {
-  const secretKey = process.env.TURNSTILE_SECRET_KEY;
-  if (!secretKey) return true;
+  const configuredSecret = process.env.TURNSTILE_SECRET_KEY;
+  if (!configuredSecret) return true;
+
+  // In local ts-node dev, allow Cloudflare's test widget token without changing .env for prod
+  const secretKey =
+    isDevTsRuntime && token.startsWith("XXXX.DUMMY.TOKEN.")
+      ? CLOUDFLARE_TEST_SECRET_KEY
+      : configuredSecret;
 
   const params = new URLSearchParams();
   params.append("secret", secretKey);
