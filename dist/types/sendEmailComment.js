@@ -17,6 +17,7 @@ const client_1 = require("@prisma/client");
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const emailWhitelist_1 = require("../utils/emailWhitelist");
 const userSignature_1 = require("../utils/userSignature");
+const emailTemplate_1 = require("../utils/emailTemplate");
 const prisma = new client_1.PrismaClient();
 class EmailService {
     constructor(logInst = 1) {
@@ -223,11 +224,12 @@ class EmailService {
                     : cleanSub.includes(`[#${ticket.ticket_number}]`)
                         ? `Re: ${cleanSub}`
                         : `Re: ${cleanSub} [#${ticket.ticket_number}]`;
-                const agentName = (comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users)
+                const rawAgentName = (comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users)
                     ? `${comment.ticket_comment_users.first_name || ""} ${comment.ticket_comment_users.last_name || ""}`.trim()
                     : (comment === null || comment === void 0 ? void 0 : comment.users)
                         ? `${comment.users.first_name || ""} ${comment.users.last_name || ""}`.trim()
-                        : "Support Team";
+                        : "";
+                const agentName = rawAgentName || "Support Team";
                 // Unique RFC 5322 Message-ID for THIS outgoing email
                 const newMessageId = `<ticket-${ticket.id}-comment-${(comment === null || comment === void 0 ? void 0 : comment.id) || "sys"}-${Date.now()}@${domain}>`;
                 const commentMsgIds = Array.isArray(ticket.ticket_comments)
@@ -260,27 +262,7 @@ class EmailService {
                 const imageUrls = Array.isArray(comment === null || comment === void 0 ? void 0 : comment.imageUrls)
                     ? comment.imageUrls
                     : [];
-                const imageHtml = imageUrls.length > 0
-                    ? `
-    <div style="margin:20px 0;">
-      <h3 style="font-size:16px;margin-bottom:10px;">📎 Attachments :</h3>
-      <table cellpadding="0" cellspacing="0" width="100%">
-        ${imageUrls
-                        .map((url) => `
-            <tr>
-              <td style="padding:6px 0;">
-                <div style="display:flex;align-items:center;gap:10px;background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:8px 12px;max-width:420px;">
-                  <span style="font-size:18px;">📎</span>
-                  <a href="${url}" target="_blank" style="font-size:14px;color:#0366d6;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:320px;display:inline-block;">
-                    ${url.split("/").pop()}
-                  </a>
-                </div>
-              </td>
-            </tr>`)
-                        .join("")}
-      </table>
-    </div>`
-                    : "";
+                const imageHtml = (0, emailTemplate_1.renderAttachmentsBlock)(imageUrls);
                 const senderUserId = Number(((_c = comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users) === null || _c === void 0 ? void 0 : _c.id) ||
                     ((_d = comment === null || comment === void 0 ? void 0 : comment.users) === null || _d === void 0 ? void 0 : _d.id) ||
                     (comment === null || comment === void 0 ? void 0 : comment.user_id) ||
@@ -392,46 +374,6 @@ class EmailService {
         const timestamp = Math.floor(Date.now() / 1000).toString(16);
         return `${ticketId}-${timestamp}`;
     }
-    formatDate(dateStr) {
-        return new Date(dateStr).toLocaleString("en-US", {
-            month: "short",
-            day: "numeric",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-        });
-    }
-    getBorderColors(isCustomer, sourceIsEmail) {
-        const border = isCustomer ? "#56be5bff" : "#5299d7ff";
-        const bg = isCustomer ? "#f4fbf5ff" : "#f8fcffff";
-        const threadBorder = sourceIsEmail ? "#28a745" : "#3697feff";
-        return { border, bg, threadBorder };
-    }
-    getStatusBadgeBg(status) {
-        switch ((status || "").toLowerCase()) {
-            case "open":
-                return "#16a34a";
-            case "in progress":
-                return "#2563eb";
-            case "resolved":
-                return "#0d9488";
-            case "closed":
-                return "#475569";
-            case "merged":
-                return "#7c3aed";
-            default:
-                return "#d97706";
-        }
-    }
-    getInitials(name) {
-        const parts = (name || "S").trim().split(/\s+/).filter(Boolean);
-        if (parts.length === 0)
-            return "S";
-        if (parts.length === 1)
-            return parts[0].slice(0, 2).toUpperCase();
-        return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
-    }
     ticketCommentConversation(ticket_1, agentName_1, comment_1, imageHtml_1) {
         return __awaiter(this, arguments, void 0, function* (ticket, agentName, comment, imageHtml, signatureHtml = "", showStatus = false, companyFooterHtml = "") {
             try {
@@ -469,223 +411,187 @@ class EmailService {
                         },
                         take: 20,
                     });
-                const statusText = (ticket.status || "Open").toUpperCase();
-                const statusBadgeHtml = showStatus
-                    ? `<span style="display:inline-block; background-color:${this.getStatusBadgeBg(ticket.status)}; color:#ffffff; white-space:nowrap; padding:3px 10px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:0.4px;">${statusText}</span>`
-                    : "";
-                const commentBodyHtml = isSeparatedEmail
+                const displayAgentName = (agentName || "").trim() || "Support Team";
+                const rawCommentText = isSeparatedEmail
                     ? comment
-                    : ((comment === null || comment === void 0 ? void 0 : comment.comment_text) || "").replace(/\n/g, "<br>");
-                const currentDate = this.formatDate((comment === null || comment === void 0 ? void 0 : comment.created_at) || new Date().toISOString());
-                const avatarBg = isInternalNote ? "#d97706" : "#2563eb";
-                const cardAccent = isInternalNote ? "#d97706" : "#2563eb";
-                const noteBg = isInternalNote ? "#fffbeb" : "#ffffff";
+                    : (comment === null || comment === void 0 ? void 0 : comment.comment_text) || "";
+                const commentBodyHtml = (0, emailTemplate_1.formatEmailFragmentHtml)(rawCommentText);
+                const currentDate = (0, emailTemplate_1.formatEmailDate)((comment === null || comment === void 0 ? void 0 : comment.created_at) || new Date().toISOString());
+                const accentColor = isInternalNote ? "#d97706" : "#2563eb";
+                const noteBg = isInternalNote ? "#fffdf5" : "#ffffff";
                 const rolePill = isInternalNote
-                    ? `<span style="display:inline-block; background-color:#fef3c7; color:#b45309; border:1px solid #fde68a; padding:1px 7px; border-radius:999px; font-size:10px; font-weight:700; margin-left:6px; vertical-align:middle;">INTERNAL NOTE</span>`
-                    : `<span style="display:inline-block; background-color:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; padding:1px 7px; border-radius:999px; font-size:10px; font-weight:600; margin-left:6px; vertical-align:middle;">Support</span>`;
+                    ? (0, emailTemplate_1.renderPillBadge)({
+                        label: "INTERNAL NOTE",
+                        bg: "#fef3c7",
+                        color: "#b45309",
+                        border: "#fde68a",
+                    })
+                    : (0, emailTemplate_1.renderPillBadge)({
+                        label: "Support",
+                        bg: "#eff6ff",
+                        color: "#1d4ed8",
+                        border: "#bfdbfe",
+                    });
                 const requesterDisplay = ticket.customer_name ||
                     (ticket.customers
                         ? `${ticket.customers.first_name || ""} ${ticket.customers.last_name || ""}`.trim()
                         : "") ||
                     ticket.customer_email ||
                     "Requester";
-                const requesterDate = ticket.created_at
-                    ? this.formatDate(ticket.created_at)
-                    : "";
-                let nestedThreadHtml = "";
+                const requesterDate = (0, emailTemplate_1.formatEmailDate)(ticket.created_at);
+                const threadItems = [];
                 if (previousComments && previousComments.length > 0) {
-                    nestedThreadHtml += previousComments
-                        .map((pc) => {
-                        var _a;
+                    for (const pc of previousComments) {
                         const isCustomer = !!pc.ticket_comment_customers;
-                        const author = pc.ticket_comment_customers
+                        const rawAuthor = pc.ticket_comment_customers
                             ? `${pc.ticket_comment_customers.first_name || ""} ${pc.ticket_comment_customers.last_name || ""}`.trim()
                             : pc.ticket_comment_users
                                 ? `${pc.ticket_comment_users.first_name || ""} ${pc.ticket_comment_users.last_name || ""}`.trim()
-                                : "Support Team";
-                        const authorLabel = author || "Support Team";
-                        const date = this.formatDate(pc.created_at);
+                                : "";
+                        const authorLabel = rawAuthor || (isCustomer ? requesterDisplay : "Support Team");
+                        const date = (0, emailTemplate_1.formatEmailDate)(pc.created_at);
                         const itemAvatarBg = isCustomer ? "#16a34a" : "#2563eb";
-                        const threadLineColor = isCustomer ? "#bbf7d0" : "#cbd5e1";
+                        const threadBorderColor = isCustomer ? "#16a34a" : "#2563eb";
                         const roleTag = isCustomer
-                            ? `<span style="display:inline-block; background-color:#f0fdf4; color:#15803d; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:600; margin-left:6px;">Customer</span>`
-                            : `<span style="display:inline-block; background-color:#f1f5f9; color:#475569; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:600; margin-left:6px;">Agent</span>`;
-                        let attHtml = "";
-                        if (pc.attachment_urls) {
-                            try {
-                                const urls = JSON.parse(pc.attachment_urls || "[]");
-                                if (Array.isArray(urls) && urls.length > 0) {
-                                    attHtml = urls
-                                        .map((url) => `
-                        <div style="margin-top:6px;">
-                          <a href="${url}" target="_blank" style="font-size:12px; color:#2563eb; text-decoration:none;">
-                            📎 ${url.split("/").pop()}
-                          </a>
-                        </div>`)
-                                        .join("");
-                                }
-                            }
-                            catch (_b) {
-                                attHtml = "";
-                            }
-                        }
-                        return `
-              <tr>
-                <td style="padding:12px 0 12px 14px; border-left:2px solid ${threadLineColor}; border-bottom:1px solid #f1f5f9;">
-                  <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                            ? (0, emailTemplate_1.renderPillBadge)({
+                                label: "Customer",
+                                bg: "#f0fdf4",
+                                color: "#15803d",
+                                border: "#bbf7d0",
+                            })
+                            : (0, emailTemplate_1.renderPillBadge)({
+                                label: "Support",
+                                bg: "#eff6ff",
+                                color: "#1d4ed8",
+                                border: "#bfdbfe",
+                            });
+                        const attHtml = (0, emailTemplate_1.renderThreadAttachmentLinks)((0, emailTemplate_1.parseAttachmentUrlList)(pc.attachment_urls));
+                        const itemBodyHtml = (0, emailTemplate_1.formatEmailFragmentHtml)(pc.comment_text);
+                        threadItems.push(`
+            <tr>
+              <td>
+                <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid ${threadBorderColor}; border-radius:8px; overflow:hidden;">
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
                     <tr>
-                      <td width="30" valign="top" style="padding-right:10px;">
-                        <div style="width:28px; height:28px; border-radius:999px; background-color:${itemAvatarBg}; color:#ffffff; font-size:11px; font-weight:700; line-height:28px; text-align:center;">
-                          ${this.getInitials(authorLabel)}
-                        </div>
-                      </td>
-                      <td valign="middle">
-                        <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
-                          ${authorLabel}${roleTag}
-                        </div>
-                        <div style="font-size:11px; color:#64748b; margin-top:1px;">
-                          ${date}
-                        </div>
+                      <td class="dcc-thread-card" style="padding:14px 18px;">
+                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                          <tr>
+                            <td width="28" valign="middle" style="width:28px; vertical-align:middle;">
+                              ${(0, emailTemplate_1.renderAvatarCircle)((0, emailTemplate_1.getInitials)(authorLabel), itemAvatarBg, 28)}
+                            </td>
+                            <td valign="middle" style="padding-left:10px; vertical-align:middle;">
+                              <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
+                                ${(0, emailTemplate_1.escapeEmailHtml)(authorLabel)}${roleTag}
+                              </div>
+                              ${date
+                            ? `<div style="font-size:11px; color:#64748b; line-height:1.3; margin-top:1px;">${(0, emailTemplate_1.escapeEmailHtml)(date)}</div>`
+                            : ""}
+                            </td>
+                          </tr>
+                        </table>
+                        ${itemBodyHtml
+                            ? `<div class="dcc-prose" style="padding-top:10px; font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">${itemBodyHtml}</div>`
+                            : ""}
+                        ${attHtml}
                       </td>
                     </tr>
                   </table>
-                  <div class="zd-indent-sm" style="padding:8px 0 0 38px; font-size:13px; color:#334155; line-height:1.6; word-break:break-word;">
-                    ${(_a = pc.comment_text) !== null && _a !== void 0 ? _a : ""}
-                    ${attHtml}
-                  </div>
-                </td>
-              </tr>`;
-                    })
-                        .join("");
+                </div>
+              </td>
+            </tr>`);
+                    }
                 }
-                const originalRequestHtml = ticket.description
-                    ? `
+                const formattedDescription = (0, emailTemplate_1.formatEmailFragmentHtml)(ticket.description);
+                if (formattedDescription) {
+                    threadItems.push(`
           <tr>
-            <td style="padding:14px 0 6px 14px; border-left:2px solid #e2e8f0;">
-              <table width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                <tr>
-                  <td width="30" valign="top" style="padding-right:10px;">
-                    <div style="width:28px; height:28px; border-radius:999px; background-color:#475569; color:#ffffff; font-size:11px; font-weight:700; line-height:28px; text-align:center;">
-                      ${this.getInitials(requesterDisplay)}
-                    </div>
-                  </td>
-                  <td valign="middle">
-                    <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
-                      ${requesterDisplay}
-                      <span style="display:inline-block; background-color:#f1f5f9; color:#475569; padding:1px 6px; border-radius:999px; font-size:10px; font-weight:600; margin-left:6px;">Original Request</span>
-                    </div>
-                    ${requesterDate
-                        ? `<div style="font-size:11px; color:#64748b; margin-top:1px;">${requesterDate}</div>`
+            <td>
+              <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid #64748b; border-radius:8px; overflow:hidden;">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                  <tr>
+                    <td class="dcc-thread-card" style="padding:14px 18px;">
+                      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                        <tr>
+                          <td width="28" valign="middle" style="width:28px; vertical-align:middle;">
+                            ${(0, emailTemplate_1.renderAvatarCircle)((0, emailTemplate_1.getInitials)(requesterDisplay), "#475569", 28)}
+                          </td>
+                          <td valign="middle" style="padding-left:10px; vertical-align:middle;">
+                            <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
+                              ${(0, emailTemplate_1.escapeEmailHtml)(requesterDisplay)}${(0, emailTemplate_1.renderPillBadge)({
+                        label: "Original Request",
+                        bg: "#f1f5f9",
+                        color: "#475569",
+                        border: "#cbd5e1",
+                    })}
+                            </div>
+                            ${requesterDate
+                        ? `<div style="font-size:11px; color:#64748b; line-height:1.3; margin-top:1px;">${(0, emailTemplate_1.escapeEmailHtml)(requesterDate)}</div>`
                         : ""}
-                  </td>
-                </tr>
-              </table>
-              <div class="zd-indent-sm" style="padding:8px 0 0 38px; font-size:13px; color:#334155; line-height:1.6; word-break:break-word;">
-                ${ticket.description}
+                          </td>
+                        </tr>
+                      </table>
+                      <div class="dcc-prose" style="padding-top:10px; font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
+                        ${formattedDescription}
+                      </div>
+                    </td>
+                  </tr>
+                </table>
               </div>
             </td>
-          </tr>`
+          </tr>`);
+                }
+                const threadSeparatorRow = `
+        <tr>
+          <td height="10" style="height:10px; line-height:10px; font-size:0;">&nbsp;</td>
+        </tr>`;
+                const belowCardHtml = threadItems.length > 0
+                    ? `
+            <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.7px; color:#64748b; padding:0 2px 10px 2px;">
+              Ticket Thread
+            </div>
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+              ${threadItems.join(threadSeparatorRow)}
+            </table>`
                     : "";
-                return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>
-    body { margin:0; padding:0; background-color:#ffffff; width:100% !important; -webkit-text-size-adjust:100%; -ms-text-size-adjust:100%; }
-    img { max-width:100% !important; height:auto !important; }
-    table { border-collapse:collapse; }
-    @media only screen and (max-width: 600px) {
-      .zd-outer-pad { padding: 12px 10px !important; }
-      .zd-indent { padding-left: 0 !important; }
-      .zd-indent-sm { padding-left: 0 !important; }
-      .zd-stack { display:block !important; width:100% !important; text-align:left !important; margin-top:6px !important; }
-    }
-  </style>
-</head>
-<body style="margin:0; padding:0; background-color:#ffffff; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; color:#1e293b;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#ffffff;">
-    <tr>
-      <td class="zd-outer-pad" style="padding:16px 24px;">
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
-          <!-- Subtle Zendesk-style Ticket Context Bar -->
-          <tr>
-            <td style="padding:0 0 12px 0; border-bottom:1px solid #e2e8f0;">
-              <table width="100%" cellpadding="0" cellspacing="0" border="0">
-                <tr>
-                  <td style="vertical-align:middle;">
-                    <span style="font-size:13px; font-weight:700; color:#0f172a;">Ticket #${ticket.ticket_number}</span>
-                    <span style="font-size:13px; color:#64748b; margin-left:6px;">· ${ticket.subject || "Support Ticket"}</span>
-                  </td>
-                  ${statusBadgeHtml
-                    ? `<td class="zd-stack" style="text-align:right; vertical-align:middle;">${statusBadgeHtml}</td>`
+                const bodySectionsHtml = `
+        <tr>
+          <td class="dcc-card-body" style="padding:20px 22px; background-color:${noteBg};">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+              <tr>
+                <td width="38" valign="middle" style="width:38px; vertical-align:middle;">
+                  ${(0, emailTemplate_1.renderAvatarCircle)((0, emailTemplate_1.getInitials)(displayAgentName), accentColor, 38)}
+                </td>
+                <td valign="middle" style="padding-left:12px; vertical-align:middle;">
+                  <div style="font-size:14px; font-weight:700; color:#0f172a; line-height:1.3;">
+                    ${(0, emailTemplate_1.escapeEmailHtml)(displayAgentName)}${rolePill}
+                  </div>
+                  ${currentDate
+                    ? `<div style="font-size:12px; color:#64748b; line-height:1.3; margin-top:2px;">${(0, emailTemplate_1.escapeEmailHtml)(currentDate)}</div>`
                     : ""}
-                </tr>
-              </table>
-            </td>
-          </tr>
-
-          <!-- Latest Reply / Internal Note -->
-          <tr>
-            <td style="padding:18px 0; background-color:${noteBg}; border-bottom:1px solid #e2e8f0; ${isInternalNote ? `border-left:3px solid ${cardAccent}; padding-left:14px;` : ""}">
-              <table width="100%" cellpadding="0" cellspacing="0" border="0">
-                <tr>
-                  <td width="44" valign="top" style="padding-right:12px;">
-                    <div style="width:36px; height:36px; border-radius:999px; background-color:${avatarBg}; color:#ffffff; font-size:13px; font-weight:700; line-height:36px; text-align:center;">
-                      ${this.getInitials(agentName)}
-                    </div>
-                  </td>
-                  <td valign="middle">
-                    <div style="font-size:14px; font-weight:700; color:#0f172a; line-height:1.3;">
-                      ${agentName}${rolePill}
-                    </div>
-                    <div style="font-size:12px; color:#64748b; margin-top:2px;">
-                      ${currentDate}
-                    </div>
-                  </td>
-                </tr>
-              </table>
-
-              <div class="zd-indent" style="padding:12px 0 0 48px; font-size:14px; line-height:1.65; color:#1e293b; word-break:break-word;">
-                ${commentBodyHtml}
-                ${imageHtml || ""}
-                ${signatureHtml || ""}
-              </div>
-            </td>
-          </tr>
-
-          <!-- Zendesk-style Footer -->
-          ${!isInternalNote
-                    ? `
-                <tr>
-                  <td style="padding:12px 0; border-bottom:1px solid #e2e8f0; font-size:12px; color:#64748b; line-height:1.5;">
-                    Simply <strong>reply directly to this email</strong> to add comments or attachments to Ticket #${ticket.ticket_number}.
-                    ${companyFooterHtml || ""}
-                  </td>
-                </tr>`
+                </td>
+              </tr>
+            </table>
+            ${commentBodyHtml
+                    ? `<div class="dcc-prose" style="padding-top:14px; font-size:14px; line-height:1.6; color:#1e293b; word-break:break-word;">${commentBodyHtml}</div>`
                     : ""}
-
-          <!-- Nested Conversation History (Zendesk Thread) -->
-          ${nestedThreadHtml || originalRequestHtml
-                    ? `
-                <tr>
-                  <td style="padding:16px 0 6px 0;">
-                    <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#94a3b8; margin-bottom:10px;">
-                      Ticket Thread
-                    </div>
-                    <table width="100%" cellpadding="0" cellspacing="0" border="0">
-                      ${nestedThreadHtml}
-                      ${originalRequestHtml}
-                    </table>
-                  </td>
-                </tr>`
-                    : ""}
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
+            ${imageHtml || ""}
+            ${signatureHtml || ""}
+          </td>
+        </tr>`;
+                const cardFooterHtml = !isInternalNote
+                    ? `Simply <strong style="color:#334155;">reply directly to this email</strong> to add comments or attachments to Ticket #${(0, emailTemplate_1.escapeEmailHtml)(ticket.ticket_number)}.${companyFooterHtml || ""}`
+                    : "";
+                return (0, emailTemplate_1.renderEmailDocument)({
+                    title: `Ticket #${ticket.ticket_number} - ${ticket.subject || "Support Ticket"}`,
+                    emailType: "ticket-comment",
+                    accentColor,
+                    ticketNumber: ticket.ticket_number,
+                    subject: ticket.subject || "Support Ticket",
+                    headerBadge: showStatus ? (0, emailTemplate_1.getStatusBadgeStyle)(ticket.status) : null,
+                    bodySectionsHtml,
+                    cardFooterHtml,
+                    belowCardHtml,
+                });
             }
             catch (error) {
                 console.error("Error generating ticket conversation HTML:", error);
@@ -767,273 +673,39 @@ class EmailService {
     // Email template for ticket creation
     ticketCreationEmailTemplate(ticket) {
         return __awaiter(this, void 0, void 0, function* () {
-            const ticketDate = new Date(ticket.created_at).toLocaleDateString("en-US", {
-                year: "numeric",
-                month: "long",
-                day: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-                hour12: true,
+            const ticketDate = (0, emailTemplate_1.formatEmailDate)(ticket.created_at) || "";
+            const formattedDescription = (0, emailTemplate_1.formatEmailFragmentHtml)(ticket.description);
+            const descriptionBlock = formattedDescription
+                ? `
+        <div style="margin-top:14px; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
+          <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b; margin-bottom:6px;">
+            Request Details
+          </div>
+          <div class="dcc-prose" style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
+            ${formattedDescription}
+          </div>
+        </div>`
+                : "";
+            const bodySectionsHtml = `
+      <tr>
+        <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff;">
+          <div style="font-size:14px; line-height:1.6; color:#1e293b;">
+            <p style="margin:0 0 10px 0;">Your support ticket <strong>#${(0, emailTemplate_1.escapeEmailHtml)(ticket.ticket_number)}</strong> has been created${ticketDate ? ` on ${(0, emailTemplate_1.escapeEmailHtml)(ticketDate)}` : ""}.</p>
+            <p style="margin:0; color:#475569;">Our support team has received your request and will respond shortly.</p>
+          </div>
+          ${descriptionBlock}
+        </td>
+      </tr>`;
+            return (0, emailTemplate_1.renderEmailDocument)({
+                title: `Support Ticket Created - #${ticket.ticket_number}`,
+                emailType: "ticket-created",
+                accentColor: "#2563eb",
+                ticketNumber: ticket.ticket_number,
+                subject: ticket.subject || "Support Ticket",
+                headerBadge: (0, emailTemplate_1.getStatusBadgeStyle)(ticket.status),
+                bodySectionsHtml,
+                cardFooterHtml: `Simply <strong style="color:#334155;">reply directly to this email</strong> with additional details. Keep <strong style="color:#334155;">[#${(0, emailTemplate_1.escapeEmailHtml)(ticket.ticket_number)}]</strong> in the subject line.`,
             });
-            // Status color mapping
-            const statusColors = {
-                open: "#0066CC",
-                pending: "#FF8C00",
-                resolved: "#28A745",
-                closed: "#6C757D",
-            };
-            const statusColor = statusColors[ticket.status.toLowerCase()] || "#0066CC";
-            return `
-<!DOCTYPE html>
-<html lang="en" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="X-UA-Compatible" content="IE=edge">
-  <meta name="x-apple-disable-message-reformatting">
-  <title>Support Ticket Created - #${ticket.ticket_number}</title>
-  
-  <!--[if mso]>
-  <noscript>
-    <xml>
-      <o:OfficeDocumentSettings>
-        <o:PixelsPerInch>96</o:PixelsPerInch>
-      </o:OfficeDocumentSettings>
-    </xml>
-  </noscript>
-  <![endif]-->
-
-  <style>
-    /* Reset styles for email clients */
-    * { box-sizing: border-box; }
-    body, table, td, p, a, li, blockquote { 
-      -webkit-text-size-adjust: 100%; 
-      -ms-text-size-adjust: 100%; 
-    }
-    table, td { 
-      mso-table-lspace: 0pt; 
-      mso-table-rspace: 0pt; 
-    }
-    img { 
-      -ms-interpolation-mode: bicubic; 
-      border: 0; 
-      display: block; 
-    }
-    .main-container{
-    }
-
-    /* Responsive media queries */
-    @media screen and (max-width: 600px) {
-      /* Container adjustments */
-      .email-container {
-        width: 100% !important;
-        max-width: 100% !important;
-        margin: auto !important;
-      }
-      .main-container{
-        padding: auto !important;
-      }
-      /* Padding adjustments for mobile */
-      .mobile-padding {
-        padding: 20px !important;
-      }
-      
-      .mobile-padding-small {
-        padding: 15px !important;
-      }
-
-      
-      /* Text adjustments */
-      .mobile-text-center {
-        text-align: center !important;
-      }
-      
-      .mobile-font-large {
-        font-size: 24px !important;
-        line-height: 30px !important;
-      }
-      
-      .mobile-font-medium {
-        font-size: 18px !important;
-        line-height: 24px !important;
-      }
-      
-      .mobile-font-small {
-        font-size: 14px !important;
-        line-height: 20px !important;
-      }
-      
-      .mobile-font-tiny {
-        font-size: 12px !important;
-        line-height: 16px !important;
-      }
-      
-      /* Table adjustments */
-      .mobile-stack {
-        display: block !important;
-        width: 100% !important;
-        text-align: center !important;
-      }
-      
-      .mobile-stack td {
-        display: block !important;
-        width: 100% !important;
-        text-align: center !important;
-        padding-bottom: 10px !important;
-      }
-      
-      /* Hide desktop-only elements */
-      .mobile-hide {
-        display: none !important;
-      }
-      
-      /* Full width on mobile */
-      .mobile-full-width {
-        width: 100% !important;
-        max-width: 100% !important;
-      }
-      
-      /* Spacing adjustments */
-      .mobile-spacing {
-        margin-bottom: 15px !important;
-      }
-    }
-
-    /* Dark mode support */
-    @media (prefers-color-scheme: dark) {
-      .dark-bg { background-color: #1a1a1a !important; }
-      .dark-text { color: #ffffff !important; }
-      .dark-border { border-color: #333333 !important; }
-    }
-  </style>
-</head>
-
-<body style="margin: 0; padding: 0; background-color: #F5F5F5; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;">
-  
-  <!-- Outer table for full width background -->
-  <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="background-color: #F5F5F5;">
-    <tr>
-      <td align="center" class="main-container" style="padding: 16px 12px;">
-        
-        <!-- Main email container (full-width responsive) -->
-        <div class="email-container" style="width: 100%; margin: 0; border: 1px solid #e2e8f0; background-color: #FFFFFF; border-radius: 8px; overflow: hidden;">
-          
-          <!-- Header Section -->
-          <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
-            <tr>
-              <td style="background-color: #1e3a8a; padding: 24px 28px; text-align: left;" class="mobile-padding">
-                <h1 class="mobile-font-large" style="color: #FFFFFF; margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.3px;">
-                  Support Ticket Confirmation
-                </h1>
-                <p class="mobile-font-small" style="color: #dbeafe; margin: 6px 0 0 0; font-size: 13px;">
-                  Your request has been received by our support team
-                </p>
-              </td>
-            </tr>
-          </table>
-
-          <!-- Ticket Summary Card -->
-          <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
-            <tr>
-              <td style="padding: 30px; border-bottom: 1px solid #E5E5E5;" class="mobile-padding">
-                <div style="background-color: #F8F9FA; border-radius: 6px; padding: 20px; border-left: 4px solid ${statusColor};" class="mobile-padding-small">
-                  
-                  <!-- Ticket ID and Status Row - Responsive Table -->
-                  <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" class="mobile-stack">
-                    <tr>
-                      <td style="padding-bottom: 12px; vertical-align: top;" class="mobile-spacing">
-                        <span class="mobile-font-tiny" style="color: #666666; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; font-weight: 600; display: block;">Ticket ID</span>
-                        <div class="mobile-font-medium" style="color: #1A1A1A; font-size: 20px; font-weight: 700; margin-top: 4px;">#${ticket.ticket_number}</div>
-                      </td>
-                      <td style="text-align: right; padding-bottom: 12px; vertical-align: top;" class="mobile-text-center">
-                        <span style="display: inline-block; background-color: ${statusColor}; color: #FFFFFF; padding: 6px 14px; border-radius: 4px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap;">
-                          ${ticket.status}
-                        </span>
-                      </td>
-                    </tr>
-                  </table>
-                  
-                  <!-- Subject and Date Section -->
-                  <div style="margin-top: 16px; padding-top: 16px; border-top: 1px solid #E5E5E5;">
-                    <div class="mobile-font-small" style="color: #1A1A1A; font-size: 16px; font-weight: 600; margin-bottom: 8px; word-wrap: break-word; line-height: 1.4;">
-                      ${ticket.subject}
-                    </div>
-                    <div class="mobile-font-tiny" style="color: #666666; font-size: 13px;">
-                      Created on ${ticketDate}
-                    </div>
-                  </div>
-                </div>
-              </td>
-            </tr>
-          </table>
-
-          <!-- Ticket Description Section -->
-         ${ticket.description &&
-                ` <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
-            <tr>
-              <td style="padding: 30px;" class="mobile-padding">
-                <h2 class="mobile-font-small" style="color: #1A1A1A; font-size: 16px; font-weight: 600; margin: 0 0 16px 0; text-transform: uppercase; letter-spacing: 0.5px;">
-                  Request Details
-                </h2>
-                <div style="background-color: #FAFAFA; border: 1px solid #E5E5E5; border-radius: 6px; padding: 20px;" class="mobile-padding-small">
-                  <div class="mobile-font-small" style="color: #333333; font-size: 14px; line-height: 1.7; white-space: pre-wrap; word-wrap: break-word;">
-                    ${ticket.description.replace(/\n/g, "<br>")}
-                  </div>
-                </div>
-              </td>
-            </tr>
-          </table>`}
-
-          <!-- Response Instructions Section -->
-          <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
-            <tr>
-              <td style="padding: 0 30px 30px 30px;" class="mobile-padding">
-                <div style="background-color: #FFF9E6; border-radius: 6px; padding: 20px; border-left: 4px solid #FF8C00;" class="mobile-padding-small">
-                  <h3 class="mobile-font-small" style="color: #CC6F00; font-size: 15px; font-weight: 600; margin: 0 0 12px 0;">
-                    Need to Add More Information?
-                  </h3>
-                  <p class="mobile-font-small" style="color: #333333; font-size: 14px; line-height: 1.6; margin: 0; word-wrap: break-word;">
-                    Simply reply to this email with additional details. Please keep the ticket number <strong>#${ticket.ticket_number}</strong> in the subject line to ensure your message is properly tracked.
-                  </p>
-                </div>
-              </td>
-            </tr>
-          </table>
-
-          <!-- Footer Section -->
-          <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
-            <tr>
-              <td style="background-color: #F8F9FA; padding: 30px; text-align: center; border-top: 1px solid #E5E5E5;" class="mobile-padding">
-                <p class="mobile-font-small" style="color: #666666; font-size: 13px; line-height: 1.6; margin: 0 0 8px 0;">
-                  If you have any questions, please don't hesitate to contact us.
-                </p>
-                <p class="mobile-font-tiny" style="color: #999999; font-size: 12px; margin: 0; line-height: 1.4;">
-                  © ${new Date().getFullYear()} DoubleClick Support Team. All rights reserved.
-                </p>
-              </td>
-            </tr>
-          </table>
-
-        </div>
-        
-        <!-- Mobile disclaimer -->
-        <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="max-width: 600px; width: 100%; margin-top: 20px;" class="mobile-full-width">
-          <tr>
-            <td align="center" style="padding: 0 20px;">
-              <p class="mobile-font-tiny" style="color: #999999; font-size: 11px; line-height: 1.4; margin: 0; text-align: center;">
-                If you're having trouble viewing this email, please ensure images are enabled.<br class="mobile-hide">
-                Add our email to your contacts for better delivery.
-              </p>
-            </td>
-          </tr>
-        </table>
-
-      </td>
-    </tr>
-  </table>
-
-</body>
-</html>`;
         });
     }
     // private async ticketCommentConversation(

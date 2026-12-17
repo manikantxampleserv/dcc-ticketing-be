@@ -1,11 +1,13 @@
 import { uploadBase64Image } from "./uploadBackblaze";
 
 const BASE64_IMG_REGEX =
-  /<img[^>]+src=["']data:(image\/[^;]+);base64,([^"']+)["'][^>]*>/gi;
+  /<img\b[^>]*\bsrc\s*=\s*["']data:(image\/[^;]+);base64,([^"']+)["'][^>]*>/gi;
+const DATA_SRC_ATTR_REGEX =
+  /\bsrc\s*=\s*(["'])data:image\/[^;]+;base64,[^"']+\1/i;
 
 export const replaceBase64ImagesWithUrls = async (
   html: string,
-  ticketNumber: string
+  ticketNumber: string,
 ): Promise<{ html: string; imageUrls: string[] }> => {
   const matches = Array.from(html.matchAll(BASE64_IMG_REGEX));
   if (matches.length === 0) {
@@ -18,10 +20,24 @@ export const replaceBase64ImagesWithUrls = async (
 
   let updatedHtml = html;
   for (let i = 0; i < matches.length; i++) {
-    updatedHtml = updatedHtml.replace(
-      matches[i][0],
-      `<img style="max-width:100%; height:auto;" src="${uploadedUrls[i]}" />`,
+    const originalTag = matches[i][0];
+    let replacementTag = originalTag.replace(
+      DATA_SRC_ATTR_REGEX,
+      `src="${uploadedUrls[i]}"`,
     );
+
+    if (!/\bstyle\s*=/i.test(replacementTag)) {
+      const hasExplicitHeight = /\bheight\s*=/i.test(replacementTag);
+      const defaultStyle = hasExplicitHeight
+        ? "max-width:100%;"
+        : "max-width:100%; height:auto;";
+      replacementTag = replacementTag.replace(
+        /<img\b/i,
+        `<img style="${defaultStyle}"`,
+      );
+    }
+
+    updatedHtml = updatedHtml.replace(originalTag, replacementTag);
   }
 
   return { html: updatedHtml, imageUrls: uploadedUrls };

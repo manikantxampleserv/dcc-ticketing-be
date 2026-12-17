@@ -2,6 +2,7 @@
 import { PrismaClient } from "@prisma/client";
 import nodemailer from "nodemailer";
 import { Server as SocketIOServer } from "socket.io";
+import { escapeEmailHtml, renderEmailDocument } from "../../utils/emailTemplate";
 
 const prisma = new PrismaClient();
 
@@ -163,83 +164,116 @@ class NotificationService {
    * Get email content
    */
   private getEmailContent(type: string, data: any, user: any) {
-    const baseUrl = process.env.APP_URL;
+    const baseUrl = (process.env.APP_URL || "").replace(/\/+$/, "");
+    const recipientName =
+      `${user.first_name || ""} ${user.last_name || ""}`.trim() ||
+      user.username ||
+      "Team";
 
     if (type === "new_ticket" || type === "ticket_assigned") {
+      const isNew = type === "new_ticket";
+      const summaryRows = [
+        ["Ticket", `#${data.ticketNumber || ""}`],
+        ["Subject", data.subject || "Support Ticket"],
+        ...(data.customerName ? [["Customer", data.customerName]] : []),
+        ...(data.priority ? [["Priority", data.priority]] : []),
+      ]
+        .map(
+          ([label, val]) => `
+            <tr>
+              <td style="padding:5px 0; font-size:13px; color:#64748b; width:96px; vertical-align:top;">${escapeEmailHtml(
+                label,
+              )}</td>
+              <td style="padding:5px 0; font-size:13px; color:#0f172a; font-weight:600; vertical-align:top;">${escapeEmailHtml(
+                val,
+              )}</td>
+            </tr>`,
+        )
+        .join("");
+
+      const bodySectionsHtml = `
+        <tr>
+          <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
+            <p style="margin:0 0 10px 0;">Hi ${escapeEmailHtml(recipientName)},</p>
+            <p style="margin:0 0 14px 0;">${
+              isNew
+                ? "A new support ticket has been created."
+                : "A support ticket has been assigned to you."
+            }</p>
+            <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                ${summaryRows}
+              </table>
+            </div>
+            ${
+              baseUrl && data.ticketId
+                ? `<a href="${escapeEmailHtml(
+                    `${baseUrl}/tickets/${data.ticketId}`,
+                  )}" style="display:inline-block; background-color:#2563eb; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket</a>`
+                : ""
+            }
+          </td>
+        </tr>`;
+
       return {
-        subject: `🎫 ${type === "new_ticket" ? "New" : "Assigned"} Ticket #${
-          data.ticketNumber
-        }`,
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            <div style="background: #007bff; color: white; padding: 20px; border-radius: 5px 5px 0 0;">
-              <h2>🎫 ${
-                type === "new_ticket" ? "New Ticket Created" : "Ticket Assigned"
-              }</h2>
-            </div>
-            <div style="padding: 20px; border: 1px solid #ddd; border-top: none;">
-              <p>Hi ${
-                user.first_name
-                  ? user.first_name + user.last_name
-                  : user.username
-              },</p>
-              <p>${
-                type === "new_ticket"
-                  ? "A new ticket has been created"
-                  : "A ticket has been assigned to you"
-              }:</p>
-              <ul>
-                <li><strong>Ticket:</strong> #${data.ticketNumber}</li>
-                <li><strong>Subject:</strong> ${data.subject}</li>
-                <li><strong>Customer:</strong> ${data.customerName}</li>
-                <li><strong>Priority:</strong> ${data.priority}</li>
-              </ul>
-              <a href="${baseUrl}/tickets/${data.ticketId}" 
-                 style="display: inline-block; background: #007bff; color: white; 
-                        padding: 10px 20px; text-decoration: none; border-radius: 5px; margin-top: 10px;">
-                View Ticket
-              </a>
-            </div>
-          </div>
-        `,
+        subject: `${isNew ? "New" : "Assigned"} Ticket #${data.ticketNumber}`,
+        html: renderEmailDocument({
+          title: `${isNew ? "New" : "Assigned"} Ticket #${data.ticketNumber}`,
+          emailType: "ticket-notification",
+          accentColor: "#2563eb",
+          ticketNumber: data.ticketNumber,
+          subject: data.subject || "Support Ticket",
+          headerBadge: {
+            label: isNew ? "NEW TICKET" : "ASSIGNED",
+            bg: "#dbeafe",
+            color: "#1d4ed8",
+            border: "#bfdbfe",
+          },
+          bodySectionsHtml,
+        }),
       };
     }
 
     if (type === "sla_warning") {
-      return {
-        subject: `⚠️ SLA Warning - Ticket #${data.ticketNumber}`,
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            <div style="background: #ff9800; color: white; padding: 20px; border-radius: 5px 5px 0 0;">
-              <h2>⚠️ SLA Warning Alert</h2>
+      const bodySectionsHtml = `
+        <tr>
+          <td class="dcc-card-body" style="padding:20px 22px; background-color:#fffdf5; font-size:14px; line-height:1.6; color:#1e293b;">
+            <p style="margin:0 0 10px 0;">Hi ${escapeEmailHtml(recipientName)},</p>
+            <p style="margin:0 0 12px 0;"><strong>Ticket #${escapeEmailHtml(
+              data.ticketNumber,
+            )}</strong> is approaching its SLA threshold.</p>
+            <div style="margin:0 0 14px 0; padding:12px 14px; background-color:#fef3c7; border:1px solid #fde68a; border-radius:8px; font-size:13px; color:#92400e;">
+              <strong>Action Required:</strong> Please review and respond as soon as possible.
             </div>
-            <div style="padding: 20px; border: 1px solid #ff9800; background: #fff3cd;">
-              <p>Hi ${
-                user.first_name
-                  ? user.first_name + user.last_name
-                  : user.username
-              },</p>
-              <p><strong>Ticket #${
-                data.ticketNumber
-              } is approaching SLA breach!</strong></p>
-              <ul>
-                <li><strong>Subject:</strong> ${data.subject}</li>
+            ${
+              baseUrl && data.ticketId
+                ? `<a href="${escapeEmailHtml(
+                    `${baseUrl}/tickets/${data.ticketId}`,
+                  )}" style="display:inline-block; background-color:#d97706; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket Now</a>`
+                : ""
+            }
+          </td>
+        </tr>`;
 
-              </ul>
-              <p style="color: #d32f2f;"><strong>⚠️ Action Required: Please respond immediately</strong></p>
-              <a href="${baseUrl}/tickets/${data.ticketId}" 
-                 style="display: inline-block; background: #ff9800; color: white; 
-                        padding: 10px 20px; text-decoration: none; border-radius: 5px; margin-top: 10px;">
-                View Ticket Now
-              </a>
-            </div>
-          </div>
-        `,
+      return {
+        subject: `SLA Warning - Ticket #${data.ticketNumber}`,
+        html: renderEmailDocument({
+          title: `SLA Warning - Ticket #${data.ticketNumber}`,
+          emailType: "ticket-sla-warning",
+          accentColor: "#d97706",
+          ticketNumber: data.ticketNumber,
+          subject: data.subject || "Support Ticket",
+          headerBadge: {
+            label: "SLA WARNING",
+            bg: "#fef3c7",
+            color: "#b45309",
+            border: "#fde68a",
+          },
+          bodySectionsHtml,
+        }),
       };
     }
 
-    // <li><strong>SLA Usage:</strong> ${data.percentUsed}%</li>
-    // <li><strong>Time Remaining:</strong> ${data.timeRemaining}</li>
     return { subject: "Notification", html: "<p>New notification</p>" };
   }
 

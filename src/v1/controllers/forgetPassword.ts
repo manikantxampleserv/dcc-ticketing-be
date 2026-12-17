@@ -3,6 +3,7 @@ import { PrismaClient } from "@prisma/client";
 import { generateResetToken, verifyResetToken } from "types/passwordResetToken";
 import { sendSystemEmail } from "types/sendForgetPasswordEmail";
 import bcrypt from "bcryptjs";
+import { escapeEmailHtml, renderEmailDocument } from "../../utils/emailTemplate";
 
 const prisma = new PrismaClient();
 
@@ -55,77 +56,52 @@ export const forgotPassword = async (req: Request, res: Response) => {
     });
 
     /* ---------------- SEND EMAIL ---------------- */
+    const fullName =
+      `${user.first_name || ""} ${user.last_name || ""}`.trim() || "User";
+    const resetHtml = renderEmailDocument({
+      title: "Password Reset Request",
+      emailType: "password-reset",
+      accentColor: "#2563eb",
+      headerTitle: "Password Reset Request",
+      headerSubtitle: "DCC Ticketing System",
+      bodySectionsHtml: `
+        <tr>
+          <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
+            <p style="margin:0 0 10px 0;">Hi ${escapeEmailHtml(fullName)},</p>
+            <p style="margin:0 0 16px 0; color:#475569;">We received a request to reset the password for your Ticketing System account. You can use either option below:</p>
+
+            <div style="margin:0 0 14px 0; padding:14px 16px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
+              <div style="font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.4px; color:#0f172a; margin-bottom:6px;">
+                Option 1 · Reset via Secure Link
+              </div>
+              <p style="margin:0 0 12px 0; font-size:13px; color:#475569;">Click the button below to securely reset your password (valid for 10 minutes):</p>
+              <a href="${escapeEmailHtml(
+                resetUrl,
+              )}" style="display:inline-block; padding:10px 18px; background-color:#2563eb; color:#ffffff; text-decoration:none; border-radius:8px; font-size:13px; font-weight:600;">
+                Reset Password
+              </a>
+            </div>
+
+            <div style="margin:0 0 14px 0; padding:14px 16px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
+              <div style="font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:0.4px; color:#0f172a; margin-bottom:6px;">
+                Option 2 · One-Time Password (OTP)
+              </div>
+              <p style="margin:0 0 10px 0; font-size:13px; color:#475569;">Enter this code on the reset screen (valid for 10 minutes):</p>
+              <div style="display:inline-block; font-size:20px; font-weight:700; letter-spacing:4px; color:#0f172a; background-color:#ffffff; border:1px solid #cbd5e1; padding:8px 16px; border-radius:6px;">
+                ${escapeEmailHtml(otp)}
+              </div>
+            </div>
+
+            <p style="margin:0; font-size:12px; color:#64748b;">If you did not request a password reset, you can safely ignore this email.</p>
+          </td>
+        </tr>`,
+      cardFooterHtml: "DCC Ticketing Support Team · Do not share your reset link or OTP.",
+    });
+
     await sendSystemEmail({
       to: user.email,
       subject: "Password Reset Request – Ticketing System",
-      html: `
-    <div style="font-family: Arial, sans-serif; color: #333; line-height: 1.6;">
-      <p>Dear ${user.first_name} ${user.last_name},</p>
-
-      <p>
-        We received a request to reset the password for your Ticketing System account.
-        You can reset your password using one of the options below.
-      </p>
-
-      <h3>Option 1: Reset via Secure Link</h3>
-      <p>
-        Click the button below to securely reset your password:
-      </p>
-      <p>
-        <a 
-          href="${resetUrl}" 
-          style="
-            display: inline-block;
-            padding: 10px 16px;
-            background-color: #2563eb;
-            color: #ffffff;
-            text-decoration: none;
-            border-radius: 4px;
-            font-weight: 600;
-          "
-        >
-          Reset Password
-        </a>
-      </p>
-
-      <p style="font-size: 13px; color: #666;">
-        This link is valid for 10 minutes and can be used only once.
-      </p>
-
-      <hr style="margin: 24px 0;" />
-
-      <h3>Option 2: Reset using One-Time Password (OTP)</h3>
-      <p>
-        Enter the following OTP to reset your password:
-      </p>
-
-      <p style="
-        font-size: 22px;
-        font-weight: bold;
-        letter-spacing: 3px;
-        background: #f3f4f6;
-        display: inline-block;
-        padding: 10px 16px;
-        border-radius: 4px;
-      ">
-        ${otp}
-      </p>
-
-      <p style="font-size: 13px; color: #666;">
-        This OTP is valid for 10 minutes. Do not share it with anyone.
-      </p>
-
-      <p>
-        If you did not request a password reset, please ignore this email.
-        Your account remains secure.
-      </p>
-
-      <p style="margin-top: 24px;">
-        Regards,<br />
-        <strong>Ticketing System Support Team</strong>
-      </p>
-    </div>
-  `,
+      html: resetHtml,
     });
 
     return res.json({

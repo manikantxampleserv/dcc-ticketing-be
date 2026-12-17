@@ -23,6 +23,7 @@ exports.formatUserSignatureHtml = formatUserSignatureHtml;
 exports.formatCompanyFooterHtml = formatCompanyFooterHtml;
 const prisma_config_1 = __importDefault(require("./prisma.config"));
 const emailImageExtractor_1 = require("../types/emailImageExtractor");
+const emailTemplate_1 = require("./emailTemplate");
 let columnChecked = false;
 let companyColumnChecked = false;
 let companyFooterColumnChecked = false;
@@ -212,17 +213,6 @@ function getUserSignatureById(userId) {
     });
 }
 /**
- * Escapes HTML special characters when rendering plain-text signatures.
- */
-function escapeHtml(value) {
-    return value
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-}
-/**
  * Converts base64 images inside an HTML signature into hosted URLs so email clients render them.
  */
 function processSignatureHtml(signature_1) {
@@ -244,35 +234,27 @@ function processSignatureHtml(signature_1) {
     });
 }
 /**
- * Formats a user's signature into an email-ready HTML block.
+ * Formats a user's signature into an email-ready HTML block with compact spacing.
  */
 function formatUserSignatureHtml(signature) {
-    const raw = (signature || "").trim();
-    if (!raw || raw === "<p><br></p>" || raw === "<p></p>")
+    const contentHtml = (0, emailTemplate_1.formatEmailFragmentHtml)(signature, { compact: true });
+    if (!contentHtml)
         return "";
-    const looksLikeHtml = /<(?:br|p|div|span|strong|b|em|i|u|a|table|tr|td|img|ul|ol|li|h[1-6])\b/i.test(raw);
-    const contentHtml = looksLikeHtml
-        ? raw
-        : escapeHtml(raw).replace(/\r?\n/g, "<br>");
     return `
-    <div style="margin-top: 14px; padding-top: 10px; border-top: 1px solid #d1d5db; font-size: 13px; color: #4b5563; line-height: 1.5;">
+    <div class="dcc-signature" style="margin-top:16px; padding-top:12px; border-top:1px dashed #e2e8f0; font-size:13px; color:#475569; line-height:1.45;">
       ${contentHtml}
     </div>
   `;
 }
 /**
- * Formats a company's footer into an email-ready HTML block.
+ * Formats a company's footer into an email-ready HTML block with compact spacing.
  */
 function formatCompanyFooterHtml(footer) {
-    const raw = (footer || "").trim();
-    if (!raw || raw === "<p><br></p>" || raw === "<p></p>")
+    const contentHtml = (0, emailTemplate_1.formatEmailFragmentHtml)(footer, { compact: true });
+    if (!contentHtml)
         return "";
-    const looksLikeHtml = /<(?:br|p|div|span|strong|b|em|i|u|a|table|tr|td|img|ul|ol|li|h[1-6])\b/i.test(raw);
-    const contentHtml = looksLikeHtml
-        ? raw
-        : escapeHtml(raw).replace(/\r?\n/g, "<br>");
     return `
-    <div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #475569; line-height: 1.55;">
+    <div class="dcc-footer" style="margin-top:8px; padding-top:8px; border-top:1px solid #e2e8f0; font-size:11px; color:#64748b; line-height:1.5;">
       ${contentHtml}
     </div>
   `;

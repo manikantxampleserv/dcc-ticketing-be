@@ -18,6 +18,7 @@ const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const emailWhitelist_1 = require("../utils/emailWhitelist");
 const userSignature_1 = require("../utils/userSignature");
+const emailTemplate_1 = require("../utils/emailTemplate");
 const JWT_SECRET = process.env.JWT_SECRET;
 const BASE_URL = process.env.PUBLIC_BASE_URL ||
     "https://ticketing_app_api.dcctz.com/api/v1";
@@ -53,63 +54,47 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
     ]);
     const companySignatureHtml = (0, userSignature_1.formatUserSignatureHtml)(companySignature);
     const companyFooterHtml = (0, userSignature_1.formatCompanyFooterHtml)(companyFooter);
-    const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>
-    body { margin:0; padding:0; background-color:#ffffff; width:100% !important; -webkit-text-size-adjust:100%; }
-    img { max-width:100% !important; height:auto !important; }
-    @media only screen and (max-width: 600px) {
-      .zd-pad { padding: 14px 12px !important; }
-      .zd-btn { display:block !important; width:100% !important; text-align:center !important; margin-bottom:8px !important; }
-    }
-  </style>
-</head>
-<body style="margin:0; padding:0; background-color:#ffffff; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; color:#1e293b;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#ffffff;">
+    const formattedBody = body && body !== "Resolved" ? (0, emailTemplate_1.formatEmailFragmentHtml)(body) : "";
+    const bodySectionsHtml = `
     <tr>
-      <td class="zd-pad" style="padding:18px 24px;">
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
-          <tr>
-            <td style="padding:0 0 12px 0; border-bottom:1px solid #e2e8f0;">
-              <span style="font-size:14px; font-weight:700; color:#0f172a;">Ticket #${ticketNumber}</span>
-              <span style="display:inline-block; background-color:#dcfce7; color:#15803d; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; margin-left:8px;">RESOLVED</span>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:18px 0; font-size:14px; line-height:1.65; color:#1e293b;">
-              ${body === "Resolved" ? "" : `<div style="margin-bottom:14px;">${body}</div>`}
-              <p style="margin:0 0 10px 0;">Hi ${requesterName || "Customer"},</p>
-              <p style="margin:0 0 10px 0;">Your ticket <strong>#${ticketNumber}</strong> has been resolved.</p>
-              ${body !== "Resolved"
-        ? `<p style="margin:0 0 10px 0; color:#475569;">The solution was generated and reviewed with the help of our AI assistant to speed up the process and give you a quicker response.</p>`
+      <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
+        ${formattedBody
+        ? `<div class="dcc-prose" style="margin:0 0 14px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; font-size:13px; color:#334155;">${formattedBody}</div>`
         : ""}
-              <p style="margin:0 0 16px 0;">Please let us know whether the solution worked for you. Your feedback helps us improve our service.</p>
-              <div style="margin:16px 0;">
-                <a class="zd-btn" href="${yesUrl}" style="display:inline-block; background-color:#16a34a; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600; margin-right:8px;">
-                  ✓ I’m satisfied
-                </a>
-                <a class="zd-btn" href="${noUrl}" style="display:inline-block; background-color:#ef4444; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">
-                  ✕ Not satisfied
-                </a>
-              </div>
-              ${companySignatureHtml}
-            </td>
-          </tr>
+        <p style="margin:0 0 10px 0;">Hi ${(0, emailTemplate_1.escapeEmailHtml)(requesterName || "Customer")},</p>
+        <p style="margin:0 0 10px 0;">Your ticket <strong>#${(0, emailTemplate_1.escapeEmailHtml)(ticketNumber)}</strong> has been resolved.</p>
+        ${body !== "Resolved"
+        ? `<p style="margin:0 0 10px 0; color:#475569;">The solution was generated and reviewed with the help of our AI assistant to give you a quicker response.</p>`
+        : ""}
+        <p style="margin:0 0 16px 0;">Please let us know whether the solution worked for you. Your feedback helps us improve our service.</p>
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
           <tr>
-            <td style="padding:14px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
-              This is a one-click link to record your response.
-              ${companyFooterHtml}
+            <td class="dcc-btn" style="padding:0;">
+              <a class="dcc-btn" href="${yesUrl}" style="display:inline-block; background-color:#16a34a; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600; line-height:1.2; white-space:nowrap;">
+                &#10003; I&#39;m satisfied
+              </a>
+            </td>
+            <td class="dcc-btn-spacer" width="10" style="width:10px; font-size:0; line-height:0;">&nbsp;</td>
+            <td class="dcc-btn" style="padding:0;">
+              <a class="dcc-btn" href="${noUrl}" style="display:inline-block; background-color:#dc2626; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600; line-height:1.2; white-space:nowrap;">
+                &#10005; Not satisfied
+              </a>
             </td>
           </tr>
         </table>
+        ${companySignatureHtml}
       </td>
-    </tr>
-  </table>
-</body>
-</html>`;
+    </tr>`;
+    const html = (0, emailTemplate_1.renderEmailDocument)({
+        title: `Ticket #${ticketNumber} Resolved - Feedback`,
+        emailType: "ticket-satisfaction",
+        accentColor: "#16a34a",
+        ticketNumber,
+        subject: "Quick Feedback on Your Resolved Ticket",
+        headerBadge: (0, emailTemplate_1.getStatusBadgeStyle)("Resolved"),
+        bodySectionsHtml,
+        cardFooterHtml: `This is a one-click link to record your response.${companyFooterHtml}`,
+    });
     const fromAddress = process.env.MAIL_FROM ||
         (process.env.SMTP_USERNAME
             ? `"Doubleclick Consulting Limited" <${process.env.SMTP_USERNAME}>`

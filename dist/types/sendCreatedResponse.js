@@ -18,6 +18,7 @@ const nodemailer_1 = __importDefault(require("nodemailer"));
 const client_1 = require("@prisma/client");
 const emailWhitelist_1 = require("../utils/emailWhitelist");
 const userSignature_1 = require("../utils/userSignature");
+const emailTemplate_1 = require("../utils/emailTemplate");
 const prisma = new client_1.PrismaClient();
 let cachedTransporter = null;
 let cachedTransportKey = null;
@@ -224,82 +225,52 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
             ? fromEmail.split("@")[1]
             : "dcctz.com";
         const confirmationMessageId = `<ticket-${ticketId}-created-${Date.now()}@${domain}>`;
-        const customReplyBlock = autoReplyMessage
-            ? `<p>${autoReplyMessage}</p>`
-            : `<p>Your request has been received and a support ticket has been created.</p>`;
-        const trimmedDescription = (description === null || description === void 0 ? void 0 : description.trim()) || "";
-        const plainDescriptionText = trimmedDescription
-            .replace(/<[^>]*>/g, "")
-            .replace(/&nbsp;/gi, " ")
-            .trim();
-        const hasDescriptionContent = Boolean(plainDescriptionText) || /<(img|table|hr)\b/i.test(trimmedDescription);
-        const formattedDescriptionHtml = hasDescriptionContent
-            ? /<[a-z][\s\S]*>/i.test(trimmedDescription)
-                ? trimmedDescription
-                : trimmedDescription
-                    .replace(/&/g, "&amp;")
-                    .replace(/</g, "&lt;")
-                    .replace(/>/g, "&gt;")
-                    .replace(/\r?\n/g, "<br />")
+        const customReplyHtml = autoReplyMessage
+            ? (0, emailTemplate_1.formatEmailFragmentHtml)(autoReplyMessage)
             : "";
+        const customReplyBlock = customReplyHtml
+            ? `<div class="dcc-prose" style="margin:0 0 10px 0;">${customReplyHtml}</div>`
+            : `<p style="margin:0 0 10px 0;">Your request has been received and a support ticket has been created.</p>`;
+        const formattedDescriptionHtml = (0, emailTemplate_1.formatEmailFragmentHtml)(description);
         const descriptionBlock = formattedDescriptionHtml
             ? `
-        <div style="margin: 16px 0; padding: 12px 16px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 6px;">
-          <p style="margin: 0 0 8px 0; font-size: 13px; font-weight: 600; color: #374151;">Description:</p>
-          <div style="font-size: 14px; color: #374151; line-height: 1.5; word-break: break-word;">
+        <div style="margin:14px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
+          <div style="margin:0 0 6px 0; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b;">
+            Request Summary
+          </div>
+          <div class="dcc-prose" style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
             ${formattedDescriptionHtml}
           </div>
-        </div>
-      `
+        </div>`
             : "";
         const companySignatureHtml = (0, userSignature_1.formatUserSignatureHtml)(companySignature);
         const companyFooterHtml = (0, userSignature_1.formatCompanyFooterHtml)(companyFooter);
-        const htmlContent = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>
-    body { margin:0; padding:0; background-color:#ffffff; width:100% !important; -webkit-text-size-adjust:100%; }
-    img { max-width:100% !important; height:auto !important; }
-    @media only screen and (max-width: 600px) {
-      .zd-pad { padding: 14px 12px !important; }
-    }
-  </style>
-</head>
-<body style="margin:0; padding:0; background-color:#ffffff; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; color:#1e293b;">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#ffffff;">
-    <tr>
-      <td class="zd-pad" style="padding:18px 24px;">
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;">
-          <tr>
-            <td style="padding:0 0 12px 0; border-bottom:1px solid #e2e8f0;">
-              <span style="font-size:14px; font-weight:700; color:#0f172a;">Ticket #${ticketNumber}</span>
-              <span style="font-size:13px; color:#64748b; margin-left:6px;">· ${subject}</span>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:18px 0; font-size:14px; line-height:1.65; color:#1e293b;">
-              <p style="margin:0 0 12px 0;">Hi ${requesterName || "Customer"},</p>
-              ${customReplyBlock}
-              <p style="margin:12px 0;">Your request has been logged as <strong>Ticket #${ticketNumber}</strong>. Our team will review it and respond shortly.</p>
-              ${descriptionBlock}
-              <p style="margin:12px 0 0 0;">Simply <strong>reply directly to this email</strong> to add comments or attachments to this ticket.</p>
-              ${companySignatureHtml}
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:14px 0 4px 0; border-top:1px solid #e2e8f0; font-size:12px; color:#64748b;">
-              Please keep the ticket reference [#${ticketNumber}] in the subject line when replying.
-              ${companyFooterHtml}
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>`;
+        const bodySectionsHtml = `
+      <tr>
+        <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
+          <p style="margin:0 0 10px 0;">Hi ${(0, emailTemplate_1.escapeEmailHtml)(requesterName || "Customer")},</p>
+          ${customReplyBlock}
+          <p style="margin:0 0 10px 0;">Your request has been logged as <strong>Ticket #${(0, emailTemplate_1.escapeEmailHtml)(ticketNumber)}</strong>. Our team will review it and respond shortly.</p>
+          ${descriptionBlock}
+          <p style="margin:0; color:#475569;">Simply <strong style="color:#1e293b;">reply directly to this email</strong> to add comments or attachments to this ticket.</p>
+          ${companySignatureHtml}
+        </td>
+      </tr>`;
+        const htmlContent = (0, emailTemplate_1.renderEmailDocument)({
+            title: `Ticket #${ticketNumber} - ${subject}`,
+            emailType: "ticket-created-reply",
+            accentColor: "#2563eb",
+            ticketNumber,
+            subject,
+            headerBadge: {
+                label: "RECEIVED",
+                bg: "#dbeafe",
+                color: "#1d4ed8",
+                border: "#bfdbfe",
+            },
+            bodySectionsHtml,
+            cardFooterHtml: `Please keep the ticket reference <strong style="color:#334155;">[#${(0, emailTemplate_1.escapeEmailHtml)(ticketNumber)}]</strong> in the subject line when replying.${companyFooterHtml}`,
+        });
         const cleanSub = subject.replace(/^(Re:|RE:)\s*/i, "").trim();
         const threadedSubject = cleanSub.includes(`[#${ticketNumber}]`)
             ? `Re: ${cleanSub}`

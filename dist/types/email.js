@@ -1276,6 +1276,7 @@ class SimpleEmailTicketSystem {
             /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*-{2,}\s*Original Message\s*-{2,}/i,
             /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*_{6,}/i,
             /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*(?:<b>|<strong>)?From:(?:<\/b>|<\/strong>)?\s*[\s\S]{3,160}?(?:<b>|<strong>)?(?:Sent|Date):(?:<\/b>|<\/strong>)?/i,
+            /<table[^>]*data-dcc-email=["']ticket-[^"']+["'][^>]*>/i,
             /<div[^>]*border-left:\s*4px solid #2563eb[^>]*>[\s\S]{0,400}?Ticket\s*#/i,
             /<h2[^>]*>\s*(?:💬\s*)?(?:Latest Comment from|Ticket Created Successfully)/i,
         ];
