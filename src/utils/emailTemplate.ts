@@ -453,7 +453,7 @@ export function renderThreadAttachmentLinks(urls: string[]): string {
 }
 
 /**
- * Wraps ticketing email content in a consistent, responsive, centered 660px card shell.
+ * Wraps ticketing email content in a consistent, responsive, full-width card shell.
  */
 export function renderEmailDocument(options: EmailShellOptions): string {
   const {
@@ -498,7 +498,7 @@ export function renderEmailDocument(options: EmailShellOptions): string {
   const headerRowHtml = hasTicketBar
     ? `
       <tr>
-        <td class="dcc-card-header" style="background-color:#f8fafc; border-bottom:1px solid #e2e8f0; padding:12px 22px;">
+        <td class="dcc-card-header" style="background-color:#f8fafc; border-bottom:1px solid #e2e8f0; padding:14px 24px;">
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
             <tr>
               <td valign="middle" style="vertical-align:middle; line-height:1.45;">
@@ -518,7 +518,7 @@ export function renderEmailDocument(options: EmailShellOptions): string {
   const footerRowHtml = cardFooterHtml
     ? `
       <tr>
-        <td class="dcc-card-footer" style="background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:12px 22px; font-size:12px; color:#64748b; line-height:1.5;">
+        <td class="dcc-card-footer" style="background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:14px 24px; font-size:12px; color:#64748b; line-height:1.5;">
           ${cardFooterHtml}
         </td>
       </tr>`
@@ -573,12 +573,8 @@ export function renderEmailDocument(options: EmailShellOptions): string {
     emailType,
   )}" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#f4f6f9;">
     <tr>
-      <td class="dcc-outer-pad" align="center" style="padding:20px 14px;">
-        <!--[if mso]>
-        <table role="presentation" width="660" cellpadding="0" cellspacing="0" border="0" align="center">
-        <tr><td>
-        <![endif]-->
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; max-width:660px; margin:0 auto;">
+      <td class="dcc-outer-pad" style="padding:16px 20px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; margin:0;">
           <tr>
             <td>
               <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-top:3px solid ${accentColor}; border-radius:10px; overflow:hidden;">
@@ -592,14 +588,10 @@ export function renderEmailDocument(options: EmailShellOptions): string {
           </tr>
           ${
             belowCardHtml
-              ? `<tr><td style="padding-top:16px;">${belowCardHtml}</td></tr>`
+              ? `<tr><td style="padding-top:14px;">${belowCardHtml}</td></tr>`
               : ""
           }
         </table>
-        <!--[if mso]>
-        </td></tr>
-        </table>
-        <![endif]-->
       </td>
     </tr>
   </table>
