@@ -11,6 +11,12 @@ router.get(
 );
 
 router.put(
+  "/notifications/ticket/:ticketId/read",
+  authenticateToken,
+  notificationController.markTicketNotificationsRead
+);
+
+router.put(
   "/notifications/:id/read",
   authenticateToken,
   notificationController.markNotificationRead

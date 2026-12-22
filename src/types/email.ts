@@ -14,6 +14,7 @@ import { BusinessHoursAwareSLAMonitoringService } from "../utils/SLAMonitoringSe
 import notificationService from "../v1/services/notification";
 import { isEmailAllowed } from "../utils/emailWhitelist";
 import { emitTicketCreated, emitTicketUpdated } from "../utils/realtime";
+import { stripQuotedPlainText as stripQuotedReplyPlainText } from "../utils/notificationText";
 import { loadEnv } from "../utils/env";
 import groupNotificationService from "../v1/services/groupNotification.service";
 
@@ -1259,28 +1260,33 @@ class SimpleEmailTicketSystem {
       );
     }
 
-    if (isCustomerEmail && ticket.assigned_agent_id) {
-      postTasks.push(
-        notificationService
-          .notify("new_ticket", [Number(ticket.assigned_agent_id)], {
-            ticketId: ticket.id,
-            ticketNumber: ticket.ticket_number,
-            subject: `Customer reply on #${ticket.ticket_number}: ${ticket.subject}`,
-          })
-          .catch((err) =>
-            console.error("❌ Failed to notify agent of email reply:", err),
-          ),
-      );
-    }
+    const custDisplayName =
+      ticket.customer_name ||
+      `${ticket.customers?.first_name || ""} ${ticket.customers?.last_name || ""}`.trim() ||
+      senderEmail;
+    const senderDisplayName = agentUser
+      ? `${agentUser.first_name || ""} ${agentUser.last_name || ""}`.trim() || senderEmail
+      : senderEmail;
+
+    postTasks.push(
+      notificationService
+        .notifyNewComment({
+          ticket,
+          commentText: safeBodyText || cleanedBody,
+          authorName: isCustomerEmail ? custDisplayName : senderDisplayName,
+          authorUserId: isCustomerEmail ? null : agentUser?.id || null,
+          isCustomerReply: isCustomerEmail,
+          isInternal: false,
+        })
+        .catch((err) =>
+          console.error("❌ Failed to notify recipients of email reply:", err),
+        ),
+    );
 
     await Promise.all(postTasks);
     emitTicketUpdated(ticket, "email_comment");
 
     if (isCustomerEmail) {
-      const custDisplayName =
-        ticket.customer_name ||
-        `${ticket.customers?.first_name || ""} ${ticket.customers?.last_name || ""}`.trim() ||
-        senderEmail;
       void groupNotificationService.notifyGroupByPurpose("customer_reply_received", {
         ticket,
         customerName: custDisplayName,
@@ -1291,9 +1297,6 @@ class SimpleEmailTicketSystem {
         detailsHtml: cleanedBody,
       });
     } else {
-      const senderDisplayName = agentUser
-        ? `${agentUser.first_name || ""} ${agentUser.last_name || ""}`.trim() || senderEmail
-        : senderEmail;
       void groupNotificationService.notifyGroupByPurpose("ticket_comment_added", {
         ticket,
         performedByName: senderDisplayName,
@@ -1721,28 +1724,7 @@ class SimpleEmailTicketSystem {
   }
 
   private stripQuotedPlainText(text: string): string {
-    const normalized = (text || "").replace(/\r\n/g, "\n").trim();
-    if (!normalized) return "";
-
-    const lines = normalized.split("\n");
-    const kept: string[] = [];
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (
-        /^on\s+.+\s+wrote:\s*$/i.test(trimmed) ||
-        /^-{2,}\s*original message\s*-{2,}$/i.test(trimmed) ||
-        /^_{6,}$/.test(trimmed) ||
-        /^from:\s+.+@.+$/i.test(trimmed) ||
-        /^>/.test(trimmed)
-      ) {
-        break;
-      }
-      kept.push(line);
-    }
-
-    const stripped = kept.join("\n").trim();
-    return stripped || normalized;
+    return stripQuotedReplyPlainText(text);
   }
 
   /**
@@ -1762,7 +1744,7 @@ class SimpleEmailTicketSystem {
       /<div[^>]*style=["'][^"']*border-top:\s*solid\s*#(?:e1e1e1|b5c4df)[^"']*["'][^>]*>/i,
       /<blockquote[^>]*type=["']cite["'][^>]*>/i,
       /<blockquote[^>]*class=["'][^"']*gmail_quote[^"']*["'][^>]*>/i,
-      /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2}[\/-]\d{1,2}|[A-Z][a-z]{2,8}\s+\d{1,2})[\s\S]{5,200}?wrote:\s*(?:<\/(?:div|p|span)>|<br\s*\/?>|\n|$)/i,
+      /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|[\s\n])\s*On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2}[\/.-]\d{1,2}|\d{4}[\/.-]\d{1,2}|[A-Z][a-z]{2,8}\.?\s+\d{1,2}|\d{1,2}\s+[A-Z][a-z]{2,8}\.?)\s*[\s\S]{0,260}?wrote:\s*(?:<\/(?:div|p|span)>|<br\s*\/?>|\n|$)/i,
       /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*-{2,}\s*Original Message\s*-{2,}/i,
       /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*_{6,}/i,
       /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*(?:<b>|<strong>)?From:(?:<\/b>|<\/strong>)?\s*[\s\S]{3,160}?(?:<b>|<strong>)?(?:Sent|Date):(?:<\/b>|<\/strong>)?/i,

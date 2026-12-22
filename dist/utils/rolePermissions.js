@@ -14,6 +14,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DEFAULT_STANDARD_SECTIONS = exports.ALL_SECTION_KEYS = exports.APP_SECTIONS = void 0;
 exports.isAdminRoleName = isAdminRoleName;
+exports.isAdminOrHeadSupportRoleName = isAdminOrHeadSupportRoleName;
 exports.isPrivilegedRoleName = isPrivilegedRoleName;
 exports.getDefaultSectionsForRole = getDefaultSectionsForRole;
 exports.getAllRolesWithPermissions = getAllRolesWithPermissions;
@@ -105,6 +106,19 @@ const ROLE_PERMISSION_KEY_PREFIX = "role_permissions_";
 function isAdminRoleName(roleName) {
     const normalized = (roleName || "").trim().toLowerCase();
     return normalized.includes("admin");
+}
+/**
+ * Matches Admin and Head Support / Support Head roles for escalated or unassigned ticket alerts.
+ */
+function isAdminOrHeadSupportRoleName(roleName) {
+    const normalized = (roleName || "").trim().toLowerCase();
+    if (!normalized)
+        return false;
+    return (normalized.includes("admin") ||
+        normalized.includes("head support") ||
+        normalized.includes("support head") ||
+        normalized.includes("head of support") ||
+        normalized === "head");
 }
 /**
  * Roles that have full access like Admin by default (Admin, Support Head, Head, HR).

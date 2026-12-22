@@ -522,7 +522,7 @@ exports.ticketController = {
     // },
     updateTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t;
+            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v;
             try {
                 const id = Number(req.params.id);
                 const reason = req.body.reason || "";
@@ -631,7 +631,7 @@ exports.ticketController = {
                             if (Array.isArray(parsed))
                                 existingUrls = parsed;
                         }
-                        catch (_u) {
+                        catch (_w) {
                             if (typeof existing.attachment_urls === "string" && existing.attachment_urls.trim()) {
                                 existingUrls = [existing.attachment_urls.trim()];
                             }
@@ -877,17 +877,50 @@ exports.ticketController = {
                     });
                 }
                 if (dataToUpdate.assigned_agent_id !== undefined &&
-                    dataToUpdate.assigned_agent_id !== null &&
-                    Number(dataToUpdate.assigned_agent_id) !== Number(existing.assigned_agent_id || 0)) {
+                    Number(dataToUpdate.assigned_agent_id || 0) !== Number(existing.assigned_agent_id || 0)) {
+                    const prevAgentId = Number(existing.assigned_agent_id || 0) || null;
+                    const nextAgentId = dataToUpdate.assigned_agent_id !== null
+                        ? Number(dataToUpdate.assigned_agent_id || 0) || null
+                        : null;
                     const newAgentName = (ticket === null || ticket === void 0 ? void 0 : ticket.agents_user)
                         ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim()
                         : "";
+                    const prevAgentUser = prevAgentId
+                        ? yield prisma.users
+                            .findUnique({
+                            where: { id: prevAgentId },
+                            select: { first_name: true, last_name: true, email: true },
+                        })
+                            .catch(() => null)
+                        : null;
+                    const prevAgentName = prevAgentUser
+                        ? `${prevAgentUser.first_name || ""} ${prevAgentUser.last_name || ""}`.trim() ||
+                            prevAgentUser.email
+                        : "";
+                    const assignActionType = !nextAgentId
+                        ? "unassigned"
+                        : prevAgentId
+                            ? "reassigned"
+                            : "assigned";
                     void groupNotification_service_1.default.notifyGroupByPurpose("ticket_assigned", {
                         ticket,
                         performedByName: updateActorName || undefined,
                         performedByEmail: updateActorEmail,
                         remarks: reason || undefined,
-                        actionSummary: `Ticket #${ticket.ticket_number} was assigned to ${newAgentName || ((_t = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _t === void 0 ? void 0 : _t.email) || "an agent"}.`,
+                        actionSummary: !nextAgentId
+                            ? `Ticket #${ticket.ticket_number} was unassigned${prevAgentName ? ` from ${prevAgentName}` : ""}.`
+                            : `Ticket #${ticket.ticket_number} was ${prevAgentId ? "reassigned" : "assigned"} to ${newAgentName || ((_t = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _t === void 0 ? void 0 : _t.email) || "an agent"}.`,
+                    });
+                    void notification_1.default.notifyTicketAssignment({
+                        ticket,
+                        actionType: assignActionType,
+                        newAgentId: nextAgentId,
+                        newAgentName: newAgentName || ((_u = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _u === void 0 ? void 0 : _u.email) || null,
+                        previousAgentId: prevAgentId,
+                        previousAgentName: prevAgentName || null,
+                        actorName: updateActorName || updateActorEmail || null,
+                        actorUserId: ((_v = req === null || req === void 0 ? void 0 : req.user) === null || _v === void 0 ? void 0 : _v.id) ? Number(req.user.id) : null,
+                        reason: reason || null,
                     });
                 }
             }
@@ -975,7 +1008,7 @@ exports.ticketController = {
     },
     actionsTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f;
+            var _a, _b, _c, _d, _e;
             const ticketId = Number(req.params.id);
             const userId = Number((_a = req.user) === null || _a === void 0 ? void 0 : _a.id);
             const action = req.body.action;
@@ -1102,18 +1135,8 @@ exports.ticketController = {
                         },
                     }),
                 ]);
-                // Notify customer via email
+                // Notify agent via email (in-app + email escalation runs below)
                 if (action === "Allocate") {
-                    yield notification_1.default.notify("new_ticket", [Number(updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.assigned_agent_id)], {
-                        ticketId: updatedTicket.id,
-                        ticketNumber: updatedTicket.ticket_number,
-                        subject: updatedTicket.subject,
-                        priority: updatedTicket.sla_priority.priority || "Medium",
-                        customerName: updatedTicket.customer_name ||
-                            ((_b = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _b === void 0 ? void 0 : _b.first_name) +
-                                " " +
-                                ((_c = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _c === void 0 ? void 0 : _c.last_name),
-                    });
                     yield sendEmailComment_1.default.sendCommentEmailToCustomer(updatedTicket, Object.assign(Object.assign({}, comment), { mailInternal: true }), [agentDetails === null || agentDetails === void 0 ? void 0 : agentDetails.email]);
                 }
                 else {
@@ -1125,11 +1148,24 @@ exports.ticketController = {
                     data: serializeTicket(updatedTicket, true),
                 });
                 (0, realtime_1.emitTicketUpdated)(updatedTicket, "actions_updated");
-                const actionActorName = `${((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.first_name) || ""} ${((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.last_name) || ""}`.trim();
-                const actionActorEmail = ((_f = req === null || req === void 0 ? void 0 : req.user) === null || _f === void 0 ? void 0 : _f.email) || undefined;
+                const actionActorName = `${((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.first_name) || ""} ${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.last_name) || ""}`.trim();
+                const actionActorEmail = ((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.email) || undefined;
                 if (action === "Allocate") {
                     const targetAgentName = agentDetails
                         ? `${agentDetails.first_name || ""} ${agentDetails.last_name || ""}`.trim()
+                        : "";
+                    const prevAgentId = Number(existing.assigned_agent_id || 0) || null;
+                    const prevAgentUser = prevAgentId
+                        ? yield prisma.users
+                            .findUnique({
+                            where: { id: prevAgentId },
+                            select: { first_name: true, last_name: true, email: true },
+                        })
+                            .catch(() => null)
+                        : null;
+                    const prevAgentName = prevAgentUser
+                        ? `${prevAgentUser.first_name || ""} ${prevAgentUser.last_name || ""}`.trim() ||
+                            prevAgentUser.email
                         : "";
                     void groupNotification_service_1.default.notifyGroupByPurpose("ticket_assigned", {
                         ticket: updatedTicket,
@@ -1139,6 +1175,18 @@ exports.ticketController = {
                         performedByEmail: actionActorEmail,
                         remarks: reason || undefined,
                         actionSummary: `Ticket #${updatedTicket.ticket_number} allocated to ${targetAgentName || (agentDetails === null || agentDetails === void 0 ? void 0 : agentDetails.email) || "agent"}.`,
+                    });
+                    void notification_1.default.notifyTicketAssignment({
+                        ticket: updatedTicket,
+                        actionType: prevAgentId && prevAgentId !== Number(updatedTicket.assigned_agent_id || 0) ? "reassigned" : "assigned",
+                        newAgentId: Number(updatedTicket.assigned_agent_id || 0) || null,
+                        newAgentName: targetAgentName || (agentDetails === null || agentDetails === void 0 ? void 0 : agentDetails.email) || null,
+                        previousAgentId: prevAgentId,
+                        previousAgentName: prevAgentName || null,
+                        actorName: actionActorName || actionActorEmail || null,
+                        actorUserId: ((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.id) ? Number(req.user.id) : null,
+                        reason: reason || null,
+                        skipEmails: (agentDetails === null || agentDetails === void 0 ? void 0 : agentDetails.email) ? [agentDetails.email] : [],
                     });
                 }
                 else if (action === "ReOpen") {
@@ -1532,6 +1580,7 @@ exports.ticketController = {
         return __awaiter(this, void 0, void 0, function* () {
             var _a;
             try {
+                res.set("Cache-Control", "no-store, no-cache, must-revalidate");
                 yield (0, customerColumns_1.ensureCustomerExtendedColumns)();
                 const id = Number(req.params.id);
                 const ticket = yield prisma.tickets.findUnique({
@@ -2806,7 +2855,7 @@ exports.ticketController = {
         return __awaiter(this, void 0, void 0, function* () {
             var _a;
             try {
-                const { ticket_id, comment_text, comment_type, is_internal = true, mentioned_users, include_signature, } = req.body;
+                const { ticket_id, comment_text, comment_type, is_internal = true, mentioned_users, include_signature, target_status, } = req.body;
                 // const user_id = null;
                 const user_id = (_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id; // Assuming you have user auth middleware
                 let new_comment_text = comment_text;
@@ -2929,44 +2978,105 @@ exports.ticketController = {
                 }
                 // const attachment_urls = imageUrl ? JSON.stringify([imageUrl]) : null;
                 const attachment_urls = imageUrls.length > 0 ? JSON.stringify(imageUrls) : null;
-                // Create comment
-                const comment = yield prisma.ticket_comments.create({
-                    data: {
-                        ticket_id: Number(ticket_id),
-                        user_id: user_id ? Number(user_id) : undefined,
-                        comment_text: new_comment_text,
-                        comment_type: resolvedCommentType,
-                        is_internal: new_is_internal,
-                        mentioned_users: validatedMentionedUsers.length > 0
-                            ? JSON.stringify(validatedMentionedUsers)
-                            : null,
-                        attachment_urls,
-                    },
-                    include: {
-                        ticket_comment_users: {
-                            select: {
-                                id: true,
-                                first_name: true,
-                                last_name: true,
-                                email: true,
+                const rawTargetStatus = typeof target_status === "string" ? target_status.trim() : "";
+                const isCurrentTicketNew = String(ticket.status || "").trim().toLowerCase() === "new";
+                const hasExplicitOtherStatus = Boolean(rawTargetStatus) &&
+                    rawTargetStatus.toLowerCase() !== "new" &&
+                    rawTargetStatus.toLowerCase() !== "open";
+                const shouldAutoOpenFromNew = isCurrentTicketNew && !hasExplicitOtherStatus;
+                const actorUserId = user_id ? Number(user_id) : undefined;
+                // Create comment (and atomically move New -> Open unless another status was chosen)
+                const [comment, autoOpened, systemComment] = yield prisma.$transaction((tx) => __awaiter(this, void 0, void 0, function* () {
+                    const createdComment = yield tx.ticket_comments.create({
+                        data: {
+                            ticket_id: Number(ticket_id),
+                            user_id: actorUserId,
+                            comment_text: new_comment_text,
+                            comment_type: resolvedCommentType,
+                            is_internal: new_is_internal,
+                            mentioned_users: validatedMentionedUsers.length > 0
+                                ? JSON.stringify(validatedMentionedUsers)
+                                : null,
+                            attachment_urls,
+                        },
+                        include: {
+                            ticket_comment_users: {
+                                select: {
+                                    id: true,
+                                    first_name: true,
+                                    last_name: true,
+                                    email: true,
+                                    avatar: true,
+                                },
                             },
                         },
-                    },
-                });
-                res.success("Comment created successfully", comment, 201);
-                (0, realtime_1.emitTicketUpdated)(ticket, "comment_created");
+                    });
+                    let transitionedToOpen = false;
+                    let createdSystemComment = null;
+                    if (shouldAutoOpenFromNew) {
+                        const updated = yield tx.tickets.updateMany({
+                            where: { id: ticket.id, status: ticket.status },
+                            data: {
+                                status: "Open",
+                                updated_at: new Date(),
+                            },
+                        });
+                        if (updated.count > 0) {
+                            transitionedToOpen = true;
+                            createdSystemComment = yield tx.ticket_comments.create({
+                                data: {
+                                    ticket_id: ticket.id,
+                                    user_id: actorUserId,
+                                    comment_text: `Ticket status changed from "${ticket.status}" to "Open".`,
+                                    comment_type: "System",
+                                    is_internal: true,
+                                },
+                                include: {
+                                    ticket_comment_users: {
+                                        select: {
+                                            id: true,
+                                            first_name: true,
+                                            last_name: true,
+                                            email: true,
+                                            avatar: true,
+                                        },
+                                    },
+                                },
+                            });
+                        }
+                    }
+                    return [
+                        createdComment,
+                        transitionedToOpen,
+                        createdSystemComment,
+                    ];
+                }));
+                const effectiveTicket = autoOpened
+                    ? Object.assign(Object.assign({}, ticket), { status: "Open" }) : ticket;
+                res.success("Comment created successfully", autoOpened
+                    ? Object.assign(Object.assign(Object.assign({}, comment), { ticket_status: "Open" }), (systemComment ? { system_comment: systemComment } : {})) : comment, 201);
+                (0, realtime_1.emitTicketUpdated)(effectiveTicket, autoOpened ? "status_updated" : "comment_created");
                 // ───────────────── BACKGROUND TASKS ─────────────────
                 setImmediate(() => __awaiter(this, void 0, void 0, function* () {
                     var _a, _b, _c, _d, _e, _f, _g;
                     try {
                         // 📧 Email (async)
-                        sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(ticket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: new_is_internal, senderUserId: user_id ? Number(user_id) : (_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id, includeSignature: shouldIncludeSignature }), additionalEmails).catch(console.error);
+                        sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(effectiveTicket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: new_is_internal, senderUserId: user_id ? Number(user_id) : (_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id, includeSignature: shouldIncludeSignature }), additionalEmails).catch(console.error);
                         const commentAuthorName = (comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users)
                             ? `${comment.ticket_comment_users.first_name || ""} ${comment.ticket_comment_users.last_name || ""}`.trim()
                             : `${((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.first_name) || ""} ${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.last_name) || ""}`.trim();
                         const commentAuthorEmail = ((_d = comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users) === null || _d === void 0 ? void 0 : _d.email) || ((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.email) || undefined;
+                        void notification_1.default.notifyNewComment({
+                            ticket: effectiveTicket,
+                            commentText: new_comment_text,
+                            authorName: commentAuthorName || "Agent",
+                            authorUserId: actorUserId || null,
+                            isCustomerReply: false,
+                            isInternal: new_is_internal,
+                            mentionedUserIds: validatedMentionedUsers,
+                        });
                         void groupNotification_service_1.default.notifyGroupByPurpose("ticket_comment_added", {
-                            ticket,
+                            ticket: effectiveTicket,
                             performedByName: commentAuthorName || undefined,
                             performedByEmail: commentAuthorEmail,
                             extraFields: [
@@ -2978,6 +3088,16 @@ exports.ticketController = {
                             actionSummary: `${commentAuthorName || "An agent"} added a ${new_is_internal ? "internal note" : "public reply"} on Ticket #${ticket.ticket_number}.`,
                             detailsHtml: new_comment_text,
                         });
+                        if (autoOpened) {
+                            void groupNotification_service_1.default.notifyGroupByPurpose("ticket_status_changed", {
+                                ticket: effectiveTicket,
+                                status: "Open",
+                                previousStatus: ticket.status,
+                                performedByName: commentAuthorName || undefined,
+                                performedByEmail: commentAuthorEmail,
+                                actionSummary: `Ticket #${ticket.ticket_number} status changed from "${ticket.status}" to "Open".`,
+                            });
+                        }
                         // ⏱ SLA & ticket update (async)
                         // const countComment = await prisma.ticket_comments.count()
                         // After successfully creating the comment and before ticket update

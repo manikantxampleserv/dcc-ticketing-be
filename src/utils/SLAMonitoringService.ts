@@ -235,7 +235,7 @@ export class BusinessHoursAwareSLAMonitoringService {
               ticket_id: ticket.id,
               userId: ticket.agents_user.manager.id,
               title: `SLA Breached for ticket ${ticket.ticket_number} by Agent ${agentName}`,
-              message: `The ${sla.sla_type} SLA for ticket ${ticket.ticket_number} has been breached.\nAssigned Agent: ${agentName}.\nImmediate review and corrective action may be required.`,
+              message: `The ${sla.sla_type} SLA has been breached. Immediate review and corrective action may be required.`,
               type: "sla_warning",
             });
           }

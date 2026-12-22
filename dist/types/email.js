@@ -32,6 +32,7 @@ const SLAMonitoringService_1 = require("../utils/SLAMonitoringService");
 const notification_1 = __importDefault(require("../v1/services/notification"));
 const emailWhitelist_1 = require("../utils/emailWhitelist");
 const realtime_1 = require("../utils/realtime");
+const notificationText_1 = require("../utils/notificationText");
 const env_1 = require("../utils/env");
 const groupNotification_service_1 = __importDefault(require("../v1/services/groupNotification.service"));
 (0, env_1.loadEnv)();
@@ -945,21 +946,25 @@ class SimpleEmailTicketSystem {
                 ticket.status === "Waiting for Customer Response") {
                 postTasks.push(SLAMonitoringService_1.BusinessHoursAwareSLAMonitoringService.resumeTicketSLA(ticket.id));
             }
-            if (isCustomerEmail && ticket.assigned_agent_id) {
-                postTasks.push(notification_1.default
-                    .notify("new_ticket", [Number(ticket.assigned_agent_id)], {
-                    ticketId: ticket.id,
-                    ticketNumber: ticket.ticket_number,
-                    subject: `Customer reply on #${ticket.ticket_number}: ${ticket.subject}`,
-                })
-                    .catch((err) => console.error("❌ Failed to notify agent of email reply:", err)));
-            }
+            const custDisplayName = ticket.customer_name ||
+                `${((_e = ticket.customers) === null || _e === void 0 ? void 0 : _e.first_name) || ""} ${((_f = ticket.customers) === null || _f === void 0 ? void 0 : _f.last_name) || ""}`.trim() ||
+                senderEmail;
+            const senderDisplayName = agentUser
+                ? `${agentUser.first_name || ""} ${agentUser.last_name || ""}`.trim() || senderEmail
+                : senderEmail;
+            postTasks.push(notification_1.default
+                .notifyNewComment({
+                ticket,
+                commentText: safeBodyText || cleanedBody,
+                authorName: isCustomerEmail ? custDisplayName : senderDisplayName,
+                authorUserId: isCustomerEmail ? null : (agentUser === null || agentUser === void 0 ? void 0 : agentUser.id) || null,
+                isCustomerReply: isCustomerEmail,
+                isInternal: false,
+            })
+                .catch((err) => console.error("❌ Failed to notify recipients of email reply:", err)));
             yield Promise.all(postTasks);
             (0, realtime_1.emitTicketUpdated)(ticket, "email_comment");
             if (isCustomerEmail) {
-                const custDisplayName = ticket.customer_name ||
-                    `${((_e = ticket.customers) === null || _e === void 0 ? void 0 : _e.first_name) || ""} ${((_f = ticket.customers) === null || _f === void 0 ? void 0 : _f.last_name) || ""}`.trim() ||
-                    senderEmail;
                 void groupNotification_service_1.default.notifyGroupByPurpose("customer_reply_received", {
                     ticket,
                     customerName: custDisplayName,
@@ -971,9 +976,6 @@ class SimpleEmailTicketSystem {
                 });
             }
             else {
-                const senderDisplayName = agentUser
-                    ? `${agentUser.first_name || ""} ${agentUser.last_name || ""}`.trim() || senderEmail
-                    : senderEmail;
                 void groupNotification_service_1.default.notifyGroupByPurpose("ticket_comment_added", {
                     ticket,
                     performedByName: senderDisplayName,
@@ -1293,24 +1295,7 @@ class SimpleEmailTicketSystem {
         return Boolean(plain) || /<img\s/i.test(htmlOrText || "");
     }
     stripQuotedPlainText(text) {
-        const normalized = (text || "").replace(/\r\n/g, "\n").trim();
-        if (!normalized)
-            return "";
-        const lines = normalized.split("\n");
-        const kept = [];
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (/^on\s+.+\s+wrote:\s*$/i.test(trimmed) ||
-                /^-{2,}\s*original message\s*-{2,}$/i.test(trimmed) ||
-                /^_{6,}$/.test(trimmed) ||
-                /^from:\s+.+@.+$/i.test(trimmed) ||
-                /^>/.test(trimmed)) {
-                break;
-            }
-            kept.push(line);
-        }
-        const stripped = kept.join("\n").trim();
-        return stripped || normalized;
+        return (0, notificationText_1.stripQuotedPlainText)(text);
     }
     /**
      * Removes quoted previous email history from incoming reply emails so comments
@@ -1328,7 +1313,7 @@ class SimpleEmailTicketSystem {
             /<div[^>]*style=["'][^"']*border-top:\s*solid\s*#(?:e1e1e1|b5c4df)[^"']*["'][^>]*>/i,
             /<blockquote[^>]*type=["']cite["'][^>]*>/i,
             /<blockquote[^>]*class=["'][^"']*gmail_quote[^"']*["'][^>]*>/i,
-            /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2}[\/-]\d{1,2}|[A-Z][a-z]{2,8}\s+\d{1,2})[\s\S]{5,200}?wrote:\s*(?:<\/(?:div|p|span)>|<br\s*\/?>|\n|$)/i,
+            /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|[\s\n])\s*On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|\d{1,2}[\/.-]\d{1,2}|\d{4}[\/.-]\d{1,2}|[A-Z][a-z]{2,8}\.?\s+\d{1,2}|\d{1,2}\s+[A-Z][a-z]{2,8}\.?)\s*[\s\S]{0,260}?wrote:\s*(?:<\/(?:div|p|span)>|<br\s*\/?>|\n|$)/i,
             /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*-{2,}\s*Original Message\s*-{2,}/i,
             /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*_{6,}/i,
             /(?:<(?:div|p|span)[^>]*>|<br\s*\/?>|\n)\s*(?:<b>|<strong>)?From:(?:<\/b>|<\/strong>)?\s*[\s\S]{3,160}?(?:<b>|<strong>)?(?:Sent|Date):(?:<\/b>|<\/strong>)?/i,

@@ -1057,18 +1057,54 @@ export const ticketController = {
 
       if (
         dataToUpdate.assigned_agent_id !== undefined &&
-        dataToUpdate.assigned_agent_id !== null &&
-        Number(dataToUpdate.assigned_agent_id) !== Number(existing.assigned_agent_id || 0)
+        Number(dataToUpdate.assigned_agent_id || 0) !== Number(existing.assigned_agent_id || 0)
       ) {
+        const prevAgentId = Number(existing.assigned_agent_id || 0) || null;
+        const nextAgentId =
+          dataToUpdate.assigned_agent_id !== null
+            ? Number(dataToUpdate.assigned_agent_id || 0) || null
+            : null;
         const newAgentName = ticket?.agents_user
           ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim()
           : "";
+        const prevAgentUser = prevAgentId
+          ? await prisma.users
+              .findUnique({
+                where: { id: prevAgentId },
+                select: { first_name: true, last_name: true, email: true },
+              })
+              .catch(() => null)
+          : null;
+        const prevAgentName = prevAgentUser
+          ? `${prevAgentUser.first_name || ""} ${prevAgentUser.last_name || ""}`.trim() ||
+            prevAgentUser.email
+          : "";
+        const assignActionType = !nextAgentId
+          ? "unassigned"
+          : prevAgentId
+            ? "reassigned"
+            : "assigned";
+
         void groupNotificationService.notifyGroupByPurpose("ticket_assigned", {
           ticket,
           performedByName: updateActorName || undefined,
           performedByEmail: updateActorEmail,
           remarks: reason || undefined,
-          actionSummary: `Ticket #${ticket.ticket_number} was assigned to ${newAgentName || ticket?.agents_user?.email || "an agent"}.`,
+          actionSummary: !nextAgentId
+            ? `Ticket #${ticket.ticket_number} was unassigned${prevAgentName ? ` from ${prevAgentName}` : ""}.`
+            : `Ticket #${ticket.ticket_number} was ${prevAgentId ? "reassigned" : "assigned"} to ${newAgentName || ticket?.agents_user?.email || "an agent"}.`,
+        });
+
+        void notificationService.notifyTicketAssignment({
+          ticket,
+          actionType: assignActionType,
+          newAgentId: nextAgentId,
+          newAgentName: newAgentName || ticket?.agents_user?.email || null,
+          previousAgentId: prevAgentId,
+          previousAgentName: prevAgentName || null,
+          actorName: updateActorName || updateActorEmail || null,
+          actorUserId: req?.user?.id ? Number(req.user.id) : null,
+          reason: reason || null,
         });
       }
     } catch (error: any) {
@@ -1314,23 +1350,8 @@ export const ticketController = {
         }),
       ]);
 
-      // Notify customer via email
+      // Notify agent via email (in-app + email escalation runs below)
       if (action === "Allocate") {
-        await notificationService.notify(
-          "new_ticket",
-          [Number(updatedTicket?.assigned_agent_id)],
-          {
-            ticketId: updatedTicket.id,
-            ticketNumber: updatedTicket.ticket_number,
-            subject: updatedTicket.subject,
-            priority: updatedTicket.sla_priority.priority || "Medium",
-            customerName:
-              updatedTicket.customer_name ||
-              updatedTicket?.customers?.first_name +
-                " " +
-                updatedTicket?.customers?.last_name,
-          },
-        );
         await EmailService.sendCommentEmailToCustomer(
           updatedTicket,
           { ...comment, mailInternal: true },
@@ -1358,6 +1379,20 @@ export const ticketController = {
         const targetAgentName = agentDetails
           ? `${agentDetails.first_name || ""} ${agentDetails.last_name || ""}`.trim()
           : "";
+        const prevAgentId = Number(existing.assigned_agent_id || 0) || null;
+        const prevAgentUser = prevAgentId
+          ? await prisma.users
+              .findUnique({
+                where: { id: prevAgentId },
+                select: { first_name: true, last_name: true, email: true },
+              })
+              .catch(() => null)
+          : null;
+        const prevAgentName = prevAgentUser
+          ? `${prevAgentUser.first_name || ""} ${prevAgentUser.last_name || ""}`.trim() ||
+            prevAgentUser.email
+          : "";
+
         void groupNotificationService.notifyGroupByPurpose("ticket_assigned", {
           ticket: updatedTicket,
           assignedAgentName: targetAgentName || undefined,
@@ -1366,6 +1401,19 @@ export const ticketController = {
           performedByEmail: actionActorEmail,
           remarks: reason || undefined,
           actionSummary: `Ticket #${updatedTicket.ticket_number} allocated to ${targetAgentName || agentDetails?.email || "agent"}.`,
+        });
+
+        void notificationService.notifyTicketAssignment({
+          ticket: updatedTicket,
+          actionType: prevAgentId && prevAgentId !== Number(updatedTicket.assigned_agent_id || 0) ? "reassigned" : "assigned",
+          newAgentId: Number(updatedTicket.assigned_agent_id || 0) || null,
+          newAgentName: targetAgentName || agentDetails?.email || null,
+          previousAgentId: prevAgentId,
+          previousAgentName: prevAgentName || null,
+          actorName: actionActorName || actionActorEmail || null,
+          actorUserId: req?.user?.id ? Number(req.user.id) : null,
+          reason: reason || null,
+          skipEmails: agentDetails?.email ? [agentDetails.email] : [],
         });
       } else if (action === "ReOpen") {
         void groupNotificationService.notifyGroupByPurpose("ticket_reopened", {
@@ -3478,6 +3526,15 @@ export const ticketController = {
             : `${req?.user?.first_name || ""} ${req?.user?.last_name || ""}`.trim();
           const commentAuthorEmail =
             comment?.ticket_comment_users?.email || req?.user?.email || undefined;
+          void notificationService.notifyNewComment({
+            ticket: effectiveTicket,
+            commentText: new_comment_text,
+            authorName: commentAuthorName || "Agent",
+            authorUserId: actorUserId || null,
+            isCustomerReply: false,
+            isInternal: new_is_internal,
+            mentionedUserIds: validatedMentionedUsers,
+          });
           void groupNotificationService.notifyGroupByPurpose("ticket_comment_added", {
             ticket: effectiveTicket,
             performedByName: commentAuthorName || undefined,

@@ -13,10 +13,14 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 // services/notificationService.ts
-const client_1 = require("@prisma/client");
 const nodemailer_1 = __importDefault(require("nodemailer"));
+const prisma_config_1 = __importDefault(require("../../utils/prisma.config"));
 const emailTemplate_1 = require("../../utils/emailTemplate");
-const prisma = new client_1.PrismaClient();
+const rolePermissions_1 = require("../../utils/rolePermissions");
+const groupNotification_service_1 = require("./groupNotification.service");
+const sendEmailComment_1 = __importDefault(require("../../types/sendEmailComment"));
+const emailWhitelist_1 = require("../../utils/emailWhitelist");
+const notificationText_1 = require("../../utils/notificationText");
 // Email configuration
 const transporter = nodemailer_1.default.createTransport({
     host: process.env.SMTP_HOST,
@@ -38,45 +42,374 @@ class NotificationService {
      */
     notify(type, userIds, data) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             try {
+                const uniqueIds = Array.from(new Set((userIds || []).map((id) => Number(id)).filter((id) => id > 0)));
+                if (uniqueIds.length === 0)
+                    return;
                 // Get users with notification settings
-                const users = yield prisma.users.findMany({
-                    where: { id: { in: userIds } },
+                const users = yield prisma_config_1.default.users.findMany({
+                    where: { id: { in: uniqueIds } },
                     include: { user_notification_setting: true },
                 });
-                // Filter users who want this notification
-                const eligibleUsers = users.filter((user) => __awaiter(this, void 0, void 0, function* () {
-                    var _a;
+                for (const user of users) {
                     const settings = (_a = user.user_notification_setting) === null || _a === void 0 ? void 0 : _a[0];
-                    if (type === "new_ticket" && (settings === null || settings === void 0 ? void 0 : settings.new_ticket_alerts)) {
-                        yield this.createNotification(user.id, type, data);
-                    }
-                    if (type === "sla_warning" && (settings === null || settings === void 0 ? void 0 : settings.sla_warnings)) {
-                        yield this.createNotification(user.id, type, data);
-                    }
-                    // if (settings?.email_notifications) {
-                    //    await EmailService.sendCommentEmailToCustomer(
-                    //   updatedTicket,
-                    //   comment,
-                    //   []
-                    // );
-                    //   // this.sendEmail(user, type, data);
-                    // }
-                    return true;
-                }));
-                console.log("eligibleUsers", users);
-                // Create and send notifications
-                // for (const user of eligibleUsers) {
-                //   // Send via Socket.IO
-                //   // this.sendSocketNotification(user.id, notification);
-                //   // Send email
-                //   if (user.user_notification_setting?.[0]?.email_notifications) {
-                //     this.sendEmail(user, type, data);
-                //   }
-                // }
+                    const shouldNotify = type === "new_ticket"
+                        ? (settings === null || settings === void 0 ? void 0 : settings.new_ticket_alerts) !== false
+                        : type === "sla_warning"
+                            ? (settings === null || settings === void 0 ? void 0 : settings.sla_warnings) !== false
+                            : true;
+                    if (!shouldNotify)
+                        continue;
+                    const created = yield this.createNotification(user.id, type, data);
+                    this.sendSocketNotification(user.id, created, data === null || data === void 0 ? void 0 : data.ticketNumber);
+                }
             }
             catch (error) {
                 console.error("❌ Notification error:", error);
+            }
+        });
+    }
+    /**
+     * Resolves active recipients: always includes Admin, Head Support / Support Head,
+     * active Group By members for `groupPurpose`, and any `extraUserIds` (excluding `excludeUserId`).
+     */
+    resolveEscalatedRecipients(params) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b;
+            const recipientSet = new Set();
+            const groupMemberEmails = new Set();
+            // Always include active Admin & Head Support / Support Head users
+            const allActiveUsers = yield prisma_config_1.default.users.findMany({
+                where: { OR: [{ is_active: true }, { is_active: null }] },
+                select: {
+                    id: true,
+                    email: true,
+                    user_role: { select: { name: true } },
+                },
+            });
+            for (const u of allActiveUsers) {
+                if ((0, rolePermissions_1.isAdminOrHeadSupportRoleName)((_a = u.user_role) === null || _a === void 0 ? void 0 : _a.name)) {
+                    recipientSet.add(u.id);
+                }
+            }
+            // Always include active Group By members for this event purpose
+            yield (0, groupNotification_service_1.ensureNotificationGroupTables)();
+            const group = yield prisma_config_1.default.notification_groups
+                .findFirst({
+                where: { purpose: params.groupPurpose, is_active: true },
+                include: {
+                    members: {
+                        include: {
+                            user: { select: { id: true, email: true, is_active: true } },
+                        },
+                    },
+                },
+            })
+                .catch(() => null);
+            if ((_b = group === null || group === void 0 ? void 0 : group.members) === null || _b === void 0 ? void 0 : _b.length) {
+                for (const member of group.members) {
+                    if (member.user && member.user.is_active !== false) {
+                        recipientSet.add(member.user.id);
+                        if (member.user.email) {
+                            groupMemberEmails.add(member.user.email.trim().toLowerCase());
+                        }
+                    }
+                }
+            }
+            // Add extra explicit users (assigned agent, previous agent, @mentioned users)
+            for (const rawId of params.extraUserIds || []) {
+                const uid = Number(rawId || 0);
+                if (Number.isFinite(uid) && uid > 0) {
+                    recipientSet.add(uid);
+                }
+            }
+            // Exclude the actor/author to prevent self-notification
+            const excludedId = Number(params.excludeUserId || 0);
+            if (excludedId > 0) {
+                recipientSet.delete(excludedId);
+            }
+            const activeMap = new Map();
+            for (const u of allActiveUsers) {
+                activeMap.set(u.id, { id: u.id, email: u.email || null });
+            }
+            const recipients = [];
+            for (const id of recipientSet) {
+                const user = activeMap.get(id);
+                if (user) {
+                    recipients.push(user);
+                }
+            }
+            return { recipients, groupMemberEmails };
+        });
+    }
+    /**
+     * Sends an in-app + real-time Socket.IO notification AND email when a new comment/reply is added.
+     * Always includes Admin, Head Support, active Group By members, assigned agent (if any), and @mentioned users.
+     */
+    notifyNewComment(params) {
+        return __awaiter(this, void 0, void 0, function* () {
+            try {
+                const { ticket, commentText, authorName, authorUserId, isCustomerReply, isInternal = false, mentionedUserIds = [], } = params;
+                const ticketId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.id) || 0);
+                if (!ticketId)
+                    return;
+                const groupPurpose = isCustomerReply
+                    ? "customer_reply_received"
+                    : "ticket_comment_added";
+                const assignedAgentId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.assigned_agent_id) || 0);
+                const { recipients, groupMemberEmails } = yield this.resolveEscalatedRecipients({
+                    groupPurpose,
+                    extraUserIds: [assignedAgentId > 0 ? assignedAgentId : null, ...mentionedUserIds],
+                    excludeUserId: authorUserId,
+                });
+                if (recipients.length === 0)
+                    return;
+                const ticketNumber = (ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number) || ticketId;
+                const safeAuthor = (authorName || "").trim() || (isCustomerReply ? "Customer" : "Agent");
+                const title = isCustomerReply
+                    ? `${safeAuthor} replied on #${ticketNumber}`
+                    : isInternal
+                        ? `${safeAuthor} added an internal note on #${ticketNumber}`
+                        : `${safeAuthor} commented on #${ticketNumber}`;
+                const preview = (0, notificationText_1.stripHtmlForPreview)(commentText);
+                const message = preview || (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Open the ticket to view the new comment.";
+                yield Promise.all(recipients.map((recipient) => __awaiter(this, void 0, void 0, function* () {
+                    const created = yield prisma_config_1.default.notifications.create({
+                        data: {
+                            user_id: recipient.id,
+                            type: "new_comment",
+                            title,
+                            message,
+                            ticket_id: ticketId,
+                            read: false,
+                            sent_via: "in_app",
+                        },
+                    });
+                    this.sendSocketNotification(recipient.id, created, ticketNumber);
+                })));
+                // Email Admin, Head Support, assigned agent, and @mentioned users (skip those already emailed via Group By)
+                const directEmails = (0, emailWhitelist_1.normalizeUniqueEmails)(recipients
+                    .map((r) => r.email)
+                    .filter((email) => Boolean(email) && !groupMemberEmails.has(email.trim().toLowerCase())));
+                if (directEmails.length > 0) {
+                    const baseUrl = (process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
+                    const viewTicketUrl = baseUrl ? `${baseUrl}/tickets/${ticketId}` : "";
+                    const accentColor = isCustomerReply ? "#0284c7" : "#0d9488";
+                    const badgeLabel = isCustomerReply
+                        ? "CUSTOMER REPLY"
+                        : isInternal
+                            ? "INTERNAL NOTE"
+                            : "NEW COMMENT";
+                    const badgeBg = isCustomerReply ? "#e0f2fe" : isInternal ? "#fef3c7" : "#ccfbf1";
+                    const badgeColor = isCustomerReply ? "#0369a1" : isInternal ? "#b45309" : "#0f766e";
+                    const badgeBorder = isCustomerReply ? "#bae6fd" : isInternal ? "#fde68a" : "#99f6e4";
+                    const assignmentLabel = assignedAgentId > 0 ? "Assigned" : "Unassigned";
+                    const formattedDetails = (0, emailTemplate_1.formatEmailFragmentHtml)(commentText || "");
+                    const summaryRows = [
+                        ["Ticket", `#${ticketNumber}`],
+                        ["Subject", (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"],
+                        ["From", safeAuthor],
+                        ["Assignment", assignmentLabel],
+                        ...((ticket === null || ticket === void 0 ? void 0 : ticket.status) ? [["Status", String(ticket.status)]] : []),
+                        ["Time", (0, emailTemplate_1.formatEmailDate)(new Date()) || new Date().toISOString()],
+                    ];
+                    const summaryHtml = summaryRows
+                        .map(([label, val]) => `
+              <tr>
+                <td style="padding:5px 0; font-size:13px; color:#64748b; width:110px; vertical-align:top;">${(0, emailTemplate_1.escapeEmailHtml)(label)}</td>
+                <td style="padding:5px 0; font-size:13px; color:#0f172a; font-weight:600; vertical-align:top; word-break:break-word;">${(0, emailTemplate_1.escapeEmailHtml)(val)}</td>
+              </tr>`)
+                        .join("");
+                    const html = (0, emailTemplate_1.renderEmailDocument)({
+                        title: `${title} - ${(ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"}`,
+                        emailType: "ticket-new-comment",
+                        accentColor,
+                        ticketNumber: String(ticketNumber),
+                        subject: (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket",
+                        headerBadge: {
+                            label: badgeLabel,
+                            bg: badgeBg,
+                            color: badgeColor,
+                            border: badgeBorder,
+                        },
+                        bodySectionsHtml: `
+            <tr>
+              <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
+                <p style="margin:0 0 14px 0; font-size:14px; color:#0f172a;">${(0, emailTemplate_1.escapeEmailHtml)(title)}.</p>
+                <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                    ${summaryHtml}
+                  </table>
+                </div>
+                ${formattedDetails
+                            ? `<div style="margin:0 0 16px 0; padding:12px 14px; background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid ${accentColor}; border-radius:8px;">
+                        <div style="margin:0 0 6px 0; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b;">Message</div>
+                        <div class="dcc-prose" style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">${formattedDetails}</div>
+                      </div>`
+                            : ""}
+                ${viewTicketUrl
+                            ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(viewTicketUrl)}" style="display:inline-block; background-color:${accentColor}; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket</a>`
+                            : ""}
+              </td>
+            </tr>`,
+                        cardFooterHtml: "You received this email as an assigned agent, mentioned user, Admin, or Head Support member.",
+                    });
+                    yield sendEmailComment_1.default.sendDirectEmail({
+                        to: directEmails,
+                        subject: `[${badgeLabel}] Ticket #${ticketNumber}: ${(ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"}`,
+                        html,
+                        headers: {
+                            "X-Notification-Type": "new_comment",
+                            "X-Ticket-ID": String(ticketNumber),
+                        },
+                    });
+                }
+            }
+            catch (error) {
+                console.error("❌ Failed to send new comment notifications:", error);
+            }
+        });
+    }
+    /**
+     * Sends an in-app + real-time Socket.IO notification AND email when a ticket is
+     * assigned, reassigned, or unassigned. Always includes Admin, Head Support, and Group By members.
+     */
+    notifyTicketAssignment(params) {
+        return __awaiter(this, void 0, void 0, function* () {
+            try {
+                const { ticket, actionType, newAgentId, newAgentName, previousAgentId, previousAgentName, actorName, actorUserId, reason, skipEmails = [], } = params;
+                const ticketId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.id) || 0);
+                if (!ticketId)
+                    return;
+                const { recipients, groupMemberEmails } = yield this.resolveEscalatedRecipients({
+                    groupPurpose: "ticket_assigned",
+                    extraUserIds: [newAgentId, previousAgentId],
+                    excludeUserId: actorUserId,
+                });
+                if (recipients.length === 0)
+                    return;
+                const ticketNumber = (ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number) || ticketId;
+                const safeActor = (actorName || "").trim() || "System";
+                const safeNewAgent = (newAgentName || "").trim() || "an agent";
+                const safePrevAgent = (previousAgentName || "").trim() || "previous agent";
+                const title = actionType === "unassigned"
+                    ? `Ticket #${ticketNumber} unassigned`
+                    : actionType === "reassigned"
+                        ? `Ticket #${ticketNumber} reassigned to ${safeNewAgent}`
+                        : `Ticket #${ticketNumber} assigned to ${safeNewAgent}`;
+                const messageParts = [];
+                if (actionType === "unassigned") {
+                    messageParts.push(`By ${safeActor} (was ${safePrevAgent}): "${(ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"}"`);
+                }
+                else if (actionType === "reassigned") {
+                    messageParts.push(`From ${safePrevAgent} by ${safeActor}: "${(ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"}"`);
+                }
+                else {
+                    messageParts.push(`By ${safeActor}: "${(ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"}"`);
+                }
+                if (reason && reason.trim()) {
+                    messageParts.push(`Reason: ${reason.trim()}`);
+                }
+                const message = messageParts.join(" — ");
+                yield Promise.all(recipients.map((recipient) => __awaiter(this, void 0, void 0, function* () {
+                    const created = yield prisma_config_1.default.notifications.create({
+                        data: {
+                            user_id: recipient.id,
+                            type: "ticket_assigned",
+                            title,
+                            message,
+                            ticket_id: ticketId,
+                            read: false,
+                            sent_via: "in_app",
+                        },
+                    });
+                    this.sendSocketNotification(recipient.id, created, ticketNumber);
+                })));
+                const skipSet = new Set([
+                    ...groupMemberEmails,
+                    ...skipEmails.map((e) => e.trim().toLowerCase()).filter(Boolean),
+                ]);
+                const directEmails = (0, emailWhitelist_1.normalizeUniqueEmails)(recipients
+                    .map((r) => r.email)
+                    .filter((email) => Boolean(email) && !skipSet.has(email.trim().toLowerCase())));
+                if (directEmails.length > 0) {
+                    const baseUrl = (process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
+                    const viewTicketUrl = baseUrl ? `${baseUrl}/tickets/${ticketId}` : "";
+                    const isUnassigned = actionType === "unassigned";
+                    const accentColor = isUnassigned ? "#d97706" : "#4f46e5";
+                    const badgeLabel = isUnassigned
+                        ? "UNASSIGNED"
+                        : actionType === "reassigned"
+                            ? "REASSIGNED"
+                            : "ASSIGNED";
+                    const badgeBg = isUnassigned ? "#fef3c7" : "#e0e7ff";
+                    const badgeColor = isUnassigned ? "#b45309" : "#4338ca";
+                    const badgeBorder = isUnassigned ? "#fde68a" : "#c7d2fe";
+                    const summaryRows = [
+                        ["Ticket", `#${ticketNumber}`],
+                        ["Subject", (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"],
+                        [
+                            "Assigned To",
+                            isUnassigned ? "Unassigned" : safeNewAgent,
+                        ],
+                        ...(previousAgentName && actionType !== "assigned"
+                            ? [["Previous Agent", safePrevAgent]]
+                            : []),
+                        ["Action By", safeActor],
+                        ...(reason && reason.trim()
+                            ? [["Reason", reason.trim()]]
+                            : []),
+                        ["Time", (0, emailTemplate_1.formatEmailDate)(new Date()) || new Date().toISOString()],
+                    ];
+                    const summaryHtml = summaryRows
+                        .map(([label, val]) => `
+              <tr>
+                <td style="padding:5px 0; font-size:13px; color:#64748b; width:116px; vertical-align:top;">${(0, emailTemplate_1.escapeEmailHtml)(label)}</td>
+                <td style="padding:5px 0; font-size:13px; color:#0f172a; font-weight:600; vertical-align:top; word-break:break-word;">${(0, emailTemplate_1.escapeEmailHtml)(val)}</td>
+              </tr>`)
+                        .join("");
+                    const html = (0, emailTemplate_1.renderEmailDocument)({
+                        title: `[${badgeLabel}] Ticket #${ticketNumber}`,
+                        emailType: "ticket-assignment",
+                        accentColor,
+                        ticketNumber: String(ticketNumber),
+                        subject: (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket",
+                        headerBadge: {
+                            label: badgeLabel,
+                            bg: badgeBg,
+                            color: badgeColor,
+                            border: badgeBorder,
+                        },
+                        bodySectionsHtml: `
+            <tr>
+              <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
+                <p style="margin:0 0 14px 0; font-size:14px; color:#0f172a;">${(0, emailTemplate_1.escapeEmailHtml)(message)}</p>
+                <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
+                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                    ${summaryHtml}
+                  </table>
+                </div>
+                ${viewTicketUrl
+                            ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(viewTicketUrl)}" style="display:inline-block; background-color:${accentColor}; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket</a>`
+                            : ""}
+              </td>
+            </tr>`,
+                        cardFooterHtml: "You received this email as an Admin, Head Support member, or related agent for this ticket.",
+                    });
+                    yield sendEmailComment_1.default.sendDirectEmail({
+                        to: directEmails,
+                        subject: `[${badgeLabel}] Ticket #${ticketNumber}: ${(ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"}`,
+                        html,
+                        headers: {
+                            "X-Notification-Type": "ticket_assigned",
+                            "X-Ticket-ID": String(ticketNumber),
+                        },
+                    });
+                }
+            }
+            catch (error) {
+                console.error("❌ Failed to send ticket assignment notifications:", error);
             }
         });
     }
@@ -86,7 +419,7 @@ class NotificationService {
     createNotification(userId, type, data) {
         return __awaiter(this, void 0, void 0, function* () {
             const content = this.getContent(type, data);
-            return yield prisma.notifications.create({
+            return yield prisma_config_1.default.notifications.create({
                 data: {
                     user_id: userId,
                     type,
@@ -102,23 +435,13 @@ class NotificationService {
     /**
      * Send via Socket.IO
      */
-    // private sendSocketNotification(userId: number, notification: any) {
-    //   if (!this.io) return;
-    //   this.io.to(`user_${userId}`).emit("notification", {
-    //     id: notification.id,
-    //     type: notification.type,
-    //     title: notification.title,
-    //     message: notification.message,
-    //     ticket_id: notification.ticket_id,
-    //     created_at: notification.created_at,
-    //   });
-    //   const room_clients = this.io.sockets.adapter.rooms.get(`user_${userId}`);
-    //   console.log(
-    //     `👥 Clients in room user_${userId}:`,
-    //     room_clients ? room_clients.size : 0
-    //   );
-    //   console.log(`📱 Socket notification sent to user ${userId}`);
-    // }
+    sendSocketNotification(userId, notification, ticketNumber) {
+        if (!this.io)
+            return;
+        this.io.to(`user_${userId}`).emit("notification", Object.assign(Object.assign({ id: notification.id, user_id: notification.user_id, type: notification.type, title: notification.title, message: notification.message, ticket_id: notification.ticket_id }, (ticketNumber !== undefined && ticketNumber !== null
+            ? { ticket_number: ticketNumber }
+            : {})), { read: Boolean(notification.read), sent_via: notification.sent_via || "in_app", created_at: notification.created_at }));
+    }
     /**
      * Send email
      */
@@ -153,8 +476,12 @@ class NotificationService {
                 message: `Ticket "${data.subject}" has been assigned to you`,
             },
             sla_warning: {
-                title: `⚠️ SLA Warning - #${data.ticketNumber}`,
+                title: `SLA Warning - #${data.ticketNumber}`,
                 message: `Ticket at ${data.percentUsed}% SLA. ${data.timeRemaining} remaining`,
+            },
+            new_comment: {
+                title: data.title || `New comment on #${data.ticketNumber}`,
+                message: data.message || data.subject || "Open the ticket to view the comment.",
             },
         };
         return (templates[type] || {
@@ -253,17 +580,106 @@ class NotificationService {
         }
         return { subject: "Notification", html: "<p>New notification</p>" };
     }
-    markAsRead(notificationId) {
+    emitNotificationsRead(userId, payload) {
+        if (!this.io || !userId)
+            return;
+        this.io.to(`user_${userId}`).emit("notifications:read", payload);
+    }
+    markAsRead(notificationId_1, userId_1) {
+        return __awaiter(this, arguments, void 0, function* (notificationId, userId, markTicket = false) {
+            const existing = yield prisma_config_1.default.notifications.findFirst({
+                where: userId
+                    ? { id: notificationId, user_id: userId }
+                    : { id: notificationId },
+                select: { id: true, user_id: true, ticket_id: true, read: true },
+            });
+            if (!existing) {
+                const unreadCount = userId ? yield this.getUnreadCount(userId) : 0;
+                return { found: false, ticketId: null, updatedCount: 0, unreadCount };
+            }
+            const targetUserId = existing.user_id;
+            let updatedCount = 0;
+            if (markTicket && existing.ticket_id) {
+                const result = yield prisma_config_1.default.notifications.updateMany({
+                    where: {
+                        user_id: targetUserId,
+                        ticket_id: existing.ticket_id,
+                        read: false,
+                    },
+                    data: { read: true },
+                });
+                updatedCount = result.count;
+            }
+            else if (!existing.read) {
+                const result = yield prisma_config_1.default.notifications.updateMany({
+                    where: { id: existing.id, user_id: targetUserId, read: false },
+                    data: { read: true },
+                });
+                updatedCount = result.count;
+            }
+            const unreadCount = yield this.getUnreadCount(targetUserId);
+            if (updatedCount > 0) {
+                this.emitNotificationsRead(targetUserId, {
+                    scope: markTicket && existing.ticket_id ? "ticket" : "single",
+                    notificationIds: [existing.id],
+                    ticketId: existing.ticket_id,
+                    updatedCount,
+                    unreadCount,
+                });
+            }
+            return {
+                found: true,
+                ticketId: existing.ticket_id,
+                updatedCount,
+                unreadCount,
+            };
+        });
+    }
+    markTicketAsRead(userId, ticketId) {
         return __awaiter(this, void 0, void 0, function* () {
-            yield prisma.notifications.update({
-                where: { id: notificationId },
+            const result = yield prisma_config_1.default.notifications.updateMany({
+                where: {
+                    user_id: userId,
+                    ticket_id: ticketId,
+                    read: false,
+                },
                 data: { read: true },
             });
+            const unreadCount = yield this.getUnreadCount(userId);
+            if (result.count > 0) {
+                this.emitNotificationsRead(userId, {
+                    scope: "ticket",
+                    ticketId,
+                    updatedCount: result.count,
+                    unreadCount,
+                });
+            }
+            return {
+                ticketId,
+                updatedCount: result.count,
+                unreadCount,
+            };
+        });
+    }
+    markAllAsRead(userId) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const result = yield prisma_config_1.default.notifications.updateMany({
+                where: { user_id: userId, read: false },
+                data: { read: true },
+            });
+            if (result.count > 0) {
+                this.emitNotificationsRead(userId, {
+                    scope: "all",
+                    updatedCount: result.count,
+                    unreadCount: 0,
+                });
+            }
+            return { updatedCount: result.count, unreadCount: 0 };
         });
     }
     getUnreadCount(userId) {
         return __awaiter(this, void 0, void 0, function* () {
-            return yield prisma.notifications.count({
+            return yield prisma_config_1.default.notifications.count({
                 where: { user_id: userId, read: false },
             });
         });

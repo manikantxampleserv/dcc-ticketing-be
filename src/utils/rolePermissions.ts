@@ -99,6 +99,21 @@ export function isAdminRoleName(roleName?: string | null): boolean {
 }
 
 /**
+ * Matches Admin and Head Support / Support Head roles for escalated or unassigned ticket alerts.
+ */
+export function isAdminOrHeadSupportRoleName(roleName?: string | null): boolean {
+  const normalized = (roleName || "").trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized.includes("admin") ||
+    normalized.includes("head support") ||
+    normalized.includes("support head") ||
+    normalized.includes("head of support") ||
+    normalized === "head"
+  );
+}
+
+/**
  * Roles that have full access like Admin by default (Admin, Support Head, Head, HR).
  */
 export function isPrivilegedRoleName(roleName?: string | null): boolean {

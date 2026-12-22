@@ -5,6 +5,7 @@ const notification_controller_1 = require("../controllers/notification.controlle
 const auth_1 = require("../../middlewares/auth");
 const router = (0, express_1.Router)();
 router.get("/notifications/:userId", auth_1.authenticateToken, notification_controller_1.notificationController.getNotifications);
+router.put("/notifications/ticket/:ticketId/read", auth_1.authenticateToken, notification_controller_1.notificationController.markTicketNotificationsRead);
 router.put("/notifications/:id/read", auth_1.authenticateToken, notification_controller_1.notificationController.markNotificationRead);
 router.put("/notifications/user/:userId/read-all", auth_1.authenticateToken, notification_controller_1.notificationController.markAllNotificationRead);
 router.get("/notifications/settings/:userId", auth_1.authenticateToken, notification_controller_1.notificationController.getNotificationSettings);

@@ -1,7 +1,7 @@
 // v1/routes/notificationRoutes.ts
 import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
-import { paginate } from "../../utils/pagination";
+import { AuthRequest } from "../../middlewares/auth";
 import notificationService from "../services/notification";
 
 const prisma = new PrismaClient();
@@ -10,45 +10,63 @@ const prisma = new PrismaClient();
 export const notificationController = {
   async getNotifications(req: Request, res: Response): Promise<void> {
     try {
-      const userId = parseInt(req.params.userId);
-      const page = parseInt(req.query.page as string) || 1;
-      const filter = req.query.filter as string;
-      const pageSize = parseInt(req.query.pageSize as string) || 50;
+      const userId = parseInt(req.params.userId, 10);
+      if (!Number.isFinite(userId) || userId <= 0) {
+        res.status(400).json({ success: false, error: "Invalid user ID" });
+        return;
+      }
+
+      const authUserId = (req as AuthRequest).user?.id;
+      if (authUserId && authUserId !== userId) {
+        res.status(403).json({ success: false, error: "Access denied" });
+        return;
+      }
+
+      const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
+      const filter = String(req.query.filter || "all").toLowerCase();
+      const pageSize = Math.min(
+        100,
+        Math.max(1, parseInt(req.query.pageSize as string, 10) || 50),
+      );
       const skip = (page - 1) * pageSize;
 
-      // Get unread notifications (all of them, no pagination)
+      // Always fetch unread notifications (ordered newest first)
       const unreadNotifications = await prisma.notifications.findMany({
         where: { user_id: userId, read: false },
         orderBy: { created_at: "desc" },
       });
 
-      // Get read notifications with pagination
-      const readNotifications = await prisma.notifications.findMany({
-        where: { user_id: userId, read: true },
-        orderBy: { created_at: "desc" },
-        skip: page === 1 ? 0 : skip - unreadNotifications.length, // Adjust skip for first page
-        take: pageSize,
-      });
-
-      // Get total count for pagination
       const totalRead = await prisma.notifications.count({
         where: { user_id: userId, read: true },
       });
-      let notifications = [...unreadNotifications, ...readNotifications];
-      let unreadCount = unreadNotifications.length;
+
+      const unreadCount = unreadNotifications.length;
+      let notifications = unreadNotifications;
       let totalCount = unreadCount + totalRead;
 
       if (filter === "unread") {
-        notifications = [...unreadNotifications];
-        unreadCount = unreadNotifications.length;
-        totalCount = unreadNotifications.length;
+        notifications = unreadNotifications.slice(skip, skip + pageSize);
+        totalCount = unreadCount;
       } else if (filter === "read") {
-        notifications = [...readNotifications];
-        unreadCount = unreadNotifications.length;
+        notifications = await prisma.notifications.findMany({
+          where: { user_id: userId, read: true },
+          orderBy: { created_at: "desc" },
+          skip,
+          take: pageSize,
+        });
         totalCount = totalRead;
       } else {
-        notifications = [...unreadNotifications, ...readNotifications];
-        unreadCount = unreadNotifications.length;
+        const readSkip = page === 1 ? 0 : Math.max(0, skip - unreadCount);
+        const readNotifications = await prisma.notifications.findMany({
+          where: { user_id: userId, read: true },
+          orderBy: { created_at: "desc" },
+          skip: readSkip,
+          take: pageSize,
+        });
+        notifications =
+          page === 1
+            ? [...unreadNotifications, ...readNotifications]
+            : readNotifications;
         totalCount = unreadCount + totalRead;
       }
 
@@ -62,7 +80,7 @@ export const notificationController = {
             pageSize,
             totalCount,
             totalPages: Math.ceil(totalCount / pageSize),
-            hasMore: notifications.length === pageSize,
+            hasMore: skip + notifications.length < totalCount,
           },
         },
       });
@@ -74,11 +92,70 @@ export const notificationController = {
     }
   },
 
-  // Mark notification as read
+  // Mark notification as read (optionally marking all unread notifications for its ticket)
   async markNotificationRead(req: Request, res: Response): Promise<void> {
     try {
-      await notificationService.markAsRead(parseInt(req.params.id));
-      res.json({ success: true });
+      const notificationId = parseInt(req.params.id, 10);
+      if (!Number.isFinite(notificationId) || notificationId <= 0) {
+        res.status(400).json({ success: false, error: "Invalid notification ID" });
+        return;
+      }
+
+      const authUserId = (req as AuthRequest).user?.id;
+      const markTicket =
+        req.query.markTicket === "true" || req.body?.markTicket === true;
+
+      const result = await notificationService.markAsRead(
+        notificationId,
+        authUserId,
+        markTicket,
+      );
+
+      if (!result.found) {
+        res.status(404).json({ success: false, error: "Notification not found" });
+        return;
+      }
+
+      res.json({
+        success: true,
+        data: {
+          ticketId: result.ticketId,
+          updatedCount: result.updatedCount,
+          unreadCount: result.unreadCount,
+        },
+      });
+    } catch (error: any) {
+      res.status(500).json({
+        success: false,
+        error: error.message,
+      });
+    }
+  },
+
+  // Mark all unread notifications for a ticket as read for the authenticated user
+  async markTicketNotificationsRead(req: Request, res: Response): Promise<void> {
+    try {
+      const authUserId = (req as AuthRequest).user?.id;
+      const ticketId = parseInt(req.params.ticketId, 10);
+
+      if (!authUserId) {
+        res.status(401).json({ success: false, error: "Authentication required" });
+        return;
+      }
+      if (!Number.isFinite(ticketId) || ticketId <= 0) {
+        res.status(400).json({ success: false, error: "Invalid ticket ID" });
+        return;
+      }
+
+      const result = await notificationService.markTicketAsRead(
+        authUserId,
+        ticketId,
+      );
+
+      res.json({
+        success: true,
+        data: result,
+      });
     } catch (error: any) {
       res.status(500).json({
         success: false,
@@ -90,14 +167,20 @@ export const notificationController = {
   // Mark all as read
   async markAllNotificationRead(req: Request, res: Response): Promise<void> {
     try {
-      const userId = parseInt(req.params.userId);
+      const userId = parseInt(req.params.userId, 10);
+      if (!Number.isFinite(userId) || userId <= 0) {
+        res.status(400).json({ success: false, error: "Invalid user ID" });
+        return;
+      }
 
-      await prisma.notifications.updateMany({
-        where: { user_id: userId, read: false },
-        data: { read: true },
-      });
+      const authUserId = (req as AuthRequest).user?.id;
+      if (authUserId && authUserId !== userId) {
+        res.status(403).json({ success: false, error: "Access denied" });
+        return;
+      }
 
-      res.json({ success: true });
+      const result = await notificationService.markAllAsRead(userId);
+      res.json({ success: true, data: result });
     } catch (error: any) {
       res.status(500).json({
         success: false,

@@ -5,7 +5,6 @@ import express, { Application } from "express";
 import routes from "./routes";
 import { responseHandler } from "./middlewares/responseHandler";
 import { BusinessHoursAwareSLAMonitoringService } from "./utils/SLAMonitoringService";
-import { corsDebugger } from "./middlewares/debuger";
 
 export const createApp = (): Application => {
   // Create Express application
@@ -19,17 +18,33 @@ export const createApp = (): Application => {
   app.use(cookieParser());
 
   // Enable CORS
+  const productionOrigins = [
+    "https://ticketing.dcctz.com",
+    "https://ticketing_live.dcctz.com",
+    ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL.trim()] : []),
+  ];
+  const devOrigins = [
+    "http://192.168.29.127:3000",
+    "http://localhost:5174",
+    "http://localhost:5173",
+    "http://localhost:5175",
+    "http://localhost:5176",
+    "http://localhost:4173",
+    "http://127.0.0.1:5174",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:4173",
+  ];
+  const allowedOrigins = Array.from(
+    new Set(
+      process.env.NODE_ENV === "production"
+        ? productionOrigins
+        : [...productionOrigins, ...devOrigins]
+    )
+  ).filter(Boolean);
+
   app.use(
     cors({
-      origin: [
-        "https://ticketing.dcctz.com",
-        "https://ticketing_live.dcctz.com",
-        "http://192.168.29.127:3000",
-        "http://localhost:5174",
-        "http://localhost:5173",
-        "http://localhost:5175",
-        "http://localhost:5176",
-      ],
+      origin: allowedOrigins,
       credentials: true,
     })
   );

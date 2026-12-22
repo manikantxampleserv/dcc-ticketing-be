@@ -20,44 +20,58 @@ const prisma = new client_1.PrismaClient();
 exports.notificationController = {
     getNotifications(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             try {
-                const userId = parseInt(req.params.userId);
-                const page = parseInt(req.query.page) || 1;
-                const filter = req.query.filter;
-                const pageSize = parseInt(req.query.pageSize) || 50;
+                const userId = parseInt(req.params.userId, 10);
+                if (!Number.isFinite(userId) || userId <= 0) {
+                    res.status(400).json({ success: false, error: "Invalid user ID" });
+                    return;
+                }
+                const authUserId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id;
+                if (authUserId && authUserId !== userId) {
+                    res.status(403).json({ success: false, error: "Access denied" });
+                    return;
+                }
+                const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+                const filter = String(req.query.filter || "all").toLowerCase();
+                const pageSize = Math.min(100, Math.max(1, parseInt(req.query.pageSize, 10) || 50));
                 const skip = (page - 1) * pageSize;
-                // Get unread notifications (all of them, no pagination)
+                // Always fetch unread notifications (ordered newest first)
                 const unreadNotifications = yield prisma.notifications.findMany({
                     where: { user_id: userId, read: false },
                     orderBy: { created_at: "desc" },
                 });
-                // Get read notifications with pagination
-                const readNotifications = yield prisma.notifications.findMany({
-                    where: { user_id: userId, read: true },
-                    orderBy: { created_at: "desc" },
-                    skip: page === 1 ? 0 : skip - unreadNotifications.length, // Adjust skip for first page
-                    take: pageSize,
-                });
-                // Get total count for pagination
                 const totalRead = yield prisma.notifications.count({
                     where: { user_id: userId, read: true },
                 });
-                let notifications = [...unreadNotifications, ...readNotifications];
-                let unreadCount = unreadNotifications.length;
+                const unreadCount = unreadNotifications.length;
+                let notifications = unreadNotifications;
                 let totalCount = unreadCount + totalRead;
                 if (filter === "unread") {
-                    notifications = [...unreadNotifications];
-                    unreadCount = unreadNotifications.length;
-                    totalCount = unreadNotifications.length;
+                    notifications = unreadNotifications.slice(skip, skip + pageSize);
+                    totalCount = unreadCount;
                 }
                 else if (filter === "read") {
-                    notifications = [...readNotifications];
-                    unreadCount = unreadNotifications.length;
+                    notifications = yield prisma.notifications.findMany({
+                        where: { user_id: userId, read: true },
+                        orderBy: { created_at: "desc" },
+                        skip,
+                        take: pageSize,
+                    });
                     totalCount = totalRead;
                 }
                 else {
-                    notifications = [...unreadNotifications, ...readNotifications];
-                    unreadCount = unreadNotifications.length;
+                    const readSkip = page === 1 ? 0 : Math.max(0, skip - unreadCount);
+                    const readNotifications = yield prisma.notifications.findMany({
+                        where: { user_id: userId, read: true },
+                        orderBy: { created_at: "desc" },
+                        skip: readSkip,
+                        take: pageSize,
+                    });
+                    notifications =
+                        page === 1
+                            ? [...unreadNotifications, ...readNotifications]
+                            : readNotifications;
                     totalCount = unreadCount + totalRead;
                 }
                 res.json({
@@ -70,7 +84,7 @@ exports.notificationController = {
                             pageSize,
                             totalCount,
                             totalPages: Math.ceil(totalCount / pageSize),
-                            hasMore: notifications.length === pageSize,
+                            hasMore: skip + notifications.length < totalCount,
                         },
                     },
                 });
@@ -83,12 +97,60 @@ exports.notificationController = {
             }
         });
     },
-    // Mark notification as read
+    // Mark notification as read (optionally marking all unread notifications for its ticket)
     markNotificationRead(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b;
             try {
-                yield notification_1.default.markAsRead(parseInt(req.params.id));
-                res.json({ success: true });
+                const notificationId = parseInt(req.params.id, 10);
+                if (!Number.isFinite(notificationId) || notificationId <= 0) {
+                    res.status(400).json({ success: false, error: "Invalid notification ID" });
+                    return;
+                }
+                const authUserId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id;
+                const markTicket = req.query.markTicket === "true" || ((_b = req.body) === null || _b === void 0 ? void 0 : _b.markTicket) === true;
+                const result = yield notification_1.default.markAsRead(notificationId, authUserId, markTicket);
+                if (!result.found) {
+                    res.status(404).json({ success: false, error: "Notification not found" });
+                    return;
+                }
+                res.json({
+                    success: true,
+                    data: {
+                        ticketId: result.ticketId,
+                        updatedCount: result.updatedCount,
+                        unreadCount: result.unreadCount,
+                    },
+                });
+            }
+            catch (error) {
+                res.status(500).json({
+                    success: false,
+                    error: error.message,
+                });
+            }
+        });
+    },
+    // Mark all unread notifications for a ticket as read for the authenticated user
+    markTicketNotificationsRead(req, res) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a;
+            try {
+                const authUserId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id;
+                const ticketId = parseInt(req.params.ticketId, 10);
+                if (!authUserId) {
+                    res.status(401).json({ success: false, error: "Authentication required" });
+                    return;
+                }
+                if (!Number.isFinite(ticketId) || ticketId <= 0) {
+                    res.status(400).json({ success: false, error: "Invalid ticket ID" });
+                    return;
+                }
+                const result = yield notification_1.default.markTicketAsRead(authUserId, ticketId);
+                res.json({
+                    success: true,
+                    data: result,
+                });
             }
             catch (error) {
                 res.status(500).json({
@@ -101,13 +163,20 @@ exports.notificationController = {
     // Mark all as read
     markAllNotificationRead(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             try {
-                const userId = parseInt(req.params.userId);
-                yield prisma.notifications.updateMany({
-                    where: { user_id: userId, read: false },
-                    data: { read: true },
-                });
-                res.json({ success: true });
+                const userId = parseInt(req.params.userId, 10);
+                if (!Number.isFinite(userId) || userId <= 0) {
+                    res.status(400).json({ success: false, error: "Invalid user ID" });
+                    return;
+                }
+                const authUserId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id;
+                if (authUserId && authUserId !== userId) {
+                    res.status(403).json({ success: false, error: "Access denied" });
+                    return;
+                }
+                const result = yield notification_1.default.markAllAsRead(userId);
+                res.json({ success: true, data: result });
             }
             catch (error) {
                 res.status(500).json({

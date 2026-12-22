@@ -248,9 +248,12 @@ const startServer = () => __awaiter(void 0, void 0, void 0, function* () {
     try {
         const app = (0, app_1.createApp)();
         const httpServer = (0, http_1.createServer)(app);
-        const allowedOrigins = [
+        const productionOrigins = [
             "https://ticketing.dcctz.com",
             "https://ticketing_live.dcctz.com",
+            ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL.trim()] : []),
+        ];
+        const devOrigins = [
             "http://192.168.29.127:3000",
             "http://localhost:5174",
             "http://localhost:5173",
@@ -260,8 +263,10 @@ const startServer = () => __awaiter(void 0, void 0, void 0, function* () {
             "http://127.0.0.1:5174",
             "http://127.0.0.1:5173",
             "http://127.0.0.1:4173",
-            ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
         ];
+        const allowedOrigins = Array.from(new Set(process.env.NODE_ENV === "production"
+            ? productionOrigins
+            : [...productionOrigins, ...devOrigins])).filter(Boolean);
         const io = new socket_io_1.Server(httpServer, {
             cors: {
                 origin: allowedOrigins,

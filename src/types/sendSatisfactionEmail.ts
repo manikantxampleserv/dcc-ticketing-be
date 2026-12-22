@@ -18,7 +18,7 @@ import {
 const JWT_SECRET = process.env.JWT_SECRET as string;
 const BASE_URL =
   (process.env.PUBLIC_BASE_URL as string) ||
-  "https://ticketing_app_api.dcctz.com/api/v1";
+  "https://ticketing-app-api.dcctz.com/api/v1";
 
 interface FeedbackEmailProps {
   ticketId: number | string;
