@@ -18,6 +18,7 @@ exports.ensureEmailSystemRunning = ensureEmailSystemRunning;
 exports.main = main;
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
+const crypto_1 = __importDefault(require("crypto"));
 const imap_1 = __importDefault(require("imap"));
 const mailparser_1 = require("mailparser");
 const client_1 = require("@prisma/client");
@@ -61,6 +62,8 @@ class SimpleEmailTicketSystem {
         this.lastPollAt = null;
         this.lastError = null;
         this.startFromDate = null;
+        this.inFlightMessageIds = new Set();
+        this.failedUidAttempts = new Map();
         this.logInst = logInst;
         this.configId = configId || 0;
         this.lastUidFilePath = path_1.default.join(__dirname, `lastUid_${logInst}.txt`);
@@ -561,6 +564,10 @@ class SimpleEmailTicketSystem {
                             fetcher.once("end", () => __awaiter(this, void 0, void 0, function* () {
                                 try {
                                     if (messagePromises.length === 0) {
+                                        // Messages in range may have been deleted/expunged in mailbox; advance cursor so we don't loop forever
+                                        if (targetEndUid > this.lastUid) {
+                                            yield this.saveLastUid(targetEndUid, boxUidValidity || undefined);
+                                        }
                                         finishResolve();
                                         return;
                                     }
@@ -569,15 +576,29 @@ class SimpleEmailTicketSystem {
                                         .filter((r) => r.uid !== null)
                                         .sort((a, b) => a.uid - b.uid);
                                     let newLastUid = this.lastUid;
-                                    let allSucceeded = results.every((r) => r.ok);
+                                    let allSucceeded = true;
                                     for (const r of sorted) {
-                                        if (!r.ok) {
-                                            allSucceeded = false;
-                                            break;
+                                        const uid = r.uid;
+                                        if (r.ok) {
+                                            this.failedUidAttempts.delete(uid);
+                                            if (uid > newLastUid) {
+                                                newLastUid = uid;
+                                            }
+                                            continue;
                                         }
-                                        if (r.uid > newLastUid) {
-                                            newLastUid = r.uid;
+                                        const attempts = (this.failedUidAttempts.get(uid) || 0) + 1;
+                                        this.failedUidAttempts.set(uid, attempts);
+                                        if (attempts >= SimpleEmailTicketSystem.MAX_UID_RETRIES) {
+                                            console.error(`⏭️ Skipping email UID ${uid} after ${attempts} failed attempts so newer emails are not blocked`);
+                                            this.failedUidAttempts.delete(uid);
+                                            if (uid > newLastUid) {
+                                                newLastUid = uid;
+                                            }
+                                            continue;
                                         }
+                                        console.warn(`⚠️ Will retry email UID ${uid} (attempt ${attempts}/${SimpleEmailTicketSystem.MAX_UID_RETRIES})`);
+                                        allSucceeded = false;
+                                        break;
                                     }
                                     if (allSucceeded && targetEndUid > newLastUid) {
                                         newLastUid = targetEndUid;
@@ -705,7 +726,7 @@ class SimpleEmailTicketSystem {
                 if (imapInternalDate) {
                     parsedEmail.internalDate = imapInternalDate;
                 }
-                yield this.handleParsedEmail(parsedEmail);
+                yield this.handleParsedEmail(parsedEmail, messageUid);
                 return { uid: messageUid, ok: true };
             }
             catch (err) {
@@ -714,21 +735,41 @@ class SimpleEmailTicketSystem {
             }
         });
     }
-    isDuplicateMessageId(messageId) {
+    findDuplicateByMessageId(messageId) {
         return __awaiter(this, void 0, void 0, function* () {
-            if (!messageId)
-                return false;
+            var _a;
+            const normalizedId = messageId === null || messageId === void 0 ? void 0 : messageId.trim();
+            if (!normalizedId)
+                return null;
             const [existingTicket, existingComment] = yield Promise.all([
                 prisma.tickets.findFirst({
-                    where: { original_email_message_id: messageId },
-                    select: { id: true },
+                    where: { original_email_message_id: normalizedId },
+                    select: { id: true, ticket_number: true },
                 }),
                 prisma.ticket_comments.findFirst({
-                    where: { email_message_id: messageId },
-                    select: { id: true },
+                    where: { email_message_id: normalizedId },
+                    select: {
+                        id: true,
+                        ticket_id: true,
+                        ticket_comments: { select: { ticket_number: true } },
+                    },
                 }),
             ]);
-            return Boolean(existingTicket || existingComment);
+            if (existingTicket) {
+                return {
+                    source: "ticket",
+                    ticketId: existingTicket.id,
+                    ticketNumber: existingTicket.ticket_number,
+                };
+            }
+            if (existingComment) {
+                return {
+                    source: "comment",
+                    ticketId: existingComment.ticket_id,
+                    ticketNumber: (_a = existingComment.ticket_comments) === null || _a === void 0 ? void 0 : _a.ticket_number,
+                };
+            }
+            return null;
         });
     }
     isSenderAllowed(senderEmail) {
@@ -754,9 +795,10 @@ class SimpleEmailTicketSystem {
         }
         return false;
     }
-    handleParsedEmail(email) {
-        return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f, _g, _h, _j;
+    handleParsedEmail(email_1) {
+        return __awaiter(this, arguments, void 0, function* (email, messageUid = null) {
+            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
+            let lockedMessageId = null;
             try {
                 const effectiveEmailDate = email.internalDate || email.date;
                 if (this.isBeforeStartCutoff(effectiveEmailDate)) {
@@ -776,12 +818,20 @@ class SimpleEmailTicketSystem {
                     console.log(`⏭️ Skipping email from non-whitelisted sender: ${senderEmail}`);
                     return;
                 }
-                const messageId = email.messageId;
-                const senderName = ((_h = (_g = (_f = email.from) === null || _f === void 0 ? void 0 : _f.value) === null || _g === void 0 ? void 0 : _g[0]) === null || _h === void 0 ? void 0 : _h.name) ||
+                const messageId = ((_f = email.messageId) === null || _f === void 0 ? void 0 : _f.trim()) || undefined;
+                const senderName = ((_j = (_h = (_g = email.from) === null || _g === void 0 ? void 0 : _g.value) === null || _h === void 0 ? void 0 : _h[0]) === null || _j === void 0 ? void 0 : _j.name) ||
                     senderEmail.split("@")[0] ||
                     "Unknown Sender";
                 const subject = email.subject || "No Subject";
                 const bodyText = email.text || "";
+                if (messageId) {
+                    if (this.inFlightMessageIds.has(messageId)) {
+                        console.log(`⏭️ Skipping duplicate in-flight email (UID: ${messageUid !== null && messageUid !== void 0 ? messageUid : "?"}, From: ${senderEmail}, Subject: "${subject}", Message-ID: ${messageId})`);
+                        return;
+                    }
+                    this.inFlightMessageIds.add(messageId);
+                    lockedMessageId = messageId;
+                }
                 let body = (typeof email.html === "string" && email.html) ||
                     (email.text ? `<pre>${email.text}</pre>` : "");
                 const referencesList = Array.isArray(email.references)
@@ -795,20 +845,23 @@ class SimpleEmailTicketSystem {
                 ].filter((id) => Boolean(id));
                 const threadId = referencesList[0] || email.inReplyTo || messageId;
                 // Batch duplicate check, existing ticket lookup, and customer lookup in one DB roundtrip
-                const [isDuplicate, existingTicket, customer] = yield Promise.all([
-                    this.isDuplicateMessageId(messageId),
+                const [duplicateMatch, existingTicket, customer] = yield Promise.all([
+                    this.findDuplicateByMessageId(messageId),
                     this.findExistingTicket(candidateThreadIds, subject),
                     this.findCustomer(senderEmail),
                 ]);
-                if (isDuplicate) {
-                    console.log(`⏭️ Skipping duplicate email with Message-ID: ${messageId}`);
+                if (duplicateMatch) {
+                    const refLabel = duplicateMatch.ticketNumber
+                        ? `Ticket #${duplicateMatch.ticketNumber}`
+                        : `ticket ID ${duplicateMatch.ticketId}`;
+                    console.log(`⏭️ Skipping duplicate email (UID: ${messageUid !== null && messageUid !== void 0 ? messageUid : "?"}, From: ${senderEmail}, Subject: "${subject}", Message-ID: ${messageId}) — already saved as ${duplicateMatch.source} in ${refLabel}`);
                     return;
                 }
                 const hasBase64Images = body.includes("data:image");
-                const hasRawAttachments = Boolean((_j = email.attachments) === null || _j === void 0 ? void 0 : _j.length);
+                const hasRawAttachments = Boolean((_k = email.attachments) === null || _k === void 0 ? void 0 : _k.length);
                 let attachments = [];
                 if (hasBase64Images || hasRawAttachments) {
-                    const tempRef = (0, GenerateTicket_1.generateTicketNumber)(Date.now());
+                    const tempRef = `${(0, GenerateTicket_1.generateTicketNumber)(Date.now())}-${crypto_1.default.randomBytes(3).toString("hex")}`;
                     const [base64Result, attachmentResult] = yield Promise.all([
                         hasBase64Images
                             ? (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(body, tempRef)
@@ -841,6 +894,11 @@ class SimpleEmailTicketSystem {
             catch (error) {
                 console.error("❌ Error handling email:", error);
                 throw error;
+            }
+            finally {
+                if (lockedMessageId) {
+                    this.inFlightMessageIds.delete(lockedMessageId);
+                }
             }
         });
     }
@@ -912,13 +970,14 @@ class SimpleEmailTicketSystem {
                     email_body_text: bodyText,
                     comment_type: "Email",
                     is_internal: false,
-                    email_message_id: messageId,
+                    email_message_id: messageId ? messageId.slice(0, 255) : undefined,
                     attachment_urls,
                 },
             });
             const safeBodyText = this.stripQuotedPlainText(bodyText || "");
             const words = safeBodyText ? safeBodyText.split(/\s+/) : [];
-            const sortComment = words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
+            const rawSortComment = words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
+            const sortComment = rawSortComment.slice(0, 950);
             const updateData = {
                 updated_at: new Date(),
                 sort_comment: sortComment,
@@ -933,18 +992,22 @@ class SimpleEmailTicketSystem {
                     updateData.last_reopened_at = new Date();
                 }
             }
+            // Comment is already persisted with email_message_id above; isolate post-write tasks
+            // so a transient secondary failure cannot stall lastUid and cause infinite duplicate-skip retries.
             const postTasks = [
-                prisma.tickets.update({
+                prisma.tickets
+                    .update({
                     where: { id: ticket.id },
                     data: updateData,
-                }),
+                })
+                    .catch((err) => console.error(`❌ Failed to update ticket #${ticket.ticket_number} metadata after email reply:`, err)),
             ];
             if (attachments && attachments.length > 0) {
-                postTasks.push(this.saveTicketAttachments(ticket.id, attachments));
+                postTasks.push(this.saveTicketAttachments(ticket.id, attachments).catch((err) => console.error(`❌ Failed to save attachments for email reply on #${ticket.ticket_number}:`, err)));
             }
             if (isCustomerEmail &&
                 ticket.status === "Waiting for Customer Response") {
-                postTasks.push(SLAMonitoringService_1.BusinessHoursAwareSLAMonitoringService.resumeTicketSLA(ticket.id));
+                postTasks.push(SLAMonitoringService_1.BusinessHoursAwareSLAMonitoringService.resumeTicketSLA(ticket.id).catch((err) => console.error(`❌ Failed to resume SLA for ticket #${ticket.ticket_number}:`, err)));
             }
             const custDisplayName = ticket.customer_name ||
                 `${((_e = ticket.customers) === null || _e === void 0 ? void 0 : _e.first_name) || ""} ${((_f = ticket.customers) === null || _f === void 0 ? void 0 : _f.last_name) || ""}`.trim() ||
@@ -1086,13 +1149,15 @@ class SimpleEmailTicketSystem {
     createTicket(customer, subject, body, bodyText, senderEmail, emailMessageId, threadId, fullEmail, senderNames, attachments) {
         return __awaiter(this, void 0, void 0, function* () {
             var _a, _b;
-            const ticketNumber = `${Date.now()}`;
+            // Use a collision-free temporary ticket_number because batch processing runs up to 5 emails in parallel
+            const ticketNumber = `TMP-${Date.now()}-${crypto_1.default.randomBytes(4).toString("hex")}`;
             const slaPriorityId = yield this.getDefaultSlaConfigId();
             const cleanedBody = this.cleanBody(body);
             const attachment_urls = JSON.stringify((attachments === null || attachments === void 0 ? void 0 : attachments.map((val) => val.fileUrl)) || []);
             const safeBodyText = (bodyText || "").trim();
             const words = safeBodyText ? safeBodyText.split(/\s+/) : [];
-            const sortDescription = words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
+            const rawSortDescription = words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
+            const sortDescription = rawSortDescription.slice(0, 950);
             const createdTicket = yield prisma.tickets.create({
                 data: {
                     ticket_number: ticketNumber,
@@ -1107,8 +1172,10 @@ class SimpleEmailTicketSystem {
                     category_id: (customer === null || customer === void 0 ? void 0 : customer.support_type) || undefined,
                     status: "New",
                     source: "Email",
-                    original_email_message_id: emailMessageId,
-                    email_thread_id: threadId || emailMessageId,
+                    original_email_message_id: emailMessageId ? emailMessageId.slice(0, 255) : undefined,
+                    email_thread_id: (threadId || emailMessageId)
+                        ? String(threadId || emailMessageId).slice(0, 255)
+                        : undefined,
                     attachment_urls,
                 },
             });
@@ -1362,6 +1429,7 @@ class SimpleEmailTicketSystem {
 }
 exports.SimpleEmailTicketSystem = SimpleEmailTicketSystem;
 SimpleEmailTicketSystem.SLA_CACHE_TTL_MS = 5 * 60 * 1000;
+SimpleEmailTicketSystem.MAX_UID_RETRIES = 3;
 let emailSystemInstance = null;
 let sigintRegistered = false;
 function getOrCreateEmailSystem() {

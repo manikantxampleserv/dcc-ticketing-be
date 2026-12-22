@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import Imap from "imap";
 import { simpleParser } from "mailparser";
 import { PrismaClient } from "@prisma/client";
@@ -110,6 +111,9 @@ class SimpleEmailTicketSystem {
   private lastPollAt: string | null = null;
   private lastError: string | null = null;
   private startFromDate: Date | null = null;
+  private inFlightMessageIds = new Set<string>();
+  private failedUidAttempts = new Map<number, number>();
+  private static readonly MAX_UID_RETRIES = 3;
 
   constructor(logInst: number = 1, configId?: number) {
     this.logInst = logInst;
@@ -742,6 +746,13 @@ class SimpleEmailTicketSystem {
             fetcher.once("end", async () => {
               try {
                 if (messagePromises.length === 0) {
+                  // Messages in range may have been deleted/expunged in mailbox; advance cursor so we don't loop forever
+                  if (targetEndUid > this.lastUid) {
+                    await this.saveLastUid(
+                      targetEndUid,
+                      boxUidValidity || undefined,
+                    );
+                  }
                   finishResolve();
                   return;
                 }
@@ -752,16 +763,36 @@ class SimpleEmailTicketSystem {
                   .sort((a, b) => (a.uid as number) - (b.uid as number));
 
                 let newLastUid = this.lastUid;
-                let allSucceeded = results.every((r) => r.ok);
+                let allSucceeded = true;
 
                 for (const r of sorted) {
-                  if (!r.ok) {
-                    allSucceeded = false;
-                    break;
+                  const uid = r.uid as number;
+                  if (r.ok) {
+                    this.failedUidAttempts.delete(uid);
+                    if (uid > newLastUid) {
+                      newLastUid = uid;
+                    }
+                    continue;
                   }
-                  if ((r.uid as number) > newLastUid) {
-                    newLastUid = r.uid as number;
+
+                  const attempts = (this.failedUidAttempts.get(uid) || 0) + 1;
+                  this.failedUidAttempts.set(uid, attempts);
+                  if (attempts >= SimpleEmailTicketSystem.MAX_UID_RETRIES) {
+                    console.error(
+                      `⏭️ Skipping email UID ${uid} after ${attempts} failed attempts so newer emails are not blocked`,
+                    );
+                    this.failedUidAttempts.delete(uid);
+                    if (uid > newLastUid) {
+                      newLastUid = uid;
+                    }
+                    continue;
                   }
+
+                  console.warn(
+                    `⚠️ Will retry email UID ${uid} (attempt ${attempts}/${SimpleEmailTicketSystem.MAX_UID_RETRIES})`,
+                  );
+                  allSucceeded = false;
+                  break;
                 }
 
                 if (allSucceeded && targetEndUid > newLastUid) {
@@ -927,7 +958,7 @@ class SimpleEmailTicketSystem {
       if (imapInternalDate) {
         parsedEmail.internalDate = imapInternalDate;
       }
-      await this.handleParsedEmail(parsedEmail);
+      await this.handleParsedEmail(parsedEmail, messageUid);
       return { uid: messageUid, ok: true };
     } catch (err) {
       console.error(
@@ -938,21 +969,44 @@ class SimpleEmailTicketSystem {
     }
   }
 
-  private async isDuplicateMessageId(messageId?: string): Promise<boolean> {
-    if (!messageId) return false;
+  private async findDuplicateByMessageId(
+    messageId?: string,
+  ): Promise<{ source: "ticket" | "comment"; ticketId: number; ticketNumber?: string } | null> {
+    const normalizedId = messageId?.trim();
+    if (!normalizedId) return null;
 
     const [existingTicket, existingComment] = await Promise.all([
       prisma.tickets.findFirst({
-        where: { original_email_message_id: messageId },
-        select: { id: true },
+        where: { original_email_message_id: normalizedId },
+        select: { id: true, ticket_number: true },
       }),
       prisma.ticket_comments.findFirst({
-        where: { email_message_id: messageId },
-        select: { id: true },
+        where: { email_message_id: normalizedId },
+        select: {
+          id: true,
+          ticket_id: true,
+          ticket_comments: { select: { ticket_number: true } },
+        },
       }),
     ]);
 
-    return Boolean(existingTicket || existingComment);
+    if (existingTicket) {
+      return {
+        source: "ticket",
+        ticketId: existingTicket.id,
+        ticketNumber: existingTicket.ticket_number,
+      };
+    }
+
+    if (existingComment) {
+      return {
+        source: "comment",
+        ticketId: existingComment.ticket_id,
+        ticketNumber: existingComment.ticket_comments?.ticket_number,
+      };
+    }
+
+    return null;
   }
 
   private isSenderAllowed(senderEmail: string): boolean {
@@ -991,7 +1045,11 @@ class SimpleEmailTicketSystem {
     return false;
   }
 
-  private async handleParsedEmail(email: ParsedEmail): Promise<void> {
+  private async handleParsedEmail(
+    email: ParsedEmail,
+    messageUid: number | null = null,
+  ): Promise<void> {
+    let lockedMessageId: string | null = null;
     try {
       const effectiveEmailDate = email.internalDate || email.date;
       if (this.isBeforeStartCutoff(effectiveEmailDate)) {
@@ -1021,13 +1079,24 @@ class SimpleEmailTicketSystem {
         return;
       }
 
-      const messageId = email.messageId;
+      const messageId = email.messageId?.trim() || undefined;
       const senderName =
         email.from?.value?.[0]?.name ||
         senderEmail.split("@")[0] ||
         "Unknown Sender";
       const subject = email.subject || "No Subject";
       const bodyText = email.text || "";
+
+      if (messageId) {
+        if (this.inFlightMessageIds.has(messageId)) {
+          console.log(
+            `⏭️ Skipping duplicate in-flight email (UID: ${messageUid ?? "?"}, From: ${senderEmail}, Subject: "${subject}", Message-ID: ${messageId})`,
+          );
+          return;
+        }
+        this.inFlightMessageIds.add(messageId);
+        lockedMessageId = messageId;
+      }
 
       let body =
         (typeof email.html === "string" && email.html) ||
@@ -1046,14 +1115,19 @@ class SimpleEmailTicketSystem {
       const threadId = referencesList[0] || email.inReplyTo || messageId;
 
       // Batch duplicate check, existing ticket lookup, and customer lookup in one DB roundtrip
-      const [isDuplicate, existingTicket, customer] = await Promise.all([
-        this.isDuplicateMessageId(messageId),
+      const [duplicateMatch, existingTicket, customer] = await Promise.all([
+        this.findDuplicateByMessageId(messageId),
         this.findExistingTicket(candidateThreadIds, subject),
         this.findCustomer(senderEmail),
       ]);
 
-      if (isDuplicate) {
-        console.log(`⏭️ Skipping duplicate email with Message-ID: ${messageId}`);
+      if (duplicateMatch) {
+        const refLabel = duplicateMatch.ticketNumber
+          ? `Ticket #${duplicateMatch.ticketNumber}`
+          : `ticket ID ${duplicateMatch.ticketId}`;
+        console.log(
+          `⏭️ Skipping duplicate email (UID: ${messageUid ?? "?"}, From: ${senderEmail}, Subject: "${subject}", Message-ID: ${messageId}) — already saved as ${duplicateMatch.source} in ${refLabel}`,
+        );
         return;
       }
 
@@ -1062,7 +1136,7 @@ class SimpleEmailTicketSystem {
       let attachments: any[] = [];
 
       if (hasBase64Images || hasRawAttachments) {
-        const tempRef = generateTicketNumber(Date.now());
+        const tempRef = `${generateTicketNumber(Date.now())}-${crypto.randomBytes(3).toString("hex")}`;
         const [base64Result, attachmentResult] = await Promise.all([
           hasBase64Images
             ? replaceBase64ImagesWithUrls(body, tempRef)
@@ -1123,6 +1197,10 @@ class SimpleEmailTicketSystem {
     } catch (error) {
       console.error("❌ Error handling email:", error);
       throw error;
+    } finally {
+      if (lockedMessageId) {
+        this.inFlightMessageIds.delete(lockedMessageId);
+      }
     }
   }
 
@@ -1210,15 +1288,16 @@ class SimpleEmailTicketSystem {
         email_body_text: bodyText,
         comment_type: "Email",
         is_internal: false,
-        email_message_id: messageId,
+        email_message_id: messageId ? messageId.slice(0, 255) : undefined,
         attachment_urls,
       },
     });
 
     const safeBodyText = this.stripQuotedPlainText(bodyText || "");
     const words = safeBodyText ? safeBodyText.split(/\s+/) : [];
-    const sortComment =
+    const rawSortComment =
       words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
+    const sortComment = rawSortComment.slice(0, 950);
 
     const updateData: Record<string, any> = {
       updated_at: new Date(),
@@ -1240,15 +1319,31 @@ class SimpleEmailTicketSystem {
       }
     }
 
+    // Comment is already persisted with email_message_id above; isolate post-write tasks
+    // so a transient secondary failure cannot stall lastUid and cause infinite duplicate-skip retries.
     const postTasks: Promise<any>[] = [
-      prisma.tickets.update({
-        where: { id: ticket.id },
-        data: updateData,
-      }),
+      prisma.tickets
+        .update({
+          where: { id: ticket.id },
+          data: updateData,
+        })
+        .catch((err) =>
+          console.error(
+            `❌ Failed to update ticket #${ticket.ticket_number} metadata after email reply:`,
+            err,
+          ),
+        ),
     ];
 
     if (attachments && attachments.length > 0) {
-      postTasks.push(this.saveTicketAttachments(ticket.id, attachments));
+      postTasks.push(
+        this.saveTicketAttachments(ticket.id, attachments).catch((err) =>
+          console.error(
+            `❌ Failed to save attachments for email reply on #${ticket.ticket_number}:`,
+            err,
+          ),
+        ),
+      );
     }
 
     if (
@@ -1256,7 +1351,13 @@ class SimpleEmailTicketSystem {
       ticket.status === "Waiting for Customer Response"
     ) {
       postTasks.push(
-        BusinessHoursAwareSLAMonitoringService.resumeTicketSLA(ticket.id),
+        BusinessHoursAwareSLAMonitoringService.resumeTicketSLA(ticket.id).catch(
+          (err) =>
+            console.error(
+              `❌ Failed to resume SLA for ticket #${ticket.ticket_number}:`,
+              err,
+            ),
+        ),
       );
     }
 
@@ -1462,7 +1563,8 @@ class SimpleEmailTicketSystem {
     senderNames?: string,
     attachments?: any[],
   ): Promise<any> {
-    const ticketNumber = `${Date.now()}`;
+    // Use a collision-free temporary ticket_number because batch processing runs up to 5 emails in parallel
+    const ticketNumber = `TMP-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
     const slaPriorityId = await this.getDefaultSlaConfigId();
 
     const cleanedBody = this.cleanBody(body);
@@ -1472,8 +1574,9 @@ class SimpleEmailTicketSystem {
 
     const safeBodyText = (bodyText || "").trim();
     const words = safeBodyText ? safeBodyText.split(/\s+/) : [];
-    const sortDescription =
+    const rawSortDescription =
       words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
+    const sortDescription = rawSortDescription.slice(0, 950);
 
     const createdTicket = await prisma.tickets.create({
       data: {
@@ -1489,8 +1592,10 @@ class SimpleEmailTicketSystem {
         category_id: customer?.support_type || undefined,
         status: "New",
         source: "Email",
-        original_email_message_id: emailMessageId,
-        email_thread_id: threadId || emailMessageId,
+        original_email_message_id: emailMessageId ? emailMessageId.slice(0, 255) : undefined,
+        email_thread_id: (threadId || emailMessageId)
+          ? String(threadId || emailMessageId).slice(0, 255)
+          : undefined,
         attachment_urls,
       },
     });
