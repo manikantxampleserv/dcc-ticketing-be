@@ -15,6 +15,7 @@ import notificationService from "../v1/services/notification";
 import { isEmailAllowed } from "../utils/emailWhitelist";
 import { emitTicketCreated, emitTicketUpdated } from "../utils/realtime";
 import { loadEnv } from "../utils/env";
+import groupNotificationService from "../v1/services/groupNotification.service";
 
 loadEnv();
 
@@ -1190,7 +1191,7 @@ class SimpleEmailTicketSystem {
     const agentUser = !isCustomerEmail
       ? await prisma.users.findFirst({
         where: { email: senderEmail, is_active: true },
-        select: { id: true },
+        select: { id: true, first_name: true, last_name: true, email: true },
       })
       : null;
 
@@ -1274,6 +1275,54 @@ class SimpleEmailTicketSystem {
 
     await Promise.all(postTasks);
     emitTicketUpdated(ticket, "email_comment");
+
+    if (isCustomerEmail) {
+      const custDisplayName =
+        ticket.customer_name ||
+        `${ticket.customers?.first_name || ""} ${ticket.customers?.last_name || ""}`.trim() ||
+        senderEmail;
+      void groupNotificationService.notifyGroupByPurpose("customer_reply_received", {
+        ticket,
+        customerName: custDisplayName,
+        customerEmail: senderEmail,
+        performedByName: custDisplayName,
+        performedByEmail: senderEmail,
+        actionSummary: `Customer reply received on Ticket #${ticket.ticket_number} from ${custDisplayName}.`,
+        detailsHtml: cleanedBody,
+      });
+    } else {
+      const senderDisplayName = agentUser
+        ? `${agentUser.first_name || ""} ${agentUser.last_name || ""}`.trim() || senderEmail
+        : senderEmail;
+      void groupNotificationService.notifyGroupByPurpose("ticket_comment_added", {
+        ticket,
+        performedByName: senderDisplayName,
+        performedByEmail: senderEmail,
+        extraFields: [{ label: "Comment Type", value: "Email Reply" }],
+        actionSummary: `Email reply added to Ticket #${ticket.ticket_number} by ${senderDisplayName}.`,
+        detailsHtml: cleanedBody,
+      });
+    }
+
+    if (shouldReopen) {
+      void groupNotificationService.notifyGroupByPurpose("ticket_status_changed", {
+        ticket: { ...ticket, status: "Open" },
+        status: "Open",
+        previousStatus: ticket.status,
+        performedByEmail: senderEmail,
+        actionSummary: `Ticket #${ticket.ticket_number} status changed from "${ticket.status}" to "Open" following customer reply.`,
+      });
+
+      if (ticket.status === "Resolved" || ticket.status === "Closed") {
+        void groupNotificationService.notifyGroupByPurpose("ticket_reopened", {
+          ticket: { ...ticket, status: "Open" },
+          status: "Open",
+          previousStatus: ticket.status,
+          performedByEmail: senderEmail,
+          actionSummary: `Ticket #${ticket.ticket_number} was automatically reopened from "${ticket.status}" by customer email reply.`,
+        });
+      }
+    }
   }
 
   private async processEmailAttachments(
@@ -1435,7 +1484,7 @@ class SimpleEmailTicketSystem {
         sort_description: sortDescription,
         priority: slaPriorityId,
         category_id: customer?.support_type || undefined,
-        status: "Open",
+        status: "New",
         source: "Email",
         original_email_message_id: emailMessageId,
         email_thread_id: threadId || emailMessageId,
@@ -1505,6 +1554,17 @@ class SimpleEmailTicketSystem {
     const [updatedTicket] = await postCreatePromise;
 
     emitTicketCreated(updatedTicket);
+
+    void groupNotificationService.notifyGroupByPurpose("ticket_created", {
+      ticket: updatedTicket,
+      customerName: senderNames || "",
+      customerEmail: senderEmail,
+      source: "Email",
+      performedByName: senderNames || senderEmail,
+      performedByEmail: senderEmail,
+      actionSummary: `New ticket #${updatedTicket.ticket_number} created from inbound email by ${senderNames || senderEmail}.`,
+      detailsHtml: updatedTicket.description || bodyText,
+    });
 
     return updatedTicket;
   }

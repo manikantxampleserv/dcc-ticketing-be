@@ -26,6 +26,7 @@ const emailImageExtractor_1 = require("../../types/emailImageExtractor");
 const realtime_1 = require("../../utils/realtime");
 const customerColumns_1 = require("../../utils/customerColumns");
 const rolePermissions_1 = require("../../utils/rolePermissions");
+const groupNotification_service_1 = __importDefault(require("../services/groupNotification.service"));
 const prisma = new client_1.PrismaClient();
 const serializeTicket = (ticket, includeDates = false) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s;
@@ -244,7 +245,7 @@ exports.generateSLAHistory = generateSLAHistory;
 exports.ticketController = {
     createTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a;
+            var _a, _b, _c, _d, _e;
             try {
                 const { customer_id, assigned_agent_id, category_id, subject, description, priority, status, source, sla_deadline, sla_status, first_response_at, resolved_at, closed_at, is_merged, reopen_count, time_spent_minutes, last_reopened_at, customer_satisfaction_rating, customer_feedback, tags, merged_into_ticket_id, support_level_id, } = req.body;
                 const assigned_by = Number((_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id);
@@ -265,7 +266,7 @@ exports.ticketController = {
                         subject,
                         description,
                         priority: priority !== null && priority !== void 0 ? priority : "Medium",
-                        status: status !== null && status !== void 0 ? status : "Open",
+                        status: status || "New",
                         source: source !== null && source !== void 0 ? source : "Email",
                         sla_deadline,
                         sla_status: sla_status !== null && sla_status !== void 0 ? sla_status : "Within",
@@ -344,6 +345,14 @@ exports.ticketController = {
                 // });
                 res.success("Ticket created successfully", serializeTicket(ticket, true), 201);
                 (0, realtime_1.emitTicketCreated)(ticket);
+                const actorName = `${((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.first_name) || ""} ${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.last_name) || ""}`.trim();
+                void groupNotification_service_1.default.notifyGroupByPurpose("ticket_created", {
+                    ticket,
+                    performedByName: actorName || undefined,
+                    performedByEmail: ((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.email) || undefined,
+                    actionSummary: `New ticket #${ticket.ticket_number} was created by ${actorName || ((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.email) || "User"}.`,
+                    detailsHtml: ticket.description,
+                });
             }
             catch (error) {
                 console.error(error);
@@ -513,12 +522,17 @@ exports.ticketController = {
     // },
     updateTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
+            var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t;
             try {
                 const id = Number(req.params.id);
                 const reason = req.body.reason || "";
                 const userId = Number((_a = req.user) === null || _a === void 0 ? void 0 : _a.id);
-                const existing = yield prisma.tickets.findUnique({ where: { id } });
+                const existing = yield prisma.tickets.findUnique({
+                    where: { id },
+                    include: {
+                        sla_priority: { select: { id: true, priority: true } },
+                    },
+                });
                 if (!existing) {
                     return res.error("Ticket not found", 404);
                 }
@@ -617,7 +631,7 @@ exports.ticketController = {
                             if (Array.isArray(parsed))
                                 existingUrls = parsed;
                         }
-                        catch (_o) {
+                        catch (_u) {
                             if (typeof existing.attachment_urls === "string" && existing.attachment_urls.trim()) {
                                 existingUrls = [existing.attachment_urls.trim()];
                             }
@@ -649,26 +663,73 @@ exports.ticketController = {
                     newStatus == "ReOpen"
                         ? Number(existing === null || existing === void 0 ? void 0 : existing.reopen_count) + 1
                         : existing === null || existing === void 0 ? void 0 : existing.reopen_count;
-                const commentText = newStatus === "Closed"
-                    ? `Ticket is closed , Remarks : "${reason}".`
-                    : newStatus === "Resolved"
-                        ? `Ticket is resolved , Remarks : "${reason}".`
-                        : "";
+                const isFromReply = req.body.from_reply === true ||
+                    String(req.body.from_reply).toLowerCase() === "true";
+                const trimmedReason = String(reason || "").trim();
+                const commentText = isFromReply
+                    ? newStatus === "Closed"
+                        ? "Ticket is closed."
+                        : newStatus === "Resolved"
+                            ? "Ticket is resolved."
+                            : newStatus && newStatus !== prevStatus
+                                ? `Ticket status changed from "${prevStatus}" to "${newStatus}".`
+                                : ""
+                    : newStatus === "Closed"
+                        ? trimmedReason
+                            ? `Ticket is closed , Remarks : "${trimmedReason}".`
+                            : "Ticket is closed."
+                        : newStatus === "Resolved"
+                            ? trimmedReason
+                                ? `Ticket is resolved , Remarks : "${trimmedReason}".`
+                                : "Ticket is resolved."
+                            : newStatus && newStatus !== prevStatus && trimmedReason
+                                ? `Ticket status changed from "${prevStatus}" to "${newStatus}" , Remarks : "${trimmedReason}".`
+                                : "";
+                const actorUserId = Number.isFinite(userId) && userId > 0 ? userId : undefined;
                 let ticket = {};
                 if (newStatus !== "Closed" && newStatus !== "Resolved") {
-                    ticket = yield prisma.tickets.update({
-                        where: { id },
-                        data: dataToUpdate,
-                        include: {
-                            users: true,
-                            customers: true,
-                            other_tickets: true,
-                            tickets: true,
-                            categories: true,
-                            agents_user: true,
-                            sla_priority: true,
-                        },
-                    });
+                    if (commentText) {
+                        const [updatedTicket] = yield prisma.$transaction([
+                            prisma.tickets.update({
+                                where: { id },
+                                data: dataToUpdate,
+                                include: {
+                                    users: true,
+                                    customers: true,
+                                    other_tickets: true,
+                                    tickets: true,
+                                    categories: true,
+                                    agents_user: true,
+                                    sla_priority: true,
+                                },
+                            }),
+                            prisma.ticket_comments.create({
+                                data: {
+                                    ticket_id: id,
+                                    user_id: actorUserId,
+                                    comment_text: commentText,
+                                    comment_type: "System",
+                                    is_internal: true,
+                                },
+                            }),
+                        ]);
+                        ticket = updatedTicket;
+                    }
+                    else {
+                        ticket = yield prisma.tickets.update({
+                            where: { id },
+                            data: dataToUpdate,
+                            include: {
+                                users: true,
+                                customers: true,
+                                other_tickets: true,
+                                tickets: true,
+                                categories: true,
+                                agents_user: true,
+                                sla_priority: true,
+                            },
+                        });
+                    }
                     // SLA pause / resume based on status
                     if (newStatus === "Waiting for Customer Response") {
                         yield SLAMonitoringService_1.BusinessHoursAwareSLAMonitoringService.pauseTicketSLA(id, "Waiting for customer response");
@@ -731,7 +792,9 @@ exports.ticketController = {
                     }
                     // Mark resolution SLA as completed (monitoring service will determine if breached)
                     yield exports.ticketController.handleSLACompletion(id, req.body.status);
-                    yield sendEmailComment_1.default.sendCommentEmailToCustomer(updatedTicket, Object.assign(Object.assign({}, comment), { mailInternal: true }), []);
+                    if (!isFromReply) {
+                        yield sendEmailComment_1.default.sendCommentEmailToCustomer(updatedTicket, Object.assign(Object.assign({}, comment), { mailInternal: true }), []);
+                    }
                     ticket = updatedTicket;
                 }
                 console.log("dataToUpdate.time_spent_minutes", dataToUpdate.time_spent_minutes, ticket === null || ticket === void 0 ? void 0 : ticket.customers, Number(((_g = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _g === void 0 ? void 0 : _g.l1_support_used_hours) || 0), Number((_h = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _h === void 0 ? void 0 : _h.l1_support_used_hours), Number(((_j = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _j === void 0 ? void 0 : _j.l1_support_used_hours) || 0) +
@@ -753,6 +816,80 @@ exports.ticketController = {
                 }
                 res.success("Ticket updated successfully", serializeTicket(ticket, true), 200);
                 (0, realtime_1.emitTicketUpdated)(ticket, "status_updated");
+                const updateActorName = `${((_o = req === null || req === void 0 ? void 0 : req.user) === null || _o === void 0 ? void 0 : _o.first_name) || ""} ${((_p = req === null || req === void 0 ? void 0 : req.user) === null || _p === void 0 ? void 0 : _p.last_name) || ""}`.trim();
+                const updateActorEmail = ((_q = req === null || req === void 0 ? void 0 : req.user) === null || _q === void 0 ? void 0 : _q.email) || undefined;
+                if (newStatus && newStatus !== prevStatus) {
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_status_changed", {
+                        ticket,
+                        status: newStatus,
+                        previousStatus: prevStatus,
+                        performedByName: updateActorName || undefined,
+                        performedByEmail: updateActorEmail,
+                        remarks: trimmedReason || undefined,
+                        actionSummary: `Ticket #${ticket.ticket_number} status changed from "${prevStatus}" to "${newStatus}".`,
+                    });
+                    if (newStatus === "Resolved") {
+                        void groupNotification_service_1.default.notifyGroupByPurpose("ticket_resolved", {
+                            ticket,
+                            status: newStatus,
+                            previousStatus: prevStatus,
+                            performedByName: updateActorName || undefined,
+                            performedByEmail: updateActorEmail,
+                            remarks: trimmedReason || undefined,
+                            actionSummary: `Ticket #${ticket.ticket_number} has been resolved.`,
+                        });
+                    }
+                    else if (newStatus === "Closed") {
+                        void groupNotification_service_1.default.notifyGroupByPurpose("ticket_closed", {
+                            ticket,
+                            status: newStatus,
+                            previousStatus: prevStatus,
+                            performedByName: updateActorName || undefined,
+                            performedByEmail: updateActorEmail,
+                            remarks: trimmedReason || undefined,
+                            actionSummary: `Ticket #${ticket.ticket_number} has been closed.`,
+                        });
+                    }
+                    else if ((newStatus === "Open" || newStatus === "ReOpen") &&
+                        (prevStatus === "Resolved" || prevStatus === "Closed")) {
+                        void groupNotification_service_1.default.notifyGroupByPurpose("ticket_reopened", {
+                            ticket,
+                            status: newStatus,
+                            previousStatus: prevStatus,
+                            performedByName: updateActorName || undefined,
+                            performedByEmail: updateActorEmail,
+                            remarks: trimmedReason || undefined,
+                            actionSummary: `Ticket #${ticket.ticket_number} was reopened from "${prevStatus}".`,
+                        });
+                    }
+                }
+                if (dataToUpdate.priority !== undefined &&
+                    Number(dataToUpdate.priority) !== Number(existing.priority)) {
+                    const prevPriorityLabel = ((_r = existing.sla_priority) === null || _r === void 0 ? void 0 : _r.priority) || String(existing.priority);
+                    const newPriorityLabel = ((_s = ticket === null || ticket === void 0 ? void 0 : ticket.sla_priority) === null || _s === void 0 ? void 0 : _s.priority) || String((ticket === null || ticket === void 0 ? void 0 : ticket.priority) || "");
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_priority_changed", {
+                        ticket,
+                        priority: newPriorityLabel,
+                        previousPriority: prevPriorityLabel,
+                        performedByName: updateActorName || undefined,
+                        performedByEmail: updateActorEmail,
+                        actionSummary: `Ticket #${ticket.ticket_number} priority changed from "${prevPriorityLabel}" to "${newPriorityLabel}".`,
+                    });
+                }
+                if (dataToUpdate.assigned_agent_id !== undefined &&
+                    dataToUpdate.assigned_agent_id !== null &&
+                    Number(dataToUpdate.assigned_agent_id) !== Number(existing.assigned_agent_id || 0)) {
+                    const newAgentName = (ticket === null || ticket === void 0 ? void 0 : ticket.agents_user)
+                        ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim()
+                        : "";
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_assigned", {
+                        ticket,
+                        performedByName: updateActorName || undefined,
+                        performedByEmail: updateActorEmail,
+                        remarks: reason || undefined,
+                        actionSummary: `Ticket #${ticket.ticket_number} was assigned to ${newAgentName || ((_t = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _t === void 0 ? void 0 : _t.email) || "an agent"}.`,
+                    });
+                }
             }
             catch (error) {
                 console.error(error);
@@ -838,7 +975,7 @@ exports.ticketController = {
     },
     actionsTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c;
+            var _a, _b, _c, _d, _e, _f;
             const ticketId = Number(req.params.id);
             const userId = Number((_a = req.user) === null || _a === void 0 ? void 0 : _a.id);
             const action = req.body.action;
@@ -988,6 +1125,55 @@ exports.ticketController = {
                     data: serializeTicket(updatedTicket, true),
                 });
                 (0, realtime_1.emitTicketUpdated)(updatedTicket, "actions_updated");
+                const actionActorName = `${((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.first_name) || ""} ${((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.last_name) || ""}`.trim();
+                const actionActorEmail = ((_f = req === null || req === void 0 ? void 0 : req.user) === null || _f === void 0 ? void 0 : _f.email) || undefined;
+                if (action === "Allocate") {
+                    const targetAgentName = agentDetails
+                        ? `${agentDetails.first_name || ""} ${agentDetails.last_name || ""}`.trim()
+                        : "";
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_assigned", {
+                        ticket: updatedTicket,
+                        assignedAgentName: targetAgentName || undefined,
+                        assignedAgentEmail: (agentDetails === null || agentDetails === void 0 ? void 0 : agentDetails.email) || undefined,
+                        performedByName: actionActorName || undefined,
+                        performedByEmail: actionActorEmail,
+                        remarks: reason || undefined,
+                        actionSummary: `Ticket #${updatedTicket.ticket_number} allocated to ${targetAgentName || (agentDetails === null || agentDetails === void 0 ? void 0 : agentDetails.email) || "agent"}.`,
+                    });
+                }
+                else if (action === "ReOpen") {
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_reopened", {
+                        ticket: updatedTicket,
+                        status: updatedTicket.status,
+                        previousStatus: existing.status,
+                        performedByName: actionActorName || undefined,
+                        performedByEmail: actionActorEmail,
+                        remarks: reason || undefined,
+                        actionSummary: `Ticket #${updatedTicket.ticket_number} was reopened.`,
+                    });
+                }
+                else if (action === "Merge") {
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_merged", {
+                        ticket: updatedTicket,
+                        status: updatedTicket.status,
+                        previousStatus: existing.status,
+                        performedByName: actionActorName || undefined,
+                        performedByEmail: actionActorEmail,
+                        remarks: reason || undefined,
+                        actionSummary: `Ticket #${updatedTicket.ticket_number} was merged.`,
+                    });
+                }
+                if (updatedTicket.status && updatedTicket.status !== existing.status) {
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_status_changed", {
+                        ticket: updatedTicket,
+                        status: updatedTicket.status,
+                        previousStatus: existing.status,
+                        performedByName: actionActorName || undefined,
+                        performedByEmail: actionActorEmail,
+                        remarks: reason || undefined,
+                        actionSummary: `Ticket #${updatedTicket.ticket_number} status changed from "${existing.status}" to "${updatedTicket.status}".`,
+                    });
+                }
             }
             catch (err) {
                 console.error("actionsTicket error:", err);
@@ -1004,7 +1190,7 @@ exports.ticketController = {
     },
     mergeTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a;
+            var _a, _b, _c, _d, _e;
             const ticketId = Number(req.params.id);
             const userId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id;
             const parentId = Number(req.body.parent_id);
@@ -1071,6 +1257,26 @@ exports.ticketController = {
                     data: serializeTicket(updatedTicket, true),
                 });
                 (0, realtime_1.emitTicketUpdated)(updatedTicket, "merged");
+                const mergeActorName = `${((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.first_name) || ""} ${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.last_name) || ""}`.trim();
+                void groupNotification_service_1.default.notifyGroupByPurpose("ticket_merged", {
+                    ticket: updatedTicket,
+                    performedByName: mergeActorName || undefined,
+                    performedByEmail: ((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.email) || undefined,
+                    extraFields: [
+                        {
+                            label: "Parent Ticket",
+                            value: `#${existing.ticket_number} (${existing.subject})`,
+                        },
+                    ],
+                    actionSummary: `Ticket #${updatedTicket.ticket_number} was merged into parent ticket #${existing.ticket_number}.`,
+                });
+                void groupNotification_service_1.default.notifyGroupByPurpose("ticket_status_changed", {
+                    ticket: updatedTicket,
+                    status: "Merged",
+                    performedByName: mergeActorName || undefined,
+                    performedByEmail: ((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.email) || undefined,
+                    actionSummary: `Ticket #${updatedTicket.ticket_number} status changed to "Merged".`,
+                });
             }
             catch (err) {
                 console.error("mergeTicket error:", err);
@@ -1089,7 +1295,7 @@ exports.ticketController = {
     },
     addCCTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a;
+            var _a, _b, _c, _d, _e;
             try {
                 const ticketId = Number(req.params.id);
                 const currentUserId = Number((_a = req.user) === null || _a === void 0 ? void 0 : _a.id);
@@ -1296,6 +1502,25 @@ exports.ticketController = {
                 }
                 res.success("Ticket updated successfully", serializeTicket(finalTicket, true), 200);
                 (0, realtime_1.emitTicketUpdated)(finalTicket, "cc_updated");
+                if (txOps.length > 0 && finalTicket) {
+                    const ccActorName = `${((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.first_name) || ""} ${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.last_name) || ""}`.trim();
+                    const ccSummaryParts = [];
+                    if (addedUserEmails.length > 0)
+                        ccSummaryParts.push(`Added Users: ${addedUserEmails.join(", ")}`);
+                    if (otherEmails.length > 0)
+                        ccSummaryParts.push(`External Emails: ${otherEmails.join(", ")}`);
+                    if (((_d = req.body.delete_user_ids) === null || _d === void 0 ? void 0 : _d.length) > 0)
+                        ccSummaryParts.push(`Removed ${req.body.delete_user_ids.length} CC entry(s)`);
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_cc_updated", {
+                        ticket: finalTicket,
+                        performedByName: ccActorName || undefined,
+                        performedByEmail: ((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.email) || undefined,
+                        actionSummary: `CC recipients updated on Ticket #${finalTicket.ticket_number}.`,
+                        extraFields: ccSummaryParts.length
+                            ? [{ label: "CC Changes", value: ccSummaryParts.join(" | ") }]
+                            : undefined,
+                    });
+                }
             }
             catch (error) {
                 console.error(error);
@@ -1505,6 +1730,7 @@ exports.ticketController = {
     },
     deleteTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b, _c, _d, _e, _f;
             try {
                 const { id, ids } = req.body;
                 if (id && !isNaN(Number(id))) {
@@ -1513,6 +1739,11 @@ exports.ticketController = {
                         where: { id: ticketId },
                         select: {
                             id: true,
+                            ticket_number: true,
+                            subject: true,
+                            status: true,
+                            customer_name: true,
+                            customer_email: true,
                             attachment_urls: true,
                             description: true,
                             ticket_attachments: { select: { file_path: true } },
@@ -1529,6 +1760,18 @@ exports.ticketController = {
                     yield prisma.tickets.delete({ where: { id: ticketId } });
                     yield (0, blackbaze_1.deleteFilesFromBackblaze)(filesToDelete);
                     (0, realtime_1.emitTicketUpdated)(ticketId, "deleted");
+                    const deleteActorName = `${((_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.first_name) || ""} ${((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.last_name) || ""}`.trim();
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_deleted", {
+                        ticketId: ticket.id,
+                        ticketNumber: ticket.ticket_number,
+                        subject: ticket.subject,
+                        status: ticket.status,
+                        customerName: ticket.customer_name,
+                        customerEmail: ticket.customer_email,
+                        performedByName: deleteActorName || undefined,
+                        performedByEmail: ((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.email) || undefined,
+                        actionSummary: `Ticket #${ticket.ticket_number} ("${ticket.subject}") was deleted.`,
+                    });
                     res.success(`Ticket with id ${id} deleted successfully`, 200);
                     return;
                 }
@@ -1544,6 +1787,11 @@ exports.ticketController = {
                         where: { id: { in: numericIds } },
                         select: {
                             id: true,
+                            ticket_number: true,
+                            subject: true,
+                            status: true,
+                            customer_name: true,
+                            customer_email: true,
                             attachment_urls: true,
                             description: true,
                             ticket_attachments: { select: { file_path: true } },
@@ -1562,6 +1810,20 @@ exports.ticketController = {
                     });
                     yield (0, blackbaze_1.deleteFilesFromBackblaze)(filesToDelete);
                     existingTickets.forEach((t) => (0, realtime_1.emitTicketUpdated)(t.id, "deleted"));
+                    const bulkDeleteActorName = `${((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.first_name) || ""} ${((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.last_name) || ""}`.trim();
+                    for (const t of existingTickets) {
+                        void groupNotification_service_1.default.notifyGroupByPurpose("ticket_deleted", {
+                            ticketId: t.id,
+                            ticketNumber: t.ticket_number,
+                            subject: t.subject,
+                            status: t.status,
+                            customerName: t.customer_name,
+                            customerEmail: t.customer_email,
+                            performedByName: bulkDeleteActorName || undefined,
+                            performedByEmail: ((_f = req === null || req === void 0 ? void 0 : req.user) === null || _f === void 0 ? void 0 : _f.email) || undefined,
+                            actionSummary: `Ticket #${t.ticket_number} ("${t.subject}") was deleted.`,
+                        });
+                    }
                     res.success(`${deletedTickets.count} tickets deleted successfully`, 200);
                     return;
                 }
@@ -1705,9 +1967,12 @@ exports.ticketController = {
                     filters.assigned_agent_id = null;
                 }
                 if (assigned_agent_id) {
-                    filters.assigned_agent_id = {
-                        equals: Number(assigned_agent_id),
-                    };
+                    const parsedAgentId = Number(assigned_agent_id);
+                    if (!Number.isNaN(parsedAgentId) && parsedAgentId > 0) {
+                        filters.assigned_agent_id = {
+                            equals: parsedAgentId,
+                        };
+                    }
                 }
                 if (customer_id) {
                     const custIdNum = Number(customer_id);
@@ -2055,9 +2320,12 @@ exports.ticketController = {
                     filters.assigned_agent_id = null;
                 }
                 if (assigned_agent_id) {
-                    filters.assigned_agent_id = {
-                        equals: Number(assigned_agent_id),
-                    };
+                    const parsedAgentId = Number(assigned_agent_id);
+                    if (!Number.isNaN(parsedAgentId) && parsedAgentId > 0) {
+                        filters.assigned_agent_id = {
+                            equals: parsedAgentId,
+                        };
+                    }
                 }
                 if (customer_id) {
                     const custIdNum = Number(customer_id);
@@ -2376,9 +2644,12 @@ exports.ticketController = {
                     };
                 }
                 if (assigned_agent_id) {
-                    filters.assigned_agent_id = {
-                        equals: Number(assigned_agent_id),
-                    };
+                    const parsedAgentId = Number(assigned_agent_id);
+                    if (!Number.isNaN(parsedAgentId) && parsedAgentId > 0) {
+                        filters.assigned_agent_id = {
+                            equals: parsedAgentId,
+                        };
+                    }
                 }
                 if (priorityFilter) {
                     filters.sla_priority = {
@@ -2686,20 +2957,37 @@ exports.ticketController = {
                 (0, realtime_1.emitTicketUpdated)(ticket, "comment_created");
                 // ───────────────── BACKGROUND TASKS ─────────────────
                 setImmediate(() => __awaiter(this, void 0, void 0, function* () {
-                    var _a, _b, _c;
+                    var _a, _b, _c, _d, _e, _f, _g;
                     try {
                         // 📧 Email (async)
                         sendEmailComment_1.default.sendCommentEmailToCustomer(serializeTicket(ticket), Object.assign(Object.assign({}, comment), { imageUrls, mailInternal: new_is_internal, senderUserId: user_id ? Number(user_id) : (_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id, includeSignature: shouldIncludeSignature }), additionalEmails).catch(console.error);
+                        const commentAuthorName = (comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users)
+                            ? `${comment.ticket_comment_users.first_name || ""} ${comment.ticket_comment_users.last_name || ""}`.trim()
+                            : `${((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.first_name) || ""} ${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.last_name) || ""}`.trim();
+                        const commentAuthorEmail = ((_d = comment === null || comment === void 0 ? void 0 : comment.ticket_comment_users) === null || _d === void 0 ? void 0 : _d.email) || ((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.email) || undefined;
+                        void groupNotification_service_1.default.notifyGroupByPurpose("ticket_comment_added", {
+                            ticket,
+                            performedByName: commentAuthorName || undefined,
+                            performedByEmail: commentAuthorEmail,
+                            extraFields: [
+                                {
+                                    label: "Comment Type",
+                                    value: new_is_internal ? "Internal Note" : "Public Reply",
+                                },
+                            ],
+                            actionSummary: `${commentAuthorName || "An agent"} added a ${new_is_internal ? "internal note" : "public reply"} on Ticket #${ticket.ticket_number}.`,
+                            detailsHtml: new_comment_text,
+                        });
                         // ⏱ SLA & ticket update (async)
                         // const countComment = await prisma.ticket_comments.count()
                         // After successfully creating the comment and before ticket update
                         const isAssignedAgent = (ticket === null || ticket === void 0 ? void 0 : ticket.assigned_agent_id) &&
-                            ((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.id) === ticket.assigned_agent_id;
+                            ((_f = req === null || req === void 0 ? void 0 : req.user) === null || _f === void 0 ? void 0 : _f.id) === ticket.assigned_agent_id;
                         const isFirstAgentResponse = !ticket.first_response_at &&
                             isAssignedAgent &&
                             !comment.is_internal;
                         // &&        !new_is_internal;
-                        if (isFirstAgentResponse && ((_c = ticket.ticket_sla_history) === null || _c === void 0 ? void 0 : _c.length)) {
+                        if (isFirstAgentResponse && ((_g = ticket.ticket_sla_history) === null || _g === void 0 ? void 0 : _g.length)) {
                             const responseSLA = ticket.ticket_sla_history.find((sla) => sla.sla_type === "Response" && sla.status === "Pending");
                             if (responseSLA) {
                                 let statusToUpdate = "Met";
@@ -2870,6 +3158,7 @@ exports.ticketController = {
                         groupMap.set(targetUser.id, {
                             user: Object.assign(Object.assign({}, targetUser), { isSupportHead: targetUser.id === supportHeadUser.id }),
                             totalUnsolved: 0,
+                            newCount: 0,
                             openCount: 0,
                             inProgressCount: 0,
                             breachedCount: 0,
@@ -2879,9 +3168,12 @@ exports.ticketController = {
                     }
                     const group = groupMap.get(targetUser.id);
                     group.totalUnsolved += 1;
-                    if ((t.status || "").toLowerCase() === "open")
+                    const stLower = (t.status || "").toLowerCase();
+                    if (stLower === "new")
+                        group.newCount += 1;
+                    if (stLower === "open")
                         group.openCount += 1;
-                    if ((t.status || "").toLowerCase() === "in progress") {
+                    if (stLower === "in progress") {
                         group.inProgressCount += 1;
                     }
                     if (isBreached)

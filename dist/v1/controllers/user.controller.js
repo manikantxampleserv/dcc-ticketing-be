@@ -571,6 +571,7 @@ function deleteUsersSafely(targetIds) {
                 tx.ticket_reopens.deleteMany({
                     where: { reopened_by: { in: targetIds } },
                 }),
+                tx.$executeRawUnsafe(`IF OBJECT_ID('notification_group_members', 'U') IS NOT NULL DELETE FROM notification_group_members WHERE user_id IN (${targetIds.join(",")});`),
             ]);
             return tx.users.deleteMany({
                 where: { id: { in: targetIds } },

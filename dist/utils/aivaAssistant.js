@@ -362,7 +362,7 @@ function gatherTicketingContext(question, userId) {
         const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
         const [totalTickets, openCount, inProgressCount, resolvedCount, closedCount, breachedCount, unassignedCount, todayCount, yearCount,] = yield Promise.all([
             prisma_config_1.default.tickets.count({ where: scopeWhere }),
-            prisma_config_1.default.tickets.count({ where: Object.assign(Object.assign({}, scopeWhere), { status: "Open" }) }),
+            prisma_config_1.default.tickets.count({ where: Object.assign(Object.assign({}, scopeWhere), { status: { in: ["New", "Open"] } }) }),
             prisma_config_1.default.tickets.count({ where: Object.assign(Object.assign({}, scopeWhere), { status: "In Progress" }) }),
             prisma_config_1.default.tickets.count({ where: Object.assign(Object.assign({}, scopeWhere), { status: "Resolved" }) }),
             prisma_config_1.default.tickets.count({ where: Object.assign(Object.assign({}, scopeWhere), { status: "Closed" }) }),
@@ -388,6 +388,9 @@ function gatherTicketingContext(question, userId) {
         else if (qLower.includes("unassigned")) {
             recentTicketWhere.assigned_agent_id = null;
             recentTicketWhere.status = { notIn: ["Closed", "Resolved"] };
+        }
+        else if (qLower.includes("new")) {
+            recentTicketWhere.status = "New";
         }
         else if (qLower.includes("open")) {
             recentTicketWhere.status = "Open";

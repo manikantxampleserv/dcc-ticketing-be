@@ -17,6 +17,7 @@ exports.getFrontendBaseUrl = getFrontendBaseUrl;
 const client_1 = require("@prisma/client");
 const sendEmailComment_1 = __importDefault(require("../../types/sendEmailComment"));
 const realtime_1 = require("../../utils/realtime");
+const groupNotification_service_1 = __importDefault(require("../services/groupNotification.service"));
 const jwt = require("jsonwebtoken");
 const prisma = new client_1.PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -43,6 +44,8 @@ function getFeedback(req, res) {
                 return;
             }
             const { ticketId /*, email*/ } = payload;
+            let feedbackTicketSnapshot = null;
+            let feedbackNextStatus = "";
             yield prisma.$transaction((tx) => __awaiter(this, void 0, void 0, function* () {
                 var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
                 // 1) Make sure ticket exists and is still awaiting feedback (status = 'Resolved')
@@ -143,8 +146,43 @@ The ticket remains assigned to Agent ${(_h = ticket === null || ticket === void 
                         data: { closed_at: new Date() },
                     });
                 }
+                feedbackTicketSnapshot = ticket;
+                feedbackNextStatus = nextStatus;
             }));
             (0, realtime_1.emitTicketUpdated)(ticketId, "customer_feedback");
+            if (feedbackTicketSnapshot) {
+                const ratingLabel = score === 1 ? "Satisfied" : "Not Satisfied";
+                const updatedSnapshot = Object.assign(Object.assign({}, feedbackTicketSnapshot), { status: feedbackNextStatus });
+                void groupNotification_service_1.default.notifyGroupByPurpose("customer_feedback", {
+                    ticket: updatedSnapshot,
+                    status: feedbackNextStatus,
+                    previousStatus: "Resolved",
+                    extraFields: [{ label: "Feedback Rating", value: ratingLabel }],
+                    actionSummary: `Customer submitted feedback (${ratingLabel}) on Ticket #${feedbackTicketSnapshot.ticket_number}.`,
+                });
+                void groupNotification_service_1.default.notifyGroupByPurpose("ticket_status_changed", {
+                    ticket: updatedSnapshot,
+                    status: feedbackNextStatus,
+                    previousStatus: "Resolved",
+                    actionSummary: `Ticket #${feedbackTicketSnapshot.ticket_number} status changed from "Resolved" to "${feedbackNextStatus}" via customer feedback.`,
+                });
+                if (feedbackNextStatus === "Closed") {
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_closed", {
+                        ticket: updatedSnapshot,
+                        status: "Closed",
+                        previousStatus: "Resolved",
+                        actionSummary: `Ticket #${feedbackTicketSnapshot.ticket_number} was closed after customer confirmed satisfaction.`,
+                    });
+                }
+                else if (feedbackNextStatus === "ReOpen") {
+                    void groupNotification_service_1.default.notifyGroupByPurpose("ticket_reopened", {
+                        ticket: updatedSnapshot,
+                        status: "ReOpen",
+                        previousStatus: "Resolved",
+                        actionSummary: `Ticket #${feedbackTicketSnapshot.ticket_number} was reopened due to customer dissatisfaction.`,
+                    });
+                }
+            }
             // Thank-you page with optional comment form
             res.send(`
 <!DOCTYPE html>

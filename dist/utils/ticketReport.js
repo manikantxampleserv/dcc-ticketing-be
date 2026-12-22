@@ -17,7 +17,7 @@ const MONTH_NAMES = [
 ];
 const normalizeBucket = (status) => {
     const s = (status || "").toLowerCase();
-    if (s === "open")
+    if (s === "open" || s === "new")
         return "open";
     if (s === "in progress")
         return "in_progress";

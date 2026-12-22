@@ -140,7 +140,7 @@ export const dashboardController = {
       });
 
       const openTickets = await prisma.tickets.count({
-        where: { ...filter, status: "Open" },
+        where: { ...filter, status: { in: ["New", "Open"] } },
       });
       const progressTickets = await prisma.tickets.count({
         where: { ...filter, status: "In Progress" },
@@ -305,10 +305,10 @@ export const dashboardController = {
           csatCount++;
         }
 
-        const st = t.status || "Open";
+        const st = t.status || "New";
         const stLower = st.toLowerCase();
         statusMap.set(st, (statusMap.get(st) || 0) + 1);
-        if (stLower === "open") openCount++;
+        if (stLower === "new" || stLower === "open") openCount++;
         else if (stLower === "in progress") inProgressCount++;
         else if (stLower === "resolved") resolvedCount++;
         else if (stLower === "closed") closedCount++;

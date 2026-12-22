@@ -1,6 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import emailService from "types/sendEmailComment";
 import { emitTicketUpdated } from "../../utils/realtime";
+import groupNotificationService from "../services/groupNotification.service";
 
 const jwt = require("jsonwebtoken");
 const prisma = new PrismaClient();
@@ -34,6 +35,9 @@ export async function getFeedback(req: any, res: any): Promise<void> {
       ticketId: number;
       email?: string;
     };
+
+    let feedbackTicketSnapshot: any = null;
+    let feedbackNextStatus = "";
 
     await prisma.$transaction(async (tx) => {
       // 1) Make sure ticket exists and is still awaiting feedback (status = 'Resolved')
@@ -149,9 +153,51 @@ The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket
           data: { closed_at: new Date() },
         });
       }
+
+      feedbackTicketSnapshot = ticket;
+      feedbackNextStatus = nextStatus;
     });
 
     emitTicketUpdated(ticketId, "customer_feedback");
+
+    if (feedbackTicketSnapshot) {
+      const ratingLabel = score === 1 ? "Satisfied" : "Not Satisfied";
+      const updatedSnapshot = {
+        ...feedbackTicketSnapshot,
+        status: feedbackNextStatus,
+      };
+
+      void groupNotificationService.notifyGroupByPurpose("customer_feedback", {
+        ticket: updatedSnapshot,
+        status: feedbackNextStatus,
+        previousStatus: "Resolved",
+        extraFields: [{ label: "Feedback Rating", value: ratingLabel }],
+        actionSummary: `Customer submitted feedback (${ratingLabel}) on Ticket #${feedbackTicketSnapshot.ticket_number}.`,
+      });
+
+      void groupNotificationService.notifyGroupByPurpose("ticket_status_changed", {
+        ticket: updatedSnapshot,
+        status: feedbackNextStatus,
+        previousStatus: "Resolved",
+        actionSummary: `Ticket #${feedbackTicketSnapshot.ticket_number} status changed from "Resolved" to "${feedbackNextStatus}" via customer feedback.`,
+      });
+
+      if (feedbackNextStatus === "Closed") {
+        void groupNotificationService.notifyGroupByPurpose("ticket_closed", {
+          ticket: updatedSnapshot,
+          status: "Closed",
+          previousStatus: "Resolved",
+          actionSummary: `Ticket #${feedbackTicketSnapshot.ticket_number} was closed after customer confirmed satisfaction.`,
+        });
+      } else if (feedbackNextStatus === "ReOpen") {
+        void groupNotificationService.notifyGroupByPurpose("ticket_reopened", {
+          ticket: updatedSnapshot,
+          status: "ReOpen",
+          previousStatus: "Resolved",
+          actionSummary: `Ticket #${feedbackTicketSnapshot.ticket_number} was reopened due to customer dissatisfaction.`,
+        });
+      }
+    }
 
     // Thank-you page with optional comment form
     res.send(`

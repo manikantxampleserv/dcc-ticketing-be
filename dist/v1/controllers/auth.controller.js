@@ -331,7 +331,7 @@ function getProfile(req, res) {
                 orderBy: { updated_at: "desc" },
             });
             const totals = userTicketsForStats.length;
-            const ActiveTotals = userTicketsForStats.filter((t) => ["open", "in progress"].includes((t.status || "").toLowerCase())).length;
+            const ActiveTotals = userTicketsForStats.filter((t) => ["new", "open", "in progress"].includes((t.status || "").toLowerCase())).length;
             const resolvedTotals = userTicketsForStats.filter((t) => ["resolved", "closed"].includes((t.status || "").toLowerCase())).length;
             const responseDurationsHours = userTicketsForStats
                 .filter((t) => t.first_response_at && t.created_at)

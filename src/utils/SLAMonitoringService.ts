@@ -6,6 +6,7 @@ import { BusinessHoursSLACalculator } from "./BussinessHoursSLACalculation";
 import { title } from "process";
 import emailService from "types/sendEmailComment";
 import { ZendeskTicketImportService } from "./ZendeskTicketImportService";
+import groupNotificationService from "../v1/services/groupNotification.service";
 
 const prisma = new PrismaClient();
 
@@ -284,6 +285,18 @@ export class BusinessHoursAwareSLAMonitoringService {
           } catch (emailErr) {
             console.error("❌ Failed to send SLA breach email:", emailErr);
           }
+
+          void groupNotificationService.notifyGroupByPurpose("sla_breached", {
+            ticket: { ...ticket, sla_status: "Breached" },
+            actionSummary: `SLA Breached on Ticket #${ticket.ticket_number} (${sla.sla_type} SLA). Assigned Agent: ${agentName}.`,
+            extraFields: [
+              { label: "SLA Type", value: sla.sla_type },
+              {
+                label: "Overdue By",
+                value: `${Math.max(0, Math.floor(Math.abs(delta) / 60000))} minute(s)`,
+              },
+            ],
+          });
         }
       }
       // Due‐soon alert
@@ -300,15 +313,14 @@ export class BusinessHoursAwareSLAMonitoringService {
 
         if (delta <= threshold && !this.sentNotifications.has(warningKey)) {
           this.sentNotifications.add(warningKey);
+          const minutesLeft = Math.ceil(delta / 60000);
 
           // Add system comment
           await prisma.ticket_comments.create({
             data: {
               ticket_id: ticket.id,
               user_id: null,
-              comment_text: `⚠️ ${sla.sla_type.toUpperCase()} SLA due in ${Math.ceil(
-                delta / 60000,
-              )} minutes`,
+              comment_text: `⚠️ ${sla.sla_type.toUpperCase()} SLA due in ${minutesLeft} minutes`,
               comment_type: "System",
               is_internal: true,
             },
@@ -318,10 +330,17 @@ export class BusinessHoursAwareSLAMonitoringService {
             ticket_id: ticket.id,
             userId: ticket.assigned_agent_id,
             title: `SLA Warning - ${ticket.ticket_number}`,
-            message: `The ${sla.sla_type} SLA is due in ${Math.ceil(
-              delta / 60000,
-            )} minutes.`,
+            message: `The ${sla.sla_type} SLA is due in ${minutesLeft} minutes.`,
             type: "sla_warning",
+          });
+
+          void groupNotificationService.notifyGroupByPurpose("sla_warning", {
+            ticket,
+            actionSummary: `SLA Warning: Ticket #${ticket.ticket_number} (${sla.sla_type} SLA) is due in ${minutesLeft} minute(s).`,
+            extraFields: [
+              { label: "SLA Type", value: sla.sla_type },
+              { label: "Time Remaining", value: `${minutesLeft} minute(s)` },
+            ],
           });
         }
       }

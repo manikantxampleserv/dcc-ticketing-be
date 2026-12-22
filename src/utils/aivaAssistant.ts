@@ -451,7 +451,7 @@ async function gatherTicketingContext(question: string, userId: number) {
     yearCount,
   ] = await Promise.all([
     prisma.tickets.count({ where: scopeWhere }),
-    prisma.tickets.count({ where: { ...scopeWhere, status: "Open" } }),
+    prisma.tickets.count({ where: { ...scopeWhere, status: { in: ["New", "Open"] } } }),
     prisma.tickets.count({ where: { ...scopeWhere, status: "In Progress" } }),
     prisma.tickets.count({ where: { ...scopeWhere, status: "Resolved" } }),
     prisma.tickets.count({ where: { ...scopeWhere, status: "Closed" } }),
@@ -485,6 +485,8 @@ async function gatherTicketingContext(question: string, userId: number) {
   } else if (qLower.includes("unassigned")) {
     recentTicketWhere.assigned_agent_id = null;
     recentTicketWhere.status = { notIn: ["Closed", "Resolved"] };
+  } else if (qLower.includes("new")) {
+    recentTicketWhere.status = "New";
   } else if (qLower.includes("open")) {
     recentTicketWhere.status = "Open";
   } else if (qLower.includes("in progress")) {

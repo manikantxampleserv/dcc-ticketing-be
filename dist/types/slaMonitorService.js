@@ -15,6 +15,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 // services/slaMonitor.ts
 const client_1 = require("@prisma/client");
 const notification_1 = __importDefault(require("../v1/services/notification"));
+const groupNotification_service_1 = __importDefault(require("../v1/services/groupNotification.service"));
 const prisma = new client_1.PrismaClient();
 class SLAMonitor {
     constructor() {
@@ -111,6 +112,14 @@ class SLAMonitor {
                     customerName: ticket.customer_name || ticket.customer_email,
                 });
             }
+            void groupNotification_service_1.default.notifyGroupByPurpose("sla_warning", {
+                ticket,
+                actionSummary: `SLA Warning: Ticket #${ticket.ticket_number} has reached ${Math.round(percentUsed)}% of SLA time (${this.formatTime(remaining)} remaining).`,
+                extraFields: [
+                    { label: "SLA Used", value: `${Math.round(percentUsed)}%` },
+                    { label: "Time Remaining", value: this.formatTime(remaining) },
+                ],
+            });
         });
     }
     formatTime(ms) {

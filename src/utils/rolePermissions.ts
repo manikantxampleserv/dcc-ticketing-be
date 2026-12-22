@@ -74,6 +74,12 @@ export const APP_SECTIONS: AppSectionDefinition[] = [
     description: "Manage default organization profile and email signature",
     routes: ["/companies"],
   },
+  {
+    key: "group-by",
+    label: "Group By",
+    description: "Create purpose-based user groups to send automatic ticket operation emails",
+    routes: ["/group-by"],
+  },
 ];
 
 export const ALL_SECTION_KEYS = APP_SECTIONS.map((s) => s.key);

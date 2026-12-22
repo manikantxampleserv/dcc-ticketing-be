@@ -157,18 +157,36 @@ class EmailService {
         },
       });
 
-      if (!emailConfiguration) {
-        throw new Error(
-          `No active email configuration found for logInst: ${this.logInst}`,
-        );
+      if (emailConfiguration) {
+        this.cachedConfig = emailConfiguration as EmailConfigurationRecord;
+        this.configFetchedAt = now;
+        console.log(`📧 Loaded email config for logInst: ${this.logInst}`);
+        return this.cachedConfig;
       }
 
-      this.cachedConfig = emailConfiguration as EmailConfigurationRecord;
-      this.configFetchedAt = now;
-      console.log(`📧 Loaded email config for logInst: ${this.logInst}`);
+      if (process.env.SMTP_USERNAME && process.env.SMTP_PASSWORD) {
+        const envHost =
+          process.env.SMTP_HOST || process.env.MAIL_HOST || "smtp.gmail.com";
+        const envPort = parseInt(process.env.SMTP_PORT || "587", 10) || 587;
+        this.cachedConfig = {
+          id: 0,
+          log_inst: this.logInst,
+          username: process.env.SMTP_USERNAME,
+          password: process.env.SMTP_PASSWORD,
+          smtp_server: envHost,
+          smtp_port: envPort,
+          enable_tls: true,
+          from_email:
+            process.env.SMTP_FROM_EMAIL || process.env.SMTP_USERNAME || "",
+          from_name: "Doubleclick Consulting Limited",
+        };
+        this.configFetchedAt = now;
+        return this.cachedConfig;
+      }
 
-      // ✅ Return the configuration as-is from database
-      return this.cachedConfig;
+      throw new Error(
+        `No active email configuration found for logInst: ${this.logInst}`,
+      );
     } catch (error) {
       console.error(
         `❌ Error loading email configuration for logInst ${this.logInst}:`,
@@ -769,13 +787,14 @@ class EmailService {
             }
             ${imageHtml || ""}
             ${signatureHtml || ""}
+            ${!isInternalNote ? companyFooterHtml || "" : ""}
           </td>
         </tr>`;
 
       const cardFooterHtml = !isInternalNote
         ? `Simply <strong style="color:#334155;">reply directly to this email</strong> to add comments or attachments to Ticket #${escapeEmailHtml(
             ticket.ticket_number,
-          )}.${companyFooterHtml || ""}`
+          )}.`
         : "";
 
       return renderEmailDocument({
@@ -1193,6 +1212,52 @@ class EmailService {
   //     return `<div>Error loading conversation history</div>`;
   //   }
   // }
+
+  /**
+   * Sends a direct internal/group notification email using the active SMTP transporter.
+   * Internal users are not filtered by customer email whitelist settings.
+   */
+  public async sendDirectEmail(options: {
+    to: string[];
+    subject: string;
+    html: string;
+    text?: string;
+    headers?: Record<string, string>;
+  }): Promise<boolean> {
+    try {
+      const recipients = normalizeUniqueEmails(options.to || []);
+      if (recipients.length === 0) return false;
+
+      await this.ensureTransporter();
+      if (!this.transporter) {
+        throw new Error("Email transporter not available");
+      }
+
+      const config = await this.loadEmailConfiguration();
+      const fromEmail =
+        config.from_email ||
+        config.username ||
+        process.env.SMTP_FROM_EMAIL ||
+        process.env.SMTP_USERNAME ||
+        "";
+      const fromName = config.from_name || "Doubleclick Consulting Limited";
+
+      await this.transporter.sendMail({
+        from: `"${fromName}" <${fromEmail}>`,
+        replyTo: fromEmail,
+        to: recipients,
+        subject: options.subject,
+        html: options.html,
+        ...(options.text ? { text: options.text } : {}),
+        ...(options.headers ? { headers: options.headers } : {}),
+      });
+
+      return true;
+    } catch (error) {
+      console.error("❌ Error sending direct group notification email:", error);
+      return false;
+    }
+  }
 
   // ✅ Test email connection
   async testConnection(): Promise<boolean> {

@@ -1,6 +1,7 @@
 // services/slaMonitor.ts
 import { PrismaClient } from "@prisma/client";
 import notificationService from "../v1/services/notification";
+import groupNotificationService from "../v1/services/groupNotification.service";
 
 const prisma = new PrismaClient();
 
@@ -118,6 +119,15 @@ class SLAMonitor {
         customerName: ticket.customer_name || ticket.customer_email,
       });
     }
+
+    void groupNotificationService.notifyGroupByPurpose("sla_warning", {
+      ticket,
+      actionSummary: `SLA Warning: Ticket #${ticket.ticket_number} has reached ${Math.round(percentUsed)}% of SLA time (${this.formatTime(remaining)} remaining).`,
+      extraFields: [
+        { label: "SLA Used", value: `${Math.round(percentUsed)}%` },
+        { label: "Time Remaining", value: this.formatTime(remaining) },
+      ],
+    });
   }
 
   private formatTime(ms: number): string {

@@ -19,11 +19,15 @@ var __rest = (this && this.__rest) || function (s, e) {
         }
     return t;
 };
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ticketAttachmentController = void 0;
 const client_1 = require("@prisma/client");
 const blackbaze_1 = require("../../utils/blackbaze");
 const pagination_1 = require("../../utils/pagination");
+const groupNotification_service_1 = __importDefault(require("../services/groupNotification.service"));
 const prisma = new client_1.PrismaClient();
 const formatFileAttachment = (attachment) => {
     if (!attachment)
@@ -68,7 +72,7 @@ const serializeTicketAttachment = (attachment, includeCreatedAt = false) => (Obj
 exports.ticketAttachmentController = {
     createTicketAttachment(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b;
+            var _a, _b, _c, _d, _e, _f, _g;
             try {
                 const { ticket_id, response_id = null, file_name, original_file_name = "", file_size, content_type = "", file_hash = "", uploaded_by = null, uploaded_by_type = "", is_public, virus_scanned = true, scan_result = "", } = req.body;
                 if (!req.file) {
@@ -100,6 +104,26 @@ exports.ticketAttachmentController = {
                 });
                 const serializedAttachment = serializeTicketAttachment(attachment, true);
                 res.success("Attachment created successfully", Object.assign(Object.assign({}, formatFileAttachment(serializedAttachment)), { serialized: serializedAttachment }), 201);
+                const uploaderName = attachment.users
+                    ? `${attachment.users.first_name || ""} ${attachment.users.last_name || ""}`.trim()
+                    : `${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.first_name) || ""} ${((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.last_name) || ""}`.trim();
+                void groupNotification_service_1.default.notifyGroupByPurpose("ticket_attachment_added", {
+                    ticketId: Number(ticket_id),
+                    ticket: attachment.tickets,
+                    performedByName: uploaderName || undefined,
+                    performedByEmail: ((_e = attachment.users) === null || _e === void 0 ? void 0 : _e.email) || ((_f = req === null || req === void 0 ? void 0 : req.user) === null || _f === void 0 ? void 0 : _f.email) || undefined,
+                    extraFields: [
+                        {
+                            label: "Attachment",
+                            value: req.file.originalname || file_name || "File",
+                        },
+                        {
+                            label: "Visibility",
+                            value: is_public === "true" || is_public === true ? "Public" : "Internal",
+                        },
+                    ],
+                    actionSummary: `Attachment "${req.file.originalname || file_name || "file"}" was uploaded to Ticket #${((_g = attachment.tickets) === null || _g === void 0 ? void 0 : _g.ticket_number) || ticket_id}.`,
+                });
             }
             catch (error) {
                 res.error(error.message || "Internal server error", 500);

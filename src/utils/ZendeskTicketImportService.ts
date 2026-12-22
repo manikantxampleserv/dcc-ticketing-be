@@ -66,6 +66,7 @@ const mapZendeskStatus = (status?: string): string => {
     case "closed":
       return "Closed";
     case "new":
+      return "New";
     case "open":
     default:
       return "Open";

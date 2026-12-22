@@ -121,14 +121,30 @@ class EmailService {
                         is_active: { not: false },
                     },
                 });
-                if (!emailConfiguration) {
-                    throw new Error(`No active email configuration found for logInst: ${this.logInst}`);
+                if (emailConfiguration) {
+                    this.cachedConfig = emailConfiguration;
+                    this.configFetchedAt = now;
+                    console.log(`📧 Loaded email config for logInst: ${this.logInst}`);
+                    return this.cachedConfig;
                 }
-                this.cachedConfig = emailConfiguration;
-                this.configFetchedAt = now;
-                console.log(`📧 Loaded email config for logInst: ${this.logInst}`);
-                // ✅ Return the configuration as-is from database
-                return this.cachedConfig;
+                if (process.env.SMTP_USERNAME && process.env.SMTP_PASSWORD) {
+                    const envHost = process.env.SMTP_HOST || process.env.MAIL_HOST || "smtp.gmail.com";
+                    const envPort = parseInt(process.env.SMTP_PORT || "587", 10) || 587;
+                    this.cachedConfig = {
+                        id: 0,
+                        log_inst: this.logInst,
+                        username: process.env.SMTP_USERNAME,
+                        password: process.env.SMTP_PASSWORD,
+                        smtp_server: envHost,
+                        smtp_port: envPort,
+                        enable_tls: true,
+                        from_email: process.env.SMTP_FROM_EMAIL || process.env.SMTP_USERNAME || "",
+                        from_name: "Doubleclick Consulting Limited",
+                    };
+                    this.configFetchedAt = now;
+                    return this.cachedConfig;
+                }
+                throw new Error(`No active email configuration found for logInst: ${this.logInst}`);
             }
             catch (error) {
                 console.error(`❌ Error loading email configuration for logInst ${this.logInst}:`, error);
@@ -576,10 +592,11 @@ class EmailService {
                     : ""}
             ${imageHtml || ""}
             ${signatureHtml || ""}
+            ${!isInternalNote ? companyFooterHtml || "" : ""}
           </td>
         </tr>`;
                 const cardFooterHtml = !isInternalNote
-                    ? `Simply <strong style="color:#334155;">reply directly to this email</strong> to add comments or attachments to Ticket #${(0, emailTemplate_1.escapeEmailHtml)(ticket.ticket_number)}.${companyFooterHtml || ""}`
+                    ? `Simply <strong style="color:#334155;">reply directly to this email</strong> to add comments or attachments to Ticket #${(0, emailTemplate_1.escapeEmailHtml)(ticket.ticket_number)}.`
                     : "";
                 return (0, emailTemplate_1.renderEmailDocument)({
                     title: `Ticket #${ticket.ticket_number} - ${ticket.subject || "Support Ticket"}`,
@@ -949,6 +966,36 @@ class EmailService {
     //     return `<div>Error loading conversation history</div>`;
     //   }
     // }
+    /**
+     * Sends a direct internal/group notification email using the active SMTP transporter.
+     * Internal users are not filtered by customer email whitelist settings.
+     */
+    sendDirectEmail(options) {
+        return __awaiter(this, void 0, void 0, function* () {
+            try {
+                const recipients = (0, emailWhitelist_1.normalizeUniqueEmails)(options.to || []);
+                if (recipients.length === 0)
+                    return false;
+                yield this.ensureTransporter();
+                if (!this.transporter) {
+                    throw new Error("Email transporter not available");
+                }
+                const config = yield this.loadEmailConfiguration();
+                const fromEmail = config.from_email ||
+                    config.username ||
+                    process.env.SMTP_FROM_EMAIL ||
+                    process.env.SMTP_USERNAME ||
+                    "";
+                const fromName = config.from_name || "Doubleclick Consulting Limited";
+                yield this.transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: recipients, subject: options.subject, html: options.html }, (options.text ? { text: options.text } : {})), (options.headers ? { headers: options.headers } : {})));
+                return true;
+            }
+            catch (error) {
+                console.error("❌ Error sending direct group notification email:", error);
+                return false;
+            }
+        });
+    }
     // ✅ Test email connection
     testConnection() {
         return __awaiter(this, void 0, void 0, function* () {

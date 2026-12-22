@@ -373,7 +373,7 @@ export async function getProfile(
 
     const totals = userTicketsForStats.length;
     const ActiveTotals = userTicketsForStats.filter((t) =>
-      ["open", "in progress"].includes((t.status || "").toLowerCase())
+      ["new", "open", "in progress"].includes((t.status || "").toLowerCase())
     ).length;
     const resolvedTotals = userTicketsForStats.filter((t) =>
       ["resolved", "closed"].includes((t.status || "").toLowerCase())

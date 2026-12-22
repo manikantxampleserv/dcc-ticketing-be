@@ -36,7 +36,7 @@ interface ReportTicketInput {
 
 const normalizeBucket = (status: string) => {
   const s = (status || "").toLowerCase();
-  if (s === "open") return "open";
+  if (s === "open" || s === "new") return "open";
   if (s === "in progress") return "in_progress";
   if (s === "resolved") return "resolved";
   if (s === "closed") return "closed";

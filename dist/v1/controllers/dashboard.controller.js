@@ -138,7 +138,7 @@ exports.dashboardController = {
                     where: filter,
                 });
                 const openTickets = yield prisma.tickets.count({
-                    where: Object.assign(Object.assign({}, filter), { status: "Open" }),
+                    where: Object.assign(Object.assign({}, filter), { status: { in: ["New", "Open"] } }),
                 });
                 const progressTickets = yield prisma.tickets.count({
                     where: Object.assign(Object.assign({}, filter), { status: "In Progress" }),
@@ -259,10 +259,10 @@ exports.dashboardController = {
                         csatSum += t.customer_satisfaction_rating;
                         csatCount++;
                     }
-                    const st = t.status || "Open";
+                    const st = t.status || "New";
                     const stLower = st.toLowerCase();
                     statusMap.set(st, (statusMap.get(st) || 0) + 1);
-                    if (stLower === "open")
+                    if (stLower === "new" || stLower === "open")
                         openCount++;
                     else if (stLower === "in progress")
                         inProgressCount++;

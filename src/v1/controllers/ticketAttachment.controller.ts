@@ -6,6 +6,7 @@ import {
   uploadFile,
 } from "../../utils/blackbaze";
 import { paginate } from "../../utils/pagination";
+import groupNotificationService from "../services/groupNotification.service";
 
 const prisma = new PrismaClient();
 
@@ -139,6 +140,27 @@ export const ticketAttachmentController = {
         },
         201
       );
+
+      const uploaderName = attachment.users
+        ? `${attachment.users.first_name || ""} ${attachment.users.last_name || ""}`.trim()
+        : `${req?.user?.first_name || ""} ${req?.user?.last_name || ""}`.trim();
+      void groupNotificationService.notifyGroupByPurpose("ticket_attachment_added", {
+        ticketId: Number(ticket_id),
+        ticket: attachment.tickets,
+        performedByName: uploaderName || undefined,
+        performedByEmail: attachment.users?.email || req?.user?.email || undefined,
+        extraFields: [
+          {
+            label: "Attachment",
+            value: req.file.originalname || file_name || "File",
+          },
+          {
+            label: "Visibility",
+            value: is_public === "true" || is_public === true ? "Public" : "Internal",
+          },
+        ],
+        actionSummary: `Attachment "${req.file.originalname || file_name || "file"}" was uploaded to Ticket #${attachment.tickets?.ticket_number || ticket_id}.`,
+      });
     } catch (error: any) {
       res.error(error.message || "Internal server error", 500);
     }
