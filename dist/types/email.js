@@ -62,7 +62,7 @@ class SimpleEmailTicketSystem {
         this.lastPollAt = null;
         this.lastError = null;
         this.startFromDate = null;
-        this.inFlightMessageIds = new Set();
+        this.processedUids = new Set();
         this.failedUidAttempts = new Map();
         this.logInst = logInst;
         this.configId = configId || 0;
@@ -303,7 +303,7 @@ class SimpleEmailTicketSystem {
                     configRecord = yield prisma.email_configurations.findFirst({
                         where: this.configId
                             ? { id: this.configId }
-                            : { log_inst: this.logInst },
+                            : { log_inst: this.logInst, is_active: { not: false } },
                         select: {
                             id: true,
                             last_uid: true,
@@ -316,7 +316,7 @@ class SimpleEmailTicketSystem {
                     console.warn("⚠️ Prisma select(last_uid) failed, falling back to raw SQL:", (prismaErr === null || prismaErr === void 0 ? void 0 : prismaErr.message) || prismaErr);
                     const rows = this.configId
                         ? yield prisma.$queryRaw `SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE id = ${this.configId}`
-                        : yield prisma.$queryRaw `SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE log_inst = ${this.logInst}`;
+                        : yield prisma.$queryRaw `SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE log_inst = ${this.logInst} AND (is_active IS NULL OR is_active = 1)`;
                     configRecord = (rows === null || rows === void 0 ? void 0 : rows[0]) || null;
                 }
                 if (configRecord === null || configRecord === void 0 ? void 0 : configRecord.id) {
@@ -524,6 +524,7 @@ class SimpleEmailTicketSystem {
                             if (this.uidValidity > 0 && boxUidValidity !== this.uidValidity) {
                                 const resetUid = skipBacklog ? Math.max(0, boxUidNext - 1) : 0;
                                 console.warn(`⚠️ IMAP UIDVALIDITY changed (${this.uidValidity} -> ${boxUidValidity}). Setting lastUid to ${resetUid}.`);
+                                this.processedUids.clear();
                                 yield this.saveLastUid(resetUid, boxUidValidity);
                             }
                             const currentUidNext = boxUidNext - 1;
@@ -722,54 +723,26 @@ class SimpleEmailTicketSystem {
                     console.log(`⏭️ Skipping back email #${seqno} (UID: ${messageUid}, date: ${imapInternalDate.toISOString()})`);
                     return { uid: messageUid, ok: true };
                 }
+                if (messageUid !== null && this.processedUids.has(messageUid)) {
+                    return { uid: messageUid, ok: true };
+                }
                 const parsedEmail = (yield (0, mailparser_1.simpleParser)(rawBuffer));
                 if (imapInternalDate) {
                     parsedEmail.internalDate = imapInternalDate;
                 }
-                yield this.handleParsedEmail(parsedEmail, messageUid);
+                yield this.handleParsedEmail(parsedEmail);
+                if (messageUid !== null) {
+                    if (this.processedUids.size > 500) {
+                        this.processedUids.clear();
+                    }
+                    this.processedUids.add(messageUid);
+                }
                 return { uid: messageUid, ok: true };
             }
             catch (err) {
                 console.error(`❌ Error processing email #${seqno} (UID: ${messageUid}):`, err);
                 return { uid: messageUid, ok: false };
             }
-        });
-    }
-    findDuplicateByMessageId(messageId) {
-        return __awaiter(this, void 0, void 0, function* () {
-            var _a;
-            const normalizedId = messageId === null || messageId === void 0 ? void 0 : messageId.trim();
-            if (!normalizedId)
-                return null;
-            const [existingTicket, existingComment] = yield Promise.all([
-                prisma.tickets.findFirst({
-                    where: { original_email_message_id: normalizedId },
-                    select: { id: true, ticket_number: true },
-                }),
-                prisma.ticket_comments.findFirst({
-                    where: { email_message_id: normalizedId },
-                    select: {
-                        id: true,
-                        ticket_id: true,
-                        ticket_comments: { select: { ticket_number: true } },
-                    },
-                }),
-            ]);
-            if (existingTicket) {
-                return {
-                    source: "ticket",
-                    ticketId: existingTicket.id,
-                    ticketNumber: existingTicket.ticket_number,
-                };
-            }
-            if (existingComment) {
-                return {
-                    source: "comment",
-                    ticketId: existingComment.ticket_id,
-                    ticketNumber: (_a = existingComment.ticket_comments) === null || _a === void 0 ? void 0 : _a.ticket_number,
-                };
-            }
-            return null;
         });
     }
     isSenderAllowed(senderEmail) {
@@ -795,10 +768,9 @@ class SimpleEmailTicketSystem {
         }
         return false;
     }
-    handleParsedEmail(email_1) {
-        return __awaiter(this, arguments, void 0, function* (email, messageUid = null) {
+    handleParsedEmail(email) {
+        return __awaiter(this, void 0, void 0, function* () {
             var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
-            let lockedMessageId = null;
             try {
                 const effectiveEmailDate = email.internalDate || email.date;
                 if (this.isBeforeStartCutoff(effectiveEmailDate)) {
@@ -824,14 +796,6 @@ class SimpleEmailTicketSystem {
                     "Unknown Sender";
                 const subject = email.subject || "No Subject";
                 const bodyText = email.text || "";
-                if (messageId) {
-                    if (this.inFlightMessageIds.has(messageId)) {
-                        console.log(`⏭️ Skipping duplicate in-flight email (UID: ${messageUid !== null && messageUid !== void 0 ? messageUid : "?"}, From: ${senderEmail}, Subject: "${subject}", Message-ID: ${messageId})`);
-                        return;
-                    }
-                    this.inFlightMessageIds.add(messageId);
-                    lockedMessageId = messageId;
-                }
                 let body = (typeof email.html === "string" && email.html) ||
                     (email.text ? `<pre>${email.text}</pre>` : "");
                 const referencesList = Array.isArray(email.references)
@@ -844,19 +808,12 @@ class SimpleEmailTicketSystem {
                     ...referencesList,
                 ].filter((id) => Boolean(id));
                 const threadId = referencesList[0] || email.inReplyTo || messageId;
-                // Batch duplicate check, existing ticket lookup, and customer lookup in one DB roundtrip
-                const [duplicateMatch, existingTicket, customer] = yield Promise.all([
-                    this.findDuplicateByMessageId(messageId),
+                // Always process incoming customer messages (even with repeated content or Message-ID)
+                // so both email and notification are dispatched again.
+                const [existingTicket, customer] = yield Promise.all([
                     this.findExistingTicket(candidateThreadIds, subject),
                     this.findCustomer(senderEmail),
                 ]);
-                if (duplicateMatch) {
-                    const refLabel = duplicateMatch.ticketNumber
-                        ? `Ticket #${duplicateMatch.ticketNumber}`
-                        : `ticket ID ${duplicateMatch.ticketId}`;
-                    console.log(`⏭️ Skipping duplicate email (UID: ${messageUid !== null && messageUid !== void 0 ? messageUid : "?"}, From: ${senderEmail}, Subject: "${subject}", Message-ID: ${messageId}) — already saved as ${duplicateMatch.source} in ${refLabel}`);
-                    return;
-                }
                 const hasBase64Images = body.includes("data:image");
                 const hasRawAttachments = Boolean((_k = email.attachments) === null || _k === void 0 ? void 0 : _k.length);
                 let attachments = [];
@@ -894,11 +851,6 @@ class SimpleEmailTicketSystem {
             catch (error) {
                 console.error("❌ Error handling email:", error);
                 throw error;
-            }
-            finally {
-                if (lockedMessageId) {
-                    this.inFlightMessageIds.delete(lockedMessageId);
-                }
             }
         });
     }
@@ -1224,6 +1176,13 @@ class SimpleEmailTicketSystem {
             }
             const [updatedTicket] = yield postCreatePromise;
             (0, realtime_1.emitTicketCreated)(updatedTicket);
+            void notification_1.default.notifyNewTicket({
+                ticket: updatedTicket,
+                customerName: senderNames || "",
+                customerEmail: senderEmail,
+                source: "Email",
+                actorUserId: null,
+            });
             void groupNotification_service_1.default.notifyGroupByPurpose("ticket_created", {
                 ticket: updatedTicket,
                 customerName: senderNames || "",

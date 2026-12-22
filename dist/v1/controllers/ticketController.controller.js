@@ -245,7 +245,7 @@ exports.generateSLAHistory = generateSLAHistory;
 exports.ticketController = {
     createTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e;
+            var _a, _b, _c, _d, _e, _f;
             try {
                 const { customer_id, assigned_agent_id, category_id, subject, description, priority, status, source, sla_deadline, sla_status, first_response_at, resolved_at, closed_at, is_merged, reopen_count, time_spent_minutes, last_reopened_at, customer_satisfaction_rating, customer_feedback, tags, merged_into_ticket_id, support_level_id, } = req.body;
                 const assigned_by = Number((_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id);
@@ -345,12 +345,17 @@ exports.ticketController = {
                 // });
                 res.success("Ticket created successfully", serializeTicket(ticket, true), 201);
                 (0, realtime_1.emitTicketCreated)(ticket);
-                const actorName = `${((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.first_name) || ""} ${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.last_name) || ""}`.trim();
+                void notification_1.default.notifyNewTicket({
+                    ticket,
+                    source: ticket.source || "Web",
+                    actorUserId: ((_b = req === null || req === void 0 ? void 0 : req.user) === null || _b === void 0 ? void 0 : _b.id) || null,
+                });
+                const actorName = `${((_c = req === null || req === void 0 ? void 0 : req.user) === null || _c === void 0 ? void 0 : _c.first_name) || ""} ${((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.last_name) || ""}`.trim();
                 void groupNotification_service_1.default.notifyGroupByPurpose("ticket_created", {
                     ticket,
                     performedByName: actorName || undefined,
-                    performedByEmail: ((_d = req === null || req === void 0 ? void 0 : req.user) === null || _d === void 0 ? void 0 : _d.email) || undefined,
-                    actionSummary: `New ticket #${ticket.ticket_number} was created by ${actorName || ((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.email) || "User"}.`,
+                    performedByEmail: ((_e = req === null || req === void 0 ? void 0 : req.user) === null || _e === void 0 ? void 0 : _e.email) || undefined,
+                    actionSummary: `New ticket #${ticket.ticket_number} was created by ${actorName || ((_f = req === null || req === void 0 ? void 0 : req.user) === null || _f === void 0 ? void 0 : _f.email) || "User"}.`,
                     detailsHtml: ticket.description,
                 });
             }

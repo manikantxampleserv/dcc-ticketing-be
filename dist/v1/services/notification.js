@@ -144,6 +144,63 @@ class NotificationService {
         });
     }
     /**
+     * Creates persistent in-app + real-time Socket.IO notifications when a new ticket is created.
+     * Always notifies Admin, Head Support, active Group By members for "ticket_created",
+     * and the assigned agent (if any).
+     */
+    notifyNewTicket(params) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b, _c;
+            try {
+                const { ticket, customerName, customerEmail, source, actorUserId } = params;
+                const ticketId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.id) || 0);
+                if (!ticketId)
+                    return;
+                const assignedAgentId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.assigned_agent_id) || 0);
+                const { recipients } = yield this.resolveEscalatedRecipients({
+                    groupPurpose: "ticket_created",
+                    extraUserIds: [assignedAgentId > 0 ? assignedAgentId : null],
+                    excludeUserId: actorUserId,
+                });
+                if (recipients.length === 0)
+                    return;
+                const ticketNumber = (ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number) || ticketId;
+                const customerDisplay = (customerName || "").trim() ||
+                    ((ticket === null || ticket === void 0 ? void 0 : ticket.customer_name) || "").trim() ||
+                    `${((_a = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _a === void 0 ? void 0 : _a.first_name) || ""} ${((_b = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _b === void 0 ? void 0 : _b.last_name) || ""}`.trim() ||
+                    (customerEmail || "").trim() ||
+                    ((ticket === null || ticket === void 0 ? void 0 : ticket.customer_email) || "").trim() ||
+                    (((_c = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _c === void 0 ? void 0 : _c.email) || "").trim() ||
+                    "";
+                const safeSubject = ((ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "").trim() || "New Support Request";
+                const safeSource = (source || (ticket === null || ticket === void 0 ? void 0 : ticket.source) || "").trim();
+                const title = `New Ticket #${ticketNumber}`;
+                const message = customerDisplay
+                    ? `${customerDisplay}: ${safeSubject}`
+                    : safeSource
+                        ? `${safeSubject} (${safeSource})`
+                        : safeSubject;
+                yield Promise.all(recipients.map((recipient) => __awaiter(this, void 0, void 0, function* () {
+                    const created = yield prisma_config_1.default.notifications.create({
+                        data: {
+                            user_id: recipient.id,
+                            type: "new_ticket",
+                            title,
+                            message,
+                            ticket_id: ticketId,
+                            read: false,
+                            sent_via: "in_app",
+                        },
+                    });
+                    this.sendSocketNotification(recipient.id, created, ticketNumber);
+                })));
+            }
+            catch (error) {
+                console.error("❌ Failed to send new ticket in-app notifications:", error);
+            }
+        });
+    }
+    /**
      * Sends an in-app + real-time Socket.IO notification AND email when a new comment/reply is added.
      * Always includes Admin, Head Support, active Group By members, assigned agent (if any), and @mentioned users.
      */

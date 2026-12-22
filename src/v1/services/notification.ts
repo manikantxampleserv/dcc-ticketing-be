@@ -15,6 +15,28 @@ import emailService from "../../types/sendEmailComment";
 import { normalizeUniqueEmails } from "../../utils/emailWhitelist";
 import { stripHtmlForPreview } from "../../utils/notificationText";
 
+export interface NewTicketNotificationParams {
+  ticket: {
+    id: number | string;
+    ticket_number?: string | number | null;
+    subject?: string | null;
+    status?: string | null;
+    source?: string | null;
+    assigned_agent_id?: number | string | null;
+    customer_name?: string | null;
+    customer_email?: string | null;
+    customers?: {
+      first_name?: string | null;
+      last_name?: string | null;
+      email?: string | null;
+    } | null;
+  };
+  customerName?: string | null;
+  customerEmail?: string | null;
+  source?: string | null;
+  actorUserId?: number | null;
+}
+
 export interface NewCommentNotificationParams {
   ticket: {
     id: number | string;
@@ -190,6 +212,66 @@ class NotificationService {
     }
 
     return { recipients, groupMemberEmails };
+  }
+
+  /**
+   * Creates persistent in-app + real-time Socket.IO notifications when a new ticket is created.
+   * Always notifies Admin, Head Support, active Group By members for "ticket_created",
+   * and the assigned agent (if any).
+   */
+  async notifyNewTicket(params: NewTicketNotificationParams): Promise<void> {
+    try {
+      const { ticket, customerName, customerEmail, source, actorUserId } = params;
+      const ticketId = Number(ticket?.id || 0);
+      if (!ticketId) return;
+
+      const assignedAgentId = Number(ticket?.assigned_agent_id || 0);
+      const { recipients } = await this.resolveEscalatedRecipients({
+        groupPurpose: "ticket_created",
+        extraUserIds: [assignedAgentId > 0 ? assignedAgentId : null],
+        excludeUserId: actorUserId,
+      });
+
+      if (recipients.length === 0) return;
+
+      const ticketNumber = ticket?.ticket_number || ticketId;
+      const customerDisplay =
+        (customerName || "").trim() ||
+        (ticket?.customer_name || "").trim() ||
+        `${ticket?.customers?.first_name || ""} ${ticket?.customers?.last_name || ""}`.trim() ||
+        (customerEmail || "").trim() ||
+        (ticket?.customer_email || "").trim() ||
+        (ticket?.customers?.email || "").trim() ||
+        "";
+      const safeSubject = (ticket?.subject || "").trim() || "New Support Request";
+      const safeSource = (source || ticket?.source || "").trim();
+
+      const title = `New Ticket #${ticketNumber}`;
+      const message = customerDisplay
+        ? `${customerDisplay}: ${safeSubject}`
+        : safeSource
+          ? `${safeSubject} (${safeSource})`
+          : safeSubject;
+
+      await Promise.all(
+        recipients.map(async (recipient) => {
+          const created = await prisma.notifications.create({
+            data: {
+              user_id: recipient.id,
+              type: "new_ticket",
+              title,
+              message,
+              ticket_id: ticketId,
+              read: false,
+              sent_via: "in_app",
+            },
+          });
+          this.sendSocketNotification(recipient.id, created, ticketNumber);
+        }),
+      );
+    } catch (error) {
+      console.error("❌ Failed to send new ticket in-app notifications:", error);
+    }
   }
 
   /**

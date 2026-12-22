@@ -460,6 +460,12 @@ export const ticketController = {
       );
       emitTicketCreated(ticket);
 
+      void notificationService.notifyNewTicket({
+        ticket,
+        source: ticket.source || "Web",
+        actorUserId: req?.user?.id || null,
+      });
+
       const actorName = `${req?.user?.first_name || ""} ${req?.user?.last_name || ""}`.trim();
       void groupNotificationService.notifyGroupByPurpose("ticket_created", {
         ticket,
