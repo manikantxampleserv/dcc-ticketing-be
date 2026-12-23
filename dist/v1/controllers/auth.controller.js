@@ -218,7 +218,7 @@ function login(req, res) {
                 data: { last_login_at: new Date() },
             });
             const JWT_SECRET = process.env.JWT_SECRET || "SUPPORT_SECRET_KEY";
-            const payload = {
+            const jwtPayload = {
                 id: user.id,
                 username: user.username,
                 email: user.email,
@@ -229,11 +229,14 @@ function login(req, res) {
                 role_name: ((_d = user.user_role) === null || _d === void 0 ? void 0 : _d.name) || "",
                 signature: user.signature || "",
             };
-            const token = jsonwebtoken_1.default.sign(payload, JWT_SECRET, { expiresIn: "24h" });
+            const userResponse = Object.assign(Object.assign({}, jwtPayload), { role_id: user.role_id, avatar: user.avatar || null, user_role: user.user_role
+                    ? { id: user.user_role.id, name: user.user_role.name }
+                    : null });
+            const token = jsonwebtoken_1.default.sign(jwtPayload, JWT_SECRET, { expiresIn: "24h" });
             logger_1.default.success(`Login successful for user: ${user.email}`);
             res.json({
                 message: "Login successful",
-                user: payload,
+                user: userResponse,
                 token,
             });
         }

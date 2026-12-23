@@ -245,7 +245,7 @@ export async function login(req: Request, res: Response): Promise<void> {
     });
 
     const JWT_SECRET = process.env.JWT_SECRET || "SUPPORT_SECRET_KEY";
-    const payload = {
+    const jwtPayload = {
       id: user.id,
       username: user.username,
       email: user.email,
@@ -257,13 +257,22 @@ export async function login(req: Request, res: Response): Promise<void> {
       signature: user.signature || "",
     };
 
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: "24h" });
+    const userResponse = {
+      ...jwtPayload,
+      role_id: user.role_id,
+      avatar: user.avatar || null,
+      user_role: user.user_role
+        ? { id: user.user_role.id, name: user.user_role.name }
+        : null,
+    };
+
+    const token = jwt.sign(jwtPayload, JWT_SECRET, { expiresIn: "24h" });
 
     logger.success(`Login successful for user: ${user.email}`);
 
     res.json({
       message: "Login successful",
-      user: payload,
+      user: userResponse,
       token,
     });
   } catch (error: any) {

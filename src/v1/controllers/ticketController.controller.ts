@@ -2207,151 +2207,199 @@ export const ticketController = {
         status = "",
         reopen_count = "",
         priority = "",
+        sla_status = "",
         assigned_agent_id = "",
+        assigned_to = "",
         customer_id = "",
         support_level_id = "",
         end_date = "",
         start_date = "",
+        sort_by = "",
+        sort_order = "",
       } = req.query;
-      const page_num = parseInt(page as string, 10);
-      const limit_num = parseInt(limit as string, 10);
+      const page_num = Math.max(1, parseInt(page as string, 10) || 1);
+      const limit_num = Math.max(1, parseInt(limit as string, 10) || 10);
       const searchTerm = (search as string).toLowerCase().trim();
-      const statusFilter = (status as string).trim();
-      const priorityFilter = (priority as string).trim();
-      // Build filters object
-      const filters: any = {};
+      const statusList = String(status || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s && s.toLowerCase() !== "all");
+      const priorityList = String(priority || "")
+        .split(",")
+        .map((p) => p.trim())
+        .filter((p) => p && p.toLowerCase() !== "all");
+      const slaStatusList = String(sla_status || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s && s.toLowerCase() !== "all");
+      const assignedToMode = String(assigned_to || "").trim().toLowerCase();
+
+      // Build filters object using AND clauses so search & date filters never overwrite each other
+      const andClauses: any[] = [];
 
       // Add search filters using OR condition
       if (searchTerm) {
-        filters.OR = [
-          {
-            subject: {
-              contains: searchTerm,
-              // mode: "insensitive",
-            },
-          },
-          {
-            customer_name: {
-              contains: searchTerm,
-              // mode: "insensitive",
-            },
-          },
-          {
-            customer_email: {
-              contains: searchTerm,
-              // mode: "insensitive",
-            },
-          },
-          {
-            ticket_number: {
-              contains: searchTerm,
-              // mode: "insensitive",
-            },
-          },
-          {
-            sla_priority: {
-              priority: {
+        andClauses.push({
+          OR: [
+            {
+              subject: {
                 contains: searchTerm,
-                // mode: "insensitive",
               },
             },
-          },
-          {
-            agents_user: {
-              OR: [
-                {
-                  first_name: {
-                    contains: searchTerm,
-                    // mode: "insensitive",
-                  },
-                },
-                {
-                  last_name: {
-                    contains: searchTerm,
-                    // mode: "insensitive",
-                  },
-                },
-              ],
+            {
+              customer_name: {
+                contains: searchTerm,
+              },
             },
-          },
-          {
-            customers: {
-              OR: [
-                {
-                  first_name: {
-                    contains: searchTerm,
-                    // mode: "insensitive",
-                  },
-                },
-                {
-                  last_name: {
-                    contains: searchTerm,
-                    // mode: "insensitive",
-                  },
-                },
-                {
-                  email: {
-                    contains: searchTerm,
-                    // mode: "insensitive",
-                  },
-                },
-              ],
+            {
+              customer_email: {
+                contains: searchTerm,
+              },
             },
-          },
-        ];
+            {
+              ticket_number: {
+                contains: searchTerm,
+              },
+            },
+            {
+              sla_priority: {
+                priority: {
+                  contains: searchTerm,
+                },
+              },
+            },
+            {
+              agents_user: {
+                OR: [
+                  {
+                    first_name: {
+                      contains: searchTerm,
+                    },
+                  },
+                  {
+                    last_name: {
+                      contains: searchTerm,
+                    },
+                  },
+                ],
+              },
+            },
+            {
+              customers: {
+                OR: [
+                  {
+                    first_name: {
+                      contains: searchTerm,
+                    },
+                  },
+                  {
+                    last_name: {
+                      contains: searchTerm,
+                    },
+                  },
+                  {
+                    email: {
+                      contains: searchTerm,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        });
       }
 
-      // Add status filter
-      if (
-        statusFilter &&
-        statusFilter !== "all" &&
-        statusFilter !== "Un Assigned" &&
-        statusFilter !== "SLA Breached"
-      ) {
-        filters.status = {
-          equals: statusFilter,
-          // mode: "insensitive",
-        };
-      }
-      if (reopen_count) {
-        filters.reopen_count = {
-          not: null,
-          gt: 0,
-        };
-      }
-      if (support_level_id) {
-        const levelVal = String(support_level_id).trim().toUpperCase();
-        if (levelVal === "OTHER") {
-          filters.AND = [
-            ...(filters.AND || []),
-            {
+      // Add status filter (supports single value or comma-separated multi-select)
+      if (statusList.length > 0) {
+        const statusOrClauses: any[] = [];
+        const regularStatuses: string[] = [];
+
+        for (const item of statusList) {
+          if (item === "SLA Breached") {
+            statusOrClauses.push({ sla_status: { equals: "Breached" } });
+          } else if (item === "Un Assigned") {
+            statusOrClauses.push({ assigned_agent_id: null });
+          } else if (item === "ReOpen" || item === "ReOpened") {
+            statusOrClauses.push({
               OR: [
-                { support_level_id: null },
-                { support_level_id: "" },
-                { support_level_id: "OT" },
+                { status: { equals: "ReOpen" } },
+                { reopen_count: { not: null, gt: 0 } },
               ],
-            },
-          ];
-        } else {
-          filters.support_level_id = { equals: levelVal };
+            });
+          } else {
+            regularStatuses.push(item);
+          }
+        }
+
+        if (regularStatuses.length === 1) {
+          statusOrClauses.push({ status: { equals: regularStatuses[0] } });
+        } else if (regularStatuses.length > 1) {
+          statusOrClauses.push({ status: { in: regularStatuses } });
+        }
+
+        if (statusOrClauses.length === 1) {
+          andClauses.push(statusOrClauses[0]);
+        } else if (statusOrClauses.length > 1) {
+          andClauses.push({ OR: statusOrClauses });
         }
       }
-      if (statusFilter === "SLA Breached") {
-        filters.sla_status = {
-          equals: "Breached",
-        };
+
+      if (reopen_count) {
+        andClauses.push({
+          reopen_count: {
+            not: null,
+            gt: 0,
+          },
+        });
       }
-      if (statusFilter === "Un Assigned") {
-        filters.assigned_agent_id = null;
+
+      if (support_level_id) {
+        const levelList = String(support_level_id)
+          .split(",")
+          .map((v) => v.trim().toUpperCase())
+          .filter(Boolean);
+        if (levelList.length > 0) {
+          const levelOrClauses: any[] = [];
+          const regularLevels = levelList.filter((l) => l !== "OTHER");
+          if (levelList.includes("OTHER")) {
+            levelOrClauses.push(
+              { support_level_id: null },
+              { support_level_id: "" },
+              { support_level_id: "OT" },
+            );
+          }
+          if (regularLevels.length === 1) {
+            levelOrClauses.push({
+              support_level_id: { equals: regularLevels[0] },
+            });
+          } else if (regularLevels.length > 1) {
+            levelOrClauses.push({ support_level_id: { in: regularLevels } });
+          }
+          if (levelOrClauses.length === 1) {
+            andClauses.push(levelOrClauses[0]);
+          } else if (levelOrClauses.length > 1) {
+            andClauses.push({ OR: levelOrClauses });
+          }
+        }
       }
+
+      if (assignedToMode === "unassigned") {
+        andClauses.push({ assigned_agent_id: null });
+      } else if (assignedToMode === "assigned") {
+        andClauses.push({ assigned_agent_id: { not: null } });
+      }
+
       if (assigned_agent_id) {
         const parsedAgentId = Number(assigned_agent_id);
         if (!Number.isNaN(parsedAgentId) && parsedAgentId > 0) {
-          filters.assigned_agent_id = {
-            equals: parsedAgentId,
-          };
+          andClauses.push({
+            assigned_agent_id: {
+              equals: parsedAgentId,
+            },
+          });
         }
       }
+
       if (customer_id) {
         const custIdNum = Number(customer_id);
         const targetCustomer = await prisma.customers.findUnique({
@@ -2359,29 +2407,53 @@ export const ticketController = {
           select: { email: true },
         });
         if (targetCustomer?.email) {
-          filters.AND = [
-            ...(Array.isArray(filters.AND) ? filters.AND : []),
-            {
-              OR: [
-                { customer_id: { equals: custIdNum } },
-                { customer_email: { equals: targetCustomer.email } },
-              ],
-            },
-          ];
+          andClauses.push({
+            OR: [
+              { customer_id: { equals: custIdNum } },
+              { customer_email: { equals: targetCustomer.email } },
+            ],
+          });
         } else {
-          filters.customer_id = {
-            equals: custIdNum,
-          };
+          andClauses.push({
+            customer_id: {
+              equals: custIdNum,
+            },
+          });
         }
       }
-      if (priorityFilter) {
-        filters.sla_priority = {
-          priority: {
-            equals: priorityFilter,
-            // mode: "insensitive",
+
+      if (priorityList.length === 1) {
+        andClauses.push({
+          sla_priority: {
+            priority: {
+              equals: priorityList[0],
+            },
           },
-        };
+        });
+      } else if (priorityList.length > 1) {
+        andClauses.push({
+          sla_priority: {
+            priority: {
+              in: priorityList,
+            },
+          },
+        });
       }
+
+      if (slaStatusList.length === 1) {
+        andClauses.push({
+          sla_status: {
+            equals: slaStatusList[0],
+          },
+        });
+      } else if (slaStatusList.length > 1) {
+        andClauses.push({
+          sla_status: {
+            in: slaStatusList,
+          },
+        });
+      }
+
       // ===== DATE RANGE FILTER =====
       if (start_date || end_date) {
         const dateRange: any = {};
@@ -2394,15 +2466,34 @@ export const ticketController = {
           dateRange.lte = new Date(end_date as string);
         }
 
-        filters.OR = [{ created_at: dateRange }, { updated_at: dateRange }];
+        andClauses.push({
+          OR: [{ created_at: dateRange }, { updated_at: dateRange }],
+        });
       }
+
+      const filters: any = andClauses.length > 0 ? { AND: andClauses } : {};
+
+      const allowedSortFields = new Set([
+        "status",
+        "ticket_number",
+        "subject",
+        "sla_status",
+        "created_at",
+        "updated_at",
+      ]);
+      const requestedSortBy = String(sort_by || "").trim();
+      const requestedSortOrder =
+        String(sort_order || "").trim().toLowerCase() === "asc" ? "asc" : "desc";
+      const orderBy = allowedSortFields.has(requestedSortBy)
+        ? { [requestedSortBy]: requestedSortOrder }
+        : { created_at: "desc" as const };
 
       const { data, pagination } = await paginate({
         model: prisma.tickets,
         filters,
         page: page_num,
         limit: limit_num,
-        orderBy: { created_at: "desc" },
+        orderBy,
         select: {
           id: true,
           ticket_number: true,
