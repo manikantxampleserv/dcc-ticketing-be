@@ -104,7 +104,7 @@ async function refreshMailerConfig(): Promise<{
   };
 }
 
-async function getMailer(): Promise<{
+export async function getMailer(): Promise<{
   transporter: nodemailer.Transporter;
   fromEmail: string;
   fromName: string;

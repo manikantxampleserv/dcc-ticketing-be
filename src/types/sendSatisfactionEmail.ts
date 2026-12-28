@@ -1,6 +1,6 @@
 // mailer/sendSatisfactionEmail.ts
 import jwt from "jsonwebtoken";
-import nodemailer from "nodemailer";
+import { getMailer } from "./sendCreatedResponse";
 import { isEmailAllowed } from "../utils/emailWhitelist";
 import {
   formatCompanyFooterHtml,
@@ -15,10 +15,21 @@ import {
   renderEmailDocument,
 } from "../utils/emailTemplate";
 
-const JWT_SECRET = process.env.JWT_SECRET as string;
-const BASE_URL =
-  (process.env.PUBLIC_BASE_URL as string) ||
-  "https://ticketing-app-api.dcctz.com/api/v1";
+const getJwtSecret = (): string => {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new Error("JWT_SECRET is not configured for feedback email signing");
+  }
+  return secret;
+};
+
+const getBaseUrl = (): string =>
+  (
+    process.env.PUBLIC_BASE_URL ||
+    "https://ticketing-app-api.dcctz.com/api/v1"
+  )
+    .trim()
+    .replace(/\/+$/, "");
 
 interface FeedbackEmailProps {
   ticketId: number | string;
@@ -36,9 +47,13 @@ function signFeedbackToken({
   ticketId: number | string;
   email: string;
 }): string {
-  return jwt.sign({ ticketId, email, purpose: "ticket_feedback" }, JWT_SECRET, {
-    expiresIn: "1d",
-  });
+  return jwt.sign(
+    { ticketId, email, purpose: "ticket_feedback" },
+    getJwtSecret(),
+    {
+      expiresIn: "7d",
+    },
+  );
 }
 
 export const sendSatisfactionEmail = async ({
@@ -56,32 +71,33 @@ export const sendSatisfactionEmail = async ({
     return;
   }
 
-  if (!requesterEmail || !isEmailAllowed(requesterEmail)) {
+  const normalizedEmail = (requesterEmail || "").trim().toLowerCase();
+  if (!normalizedEmail || !normalizedEmail.includes("@")) {
     console.log(
-      `⏭️ Skipping satisfaction email for #${ticketNumber}: ${requesterEmail || "missing"} is not in ALLOWED_TICKET_EMAILS`,
+      `⏭️ Skipping satisfaction email for #${ticketNumber}: missing or invalid requester email`,
     );
     return;
   }
 
-  const token = signFeedbackToken({ ticketId, email: requesterEmail });
+  if (!isEmailAllowed(normalizedEmail)) {
+    console.log(
+      `⏭️ Skipping satisfaction email for #${ticketNumber}: ${normalizedEmail} is not in ALLOWED_TICKET_EMAILS`,
+    );
+    return;
+  }
 
-  const yesUrl = `${BASE_URL}/feedback?t=${encodeURIComponent(token)}&v=1`;
-  const noUrl = `${BASE_URL}/feedback?t=${encodeURIComponent(token)}&v=0`;
+  const token = signFeedbackToken({ ticketId, email: normalizedEmail });
+  const baseUrl = getBaseUrl();
 
-  const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: 587,
-    secure: false,
-    auth: {
-      user: process.env.SMTP_USERNAME!,
-      pass: process.env.SMTP_PASSWORD!,
-    },
-  });
+  const yesUrl = `${baseUrl}/feedback?t=${encodeURIComponent(token)}&v=1`;
+  const noUrl = `${baseUrl}/feedback?t=${encodeURIComponent(token)}&v=0`;
 
-  const [companySignature, companyFooter] = await Promise.all([
-    getCompanySignature({ companyId, requesterEmail }),
-    getCompanyFooter({ companyId, requesterEmail }),
-  ]);
+  const [{ transporter, fromEmail, fromName }, companySignature, companyFooter] =
+    await Promise.all([
+      getMailer(),
+      getCompanySignature({ companyId, requesterEmail: normalizedEmail }),
+      getCompanyFooter({ companyId, requesterEmail: normalizedEmail }),
+    ]);
   const companySignatureHtml = formatUserSignatureHtml(companySignature);
   const companyFooterHtml = formatCompanyFooterHtml(companyFooter);
 
@@ -138,15 +154,14 @@ export const sendSatisfactionEmail = async ({
 
   const fromAddress =
     process.env.MAIL_FROM ||
-    (process.env.SMTP_USERNAME
-      ? `"Doubleclick Consulting Limited" <${process.env.SMTP_USERNAME}>`
-      : undefined);
+    (fromEmail ? `"${fromName.replace(/"/g, "")}" <${fromEmail}>` : undefined);
 
   await transporter.sendMail({
     to: requesterName
-      ? `"${requesterName.replace(/"/g, "")}" <${requesterEmail}>`
-      : requesterEmail,
+      ? `"${requesterName.replace(/"/g, "")}" <${normalizedEmail}>`
+      : normalizedEmail,
     from: fromAddress,
+    ...(fromEmail ? { replyTo: fromEmail } : {}),
     // cc: ["shreyansh.tripathi@ampleserv.com", "anil.kumar@ampleserv.com"],
     subject: `Ticket #${ticketNumber} resolved — quick feedback`,
     html,

@@ -15,16 +15,24 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.sendSatisfactionEmail = void 0;
 // mailer/sendSatisfactionEmail.ts
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
-const nodemailer_1 = __importDefault(require("nodemailer"));
+const sendCreatedResponse_1 = require("./sendCreatedResponse");
 const emailWhitelist_1 = require("../utils/emailWhitelist");
 const userSignature_1 = require("../utils/userSignature");
 const emailTemplate_1 = require("../utils/emailTemplate");
-const JWT_SECRET = process.env.JWT_SECRET;
-const BASE_URL = process.env.PUBLIC_BASE_URL ||
-    "https://ticketing-app-api.dcctz.com/api/v1";
+const getJwtSecret = () => {
+    const secret = process.env.JWT_SECRET;
+    if (!secret) {
+        throw new Error("JWT_SECRET is not configured for feedback email signing");
+    }
+    return secret;
+};
+const getBaseUrl = () => (process.env.PUBLIC_BASE_URL ||
+    "https://ticketing-app-api.dcctz.com/api/v1")
+    .trim()
+    .replace(/\/+$/, "");
 function signFeedbackToken({ ticketId, email, }) {
-    return jsonwebtoken_1.default.sign({ ticketId, email, purpose: "ticket_feedback" }, JWT_SECRET, {
-        expiresIn: "1d",
+    return jsonwebtoken_1.default.sign({ ticketId, email, purpose: "ticket_feedback" }, getJwtSecret(), {
+        expiresIn: "7d",
     });
 }
 const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* ({ body = "", ticketId, ticketNumber, requesterEmail, requesterName, companyId, }) {
@@ -32,25 +40,23 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
         console.log(`🚫 Customer emails disabled (DISABLE_CUSTOMER_EMAILS=true); skipping satisfaction email for #${ticketNumber}`);
         return;
     }
-    if (!requesterEmail || !(0, emailWhitelist_1.isEmailAllowed)(requesterEmail)) {
-        console.log(`⏭️ Skipping satisfaction email for #${ticketNumber}: ${requesterEmail || "missing"} is not in ALLOWED_TICKET_EMAILS`);
+    const normalizedEmail = (requesterEmail || "").trim().toLowerCase();
+    if (!normalizedEmail || !normalizedEmail.includes("@")) {
+        console.log(`⏭️ Skipping satisfaction email for #${ticketNumber}: missing or invalid requester email`);
         return;
     }
-    const token = signFeedbackToken({ ticketId, email: requesterEmail });
-    const yesUrl = `${BASE_URL}/feedback?t=${encodeURIComponent(token)}&v=1`;
-    const noUrl = `${BASE_URL}/feedback?t=${encodeURIComponent(token)}&v=0`;
-    const transporter = nodemailer_1.default.createTransport({
-        host: process.env.SMTP_HOST,
-        port: 587,
-        secure: false,
-        auth: {
-            user: process.env.SMTP_USERNAME,
-            pass: process.env.SMTP_PASSWORD,
-        },
-    });
-    const [companySignature, companyFooter] = yield Promise.all([
-        (0, userSignature_1.getCompanySignature)({ companyId, requesterEmail }),
-        (0, userSignature_1.getCompanyFooter)({ companyId, requesterEmail }),
+    if (!(0, emailWhitelist_1.isEmailAllowed)(normalizedEmail)) {
+        console.log(`⏭️ Skipping satisfaction email for #${ticketNumber}: ${normalizedEmail} is not in ALLOWED_TICKET_EMAILS`);
+        return;
+    }
+    const token = signFeedbackToken({ ticketId, email: normalizedEmail });
+    const baseUrl = getBaseUrl();
+    const yesUrl = `${baseUrl}/feedback?t=${encodeURIComponent(token)}&v=1`;
+    const noUrl = `${baseUrl}/feedback?t=${encodeURIComponent(token)}&v=0`;
+    const [{ transporter, fromEmail, fromName }, companySignature, companyFooter] = yield Promise.all([
+        (0, sendCreatedResponse_1.getMailer)(),
+        (0, userSignature_1.getCompanySignature)({ companyId, requesterEmail: normalizedEmail }),
+        (0, userSignature_1.getCompanyFooter)({ companyId, requesterEmail: normalizedEmail }),
     ]);
     const companySignatureHtml = (0, userSignature_1.formatUserSignatureHtml)(companySignature);
     const companyFooterHtml = (0, userSignature_1.formatCompanyFooterHtml)(companyFooter);
@@ -96,17 +102,11 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
         cardFooterHtml: `This is a one-click link to record your response.${companyFooterHtml}`,
     });
     const fromAddress = process.env.MAIL_FROM ||
-        (process.env.SMTP_USERNAME
-            ? `"Doubleclick Consulting Limited" <${process.env.SMTP_USERNAME}>`
-            : undefined);
-    yield transporter.sendMail({
-        to: requesterName
-            ? `"${requesterName.replace(/"/g, "")}" <${requesterEmail}>`
-            : requesterEmail,
-        from: fromAddress,
+        (fromEmail ? `"${fromName.replace(/"/g, "")}" <${fromEmail}>` : undefined);
+    yield transporter.sendMail(Object.assign(Object.assign({ to: requesterName
+            ? `"${requesterName.replace(/"/g, "")}" <${normalizedEmail}>`
+            : normalizedEmail, from: fromAddress }, (fromEmail ? { replyTo: fromEmail } : {})), { 
         // cc: ["shreyansh.tripathi@ampleserv.com", "anil.kumar@ampleserv.com"],
-        subject: `Ticket #${ticketNumber} resolved — quick feedback`,
-        html,
-    });
+        subject: `Ticket #${ticketNumber} resolved — quick feedback`, html }));
 });
 exports.sendSatisfactionEmail = sendSatisfactionEmail;

@@ -23,19 +23,29 @@ const prisma = new client_1.PrismaClient();
 const JWT_SECRET = process.env.JWT_SECRET;
 function getFeedback(req, res) {
     return __awaiter(this, void 0, void 0, function* () {
+        var _a, _b;
         try {
             const { t: token, v } = req.query;
             if (!token || typeof v === "undefined") {
                 res.status(400).send("Invalid link");
                 return;
             }
+            const secret = process.env.JWT_SECRET || JWT_SECRET;
+            if (!secret) {
+                res.status(500).send("Feedback verification is not configured.");
+                return;
+            }
             // Verify the signed link
             let payload;
             try {
-                payload = jwt.verify(token, JWT_SECRET);
+                payload = jwt.verify(token, secret);
             }
-            catch (_a) {
+            catch (_c) {
                 res.status(400).send("Feedback link expired or invalid.");
+                return;
+            }
+            if ((payload === null || payload === void 0 ? void 0 : payload.purpose) && payload.purpose !== "ticket_feedback") {
+                res.status(400).send("Invalid feedback link.");
                 return;
             }
             const score = Number(v); // 1 (satisfied) or 0 (not satisfied)
@@ -43,11 +53,16 @@ function getFeedback(req, res) {
                 res.status(400).send("Invalid score");
                 return;
             }
-            const { ticketId /*, email*/ } = payload;
+            const ticketId = Number(payload === null || payload === void 0 ? void 0 : payload.ticketId);
+            if (!Number.isInteger(ticketId) || ticketId <= 0) {
+                res.status(400).send("Invalid feedback link.");
+                return;
+            }
             let feedbackTicketSnapshot = null;
             let feedbackNextStatus = "";
+            let reopenSystemComment = null;
             yield prisma.$transaction((tx) => __awaiter(this, void 0, void 0, function* () {
-                var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
+                var _a, _b, _c;
                 // 1) Make sure ticket exists and is still awaiting feedback (status = 'Resolved')
                 const ticket = yield tx.tickets.findUnique({
                     where: { id: ticketId },
@@ -62,6 +77,7 @@ function getFeedback(req, res) {
                                 id: true,
                                 first_name: true,
                                 last_name: true,
+                                email: true,
                                 manager: true,
                             },
                         },
@@ -80,7 +96,7 @@ function getFeedback(req, res) {
                     data: {
                         status: nextStatus,
                         reopen_count: nextStatus === "ReOpen"
-                            ? Number(ticket === null || ticket === void 0 ? void 0 : ticket.reopen_count) + 1
+                            ? (Number(ticket === null || ticket === void 0 ? void 0 : ticket.reopen_count) || 0) + 1
                             : ticket === null || ticket === void 0 ? void 0 : ticket.reopen_count,
                         updated_at: new Date(),
                     },
@@ -89,13 +105,17 @@ function getFeedback(req, res) {
                     // Someone already used the link (status no longer 'Resolved')
                     throw Object.assign(new Error("This feedback link has already been used or is no longer valid."), { status: 410 });
                 }
-                if (nextStatus === "ReOpen" && result) {
-                    const comments = yield tx.ticket_comments.create({
+                if (nextStatus === "ReOpen") {
+                    const agentName = (ticket === null || ticket === void 0 ? void 0 : ticket.agents_user)
+                        ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim()
+                        : "";
+                    const reopenText = agentName
+                        ? `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution. \nThe ticket remains assigned to Agent ${agentName}.`
+                        : `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution.`;
+                    reopenSystemComment = yield tx.ticket_comments.create({
                         data: {
                             ticket_id: ticket.id,
-                            // user_id: Number(ticket?.agents_user?.id),
-                            comment_text: `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution. 
-The ticket remains assigned to Agent ${(_a = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _a === void 0 ? void 0 : _a.first_name} ${(_b = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _b === void 0 ? void 0 : _b.last_name}.`,
+                            comment_text: reopenText,
                             comment_type: "System",
                             is_internal: true,
                         },
@@ -110,34 +130,34 @@ The ticket remains assigned to Agent ${(_a = ticket === null || ticket === void 
                             },
                         },
                     });
-                    yield tx.notifications.create({
-                        data: {
-                            user_id: Number((_d = (_c = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _c === void 0 ? void 0 : _c.manager) === null || _d === void 0 ? void 0 : _d.id),
-                            type: "ticket_reopen",
-                            title: `Ticket ${ticket.ticket_number} was reopened by the customer.`,
-                            message: `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution. 
-The ticket remains assigned to Agent ${(_e = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _e === void 0 ? void 0 : _e.first_name} ${(_f = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _f === void 0 ? void 0 : _f.last_name}.`,
-                            ticket_id: ticket.id,
-                            read: false,
-                            sent_via: "in_app",
-                        },
-                    });
-                    yield tx.notifications.create({
-                        data: {
-                            user_id: Number((_g = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _g === void 0 ? void 0 : _g.id),
-                            type: "ticket_reopen",
-                            title: `Ticket ${ticket.ticket_number} was reopened by the customer.`,
-                            message: `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution. 
-The ticket remains assigned to Agent ${(_h = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _h === void 0 ? void 0 : _h.first_name} ${(_j = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _j === void 0 ? void 0 : _j.last_name}.`,
-                            ticket_id: ticket.id,
-                            read: false,
-                            sent_via: "in_app",
-                        },
-                    });
-                    const emailRs = sendEmailComment_1.default.sendCommentEmailToCustomer(ticket, Object.assign(Object.assign({}, comments), { mailInternal: true }), 
-                    //           `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution.
-                    // The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket?.agents_user?.last_name}.`,
-                    [(_l = (_k = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _k === void 0 ? void 0 : _k.manager) === null || _l === void 0 ? void 0 : _l.email]);
+                    const managerId = Number((_b = (_a = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _a === void 0 ? void 0 : _a.manager) === null || _b === void 0 ? void 0 : _b.id);
+                    if (Number.isInteger(managerId) && managerId > 0) {
+                        yield tx.notifications.create({
+                            data: {
+                                user_id: managerId,
+                                type: "ticket_reopen",
+                                title: `Ticket ${ticket.ticket_number} was reopened by the customer.`,
+                                message: reopenText,
+                                ticket_id: ticket.id,
+                                read: false,
+                                sent_via: "in_app",
+                            },
+                        });
+                    }
+                    const agentId = Number((_c = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _c === void 0 ? void 0 : _c.id);
+                    if (Number.isInteger(agentId) && agentId > 0) {
+                        yield tx.notifications.create({
+                            data: {
+                                user_id: agentId,
+                                type: "ticket_reopen",
+                                title: `Ticket ${ticket.ticket_number} was reopened by the customer.`,
+                                message: reopenText,
+                                ticket_id: ticket.id,
+                                read: false,
+                                sent_via: "in_app",
+                            },
+                        });
+                    }
                 }
                 // 3) (Optional) if satisfied & never had closed_at, set it
                 if (score === 1 && !ticket.closed_at) {
@@ -149,6 +169,13 @@ The ticket remains assigned to Agent ${(_h = ticket === null || ticket === void 
                 feedbackTicketSnapshot = ticket;
                 feedbackNextStatus = nextStatus;
             }));
+            if (feedbackNextStatus === "ReOpen" && feedbackTicketSnapshot && reopenSystemComment) {
+                const managerEmail = (_b = (_a = feedbackTicketSnapshot === null || feedbackTicketSnapshot === void 0 ? void 0 : feedbackTicketSnapshot.agents_user) === null || _a === void 0 ? void 0 : _a.manager) === null || _b === void 0 ? void 0 : _b.email;
+                const internalRecipients = managerEmail ? [managerEmail] : [];
+                void sendEmailComment_1.default
+                    .sendCommentEmailToCustomer(feedbackTicketSnapshot, Object.assign(Object.assign({}, reopenSystemComment), { mailInternal: true }), internalRecipients)
+                    .catch((err) => console.error("❌ Error sending reopen feedback notification email:", err));
+            }
             (0, realtime_1.emitTicketUpdated)(ticketId, "customer_feedback");
             if (feedbackTicketSnapshot) {
                 const ratingLabel = score === 1 ? "Satisfied" : "Not Satisfied";

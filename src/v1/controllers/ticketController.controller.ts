@@ -805,7 +805,7 @@ export const ticketController = {
       dataToUpdate.updated_at = new Date();
       dataToUpdate.reopen_count =
         newStatus == "ReOpen"
-          ? Number(existing?.reopen_count) + 1
+          ? (Number(existing?.reopen_count) || 0) + 1
           : existing?.reopen_count;
       const isFromReply =
         req.body.from_reply === true ||
@@ -927,8 +927,8 @@ export const ticketController = {
             },
           }),
         ]);
-        if (newStatus === "Resolved") {
-          await sendSatisfactionEmail({
+        if (newStatus === "Resolved" && prevStatus !== "Resolved") {
+          void sendSatisfactionEmail({
             body: "Resolved",
             ticketId: updatedTicket.id,
             companyId: updatedTicket?.customers?.company_id || null,

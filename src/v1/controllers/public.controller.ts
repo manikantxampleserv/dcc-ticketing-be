@@ -16,12 +16,23 @@ export async function getFeedback(req: any, res: any): Promise<void> {
       return;
     }
 
+    const secret = process.env.JWT_SECRET || JWT_SECRET;
+    if (!secret) {
+      res.status(500).send("Feedback verification is not configured.");
+      return;
+    }
+
     // Verify the signed link
     let payload: any;
     try {
-      payload = jwt.verify(token, JWT_SECRET);
+      payload = jwt.verify(token, secret);
     } catch {
       res.status(400).send("Feedback link expired or invalid.");
+      return;
+    }
+
+    if (payload?.purpose && payload.purpose !== "ticket_feedback") {
+      res.status(400).send("Invalid feedback link.");
       return;
     }
 
@@ -31,13 +42,15 @@ export async function getFeedback(req: any, res: any): Promise<void> {
       return;
     }
 
-    const { ticketId /*, email*/ } = payload as {
-      ticketId: number;
-      email?: string;
-    };
+    const ticketId = Number(payload?.ticketId);
+    if (!Number.isInteger(ticketId) || ticketId <= 0) {
+      res.status(400).send("Invalid feedback link.");
+      return;
+    }
 
     let feedbackTicketSnapshot: any = null;
     let feedbackNextStatus = "";
+    let reopenSystemComment: any = null;
 
     await prisma.$transaction(async (tx) => {
       // 1) Make sure ticket exists and is still awaiting feedback (status = 'Resolved')
@@ -54,6 +67,7 @@ export async function getFeedback(req: any, res: any): Promise<void> {
               id: true,
               first_name: true,
               last_name: true,
+              email: true,
               manager: true,
             },
           },
@@ -75,7 +89,7 @@ export async function getFeedback(req: any, res: any): Promise<void> {
           status: nextStatus,
           reopen_count:
             nextStatus === "ReOpen"
-              ? Number(ticket?.reopen_count) + 1
+              ? (Number(ticket?.reopen_count) || 0) + 1
               : ticket?.reopen_count,
           updated_at: new Date(),
         },
@@ -91,13 +105,18 @@ export async function getFeedback(req: any, res: any): Promise<void> {
         );
       }
 
-      if (nextStatus === "ReOpen" && result) {
-        const comments = await tx.ticket_comments.create({
+      if (nextStatus === "ReOpen") {
+        const agentName = ticket?.agents_user
+          ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim()
+          : "";
+        const reopenText = agentName
+          ? `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution. \nThe ticket remains assigned to Agent ${agentName}.`
+          : `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution.`;
+
+        reopenSystemComment = await tx.ticket_comments.create({
           data: {
             ticket_id: ticket.id,
-            // user_id: Number(ticket?.agents_user?.id),
-            comment_text: `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution. 
-The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket?.agents_user?.last_name}.`,
+            comment_text: reopenText,
             comment_type: "System",
             is_internal: true,
           },
@@ -113,37 +132,35 @@ The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket
           },
         });
 
-        await tx.notifications.create({
-          data: {
-            user_id: Number(ticket?.agents_user?.manager?.id),
-            type: "ticket_reopen",
-            title: `Ticket ${ticket.ticket_number} was reopened by the customer.`,
-            message: `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution. 
-The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket?.agents_user?.last_name}.`,
-            ticket_id: ticket.id,
-            read: false,
-            sent_via: "in_app",
-          },
-        });
-        await tx.notifications.create({
-          data: {
-            user_id: Number(ticket?.agents_user?.id),
-            type: "ticket_reopen",
-            title: `Ticket ${ticket.ticket_number} was reopened by the customer.`,
-            message: `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution. 
-The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket?.agents_user?.last_name}.`,
-            ticket_id: ticket.id,
-            read: false,
-            sent_via: "in_app",
-          },
-        });
-        const emailRs = emailService.sendCommentEmailToCustomer(
-          ticket,
-          { ...comments, mailInternal: true },
-          //           `Ticket ${ticket.ticket_number} was reopened by the customer due to dissatisfaction with the resolution.
-          // The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket?.agents_user?.last_name}.`,
-          [ticket?.agents_user?.manager?.email],
-        );
+        const managerId = Number(ticket?.agents_user?.manager?.id);
+        if (Number.isInteger(managerId) && managerId > 0) {
+          await tx.notifications.create({
+            data: {
+              user_id: managerId,
+              type: "ticket_reopen",
+              title: `Ticket ${ticket.ticket_number} was reopened by the customer.`,
+              message: reopenText,
+              ticket_id: ticket.id,
+              read: false,
+              sent_via: "in_app",
+            },
+          });
+        }
+
+        const agentId = Number(ticket?.agents_user?.id);
+        if (Number.isInteger(agentId) && agentId > 0) {
+          await tx.notifications.create({
+            data: {
+              user_id: agentId,
+              type: "ticket_reopen",
+              title: `Ticket ${ticket.ticket_number} was reopened by the customer.`,
+              message: reopenText,
+              ticket_id: ticket.id,
+              read: false,
+              sent_via: "in_app",
+            },
+          });
+        }
       }
 
       // 3) (Optional) if satisfied & never had closed_at, set it
@@ -157,6 +174,20 @@ The ticket remains assigned to Agent ${ticket?.agents_user?.first_name} ${ticket
       feedbackTicketSnapshot = ticket;
       feedbackNextStatus = nextStatus;
     });
+
+    if (feedbackNextStatus === "ReOpen" && feedbackTicketSnapshot && reopenSystemComment) {
+      const managerEmail = feedbackTicketSnapshot?.agents_user?.manager?.email;
+      const internalRecipients = managerEmail ? [managerEmail] : [];
+      void emailService
+        .sendCommentEmailToCustomer(
+          feedbackTicketSnapshot,
+          { ...reopenSystemComment, mailInternal: true },
+          internalRecipients,
+        )
+        .catch((err) =>
+          console.error("❌ Error sending reopen feedback notification email:", err),
+        );
+    }
 
     emitTicketUpdated(ticketId, "customer_feedback");
 

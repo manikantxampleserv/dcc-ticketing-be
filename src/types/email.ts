@@ -348,6 +348,7 @@ class SimpleEmailTicketSystem {
         .split(",")
         .map((e) => e.trim())
         .filter(Boolean).length,
+      customerEmailsDisabled: process.env.DISABLE_CUSTOMER_EMAILS === "true",
     };
   }
 
@@ -993,7 +994,9 @@ class SimpleEmailTicketSystem {
     }
 
     if (
-      /^(mailer-daemon|postmaster|noreply|no-reply)@/i.test(senderEmail)
+      /^(mailer-daemon|postmaster|noreply|no-reply|donotreply|do-not-reply|bounces?)@/i.test(
+        senderEmail,
+      )
     ) {
       return true;
     }
@@ -1008,7 +1011,34 @@ class SimpleEmailTicketSystem {
       }
 
       const precedence = String(headers.get("precedence") || "").toLowerCase();
-      if (["bulk", "auto_reply", "junk"].includes(precedence)) {
+      if (["bulk", "auto_reply", "junk", "list"].includes(precedence)) {
+        return true;
+      }
+
+      const xAutoReply = String(
+        headers.get("x-autoreply") || "",
+      ).toLowerCase();
+      const xAutoRespond = String(
+        headers.get("x-autorespond") || "",
+      ).toLowerCase();
+      if (xAutoReply === "yes" || xAutoRespond === "yes") {
+        return true;
+      }
+
+      const rawReturnPath = headers.get("return-path");
+      const returnPath = String(
+        rawReturnPath?.text ?? rawReturnPath ?? "",
+      ).trim();
+      if (returnPath === "<>") {
+        return true;
+      }
+
+      const contentTypeHeader = String(
+        headers.get("content-type")?.value ??
+          headers.get("content-type") ??
+          "",
+      ).toLowerCase();
+      if (contentTypeHeader.includes("delivery-status")) {
         return true;
       }
     }
@@ -1054,9 +1084,15 @@ class SimpleEmailTicketSystem {
       const subject = email.subject || "No Subject";
       const bodyText = email.text || "";
 
+      const escapePlainText = (text: string) =>
+        text
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+
       let body =
         (typeof email.html === "string" && email.html) ||
-        (email.text ? `<pre>${email.text}</pre>` : "");
+        (email.text ? `<pre>${escapePlainText(email.text)}</pre>` : "");
 
       const referencesList = Array.isArray(email.references)
         ? email.references
@@ -1073,7 +1109,7 @@ class SimpleEmailTicketSystem {
       // Always process incoming customer messages (even with repeated content or Message-ID)
       // so both email and notification are dispatched again.
       const [existingTicket, customer] = await Promise.all([
-        this.findExistingTicket(candidateThreadIds, subject),
+        this.findExistingTicket(candidateThreadIds, subject, senderEmail),
         this.findCustomer(senderEmail),
       ]);
 
@@ -1149,6 +1185,7 @@ class SimpleEmailTicketSystem {
   private async findExistingTicket(
     candidateThreadIds: string[],
     subject: string,
+    senderEmail: string,
   ): Promise<any | null> {
     try {
       if (candidateThreadIds.length > 0) {
@@ -1174,9 +1211,10 @@ class SimpleEmailTicketSystem {
         if (byThread) return byThread;
       }
 
-      // Fallback: match ticket number in subject e.g. "Ticket Created - 042", "[#042]", "#042", or "TCKT-042"
+      // Strict subject fallback: only match explicit ticket references (never bare "#123" like "Invoice #123")
+      // and verify the sender belongs to the ticket to avoid cross-customer ticket hijacking.
       const ticketMatch = subject.match(
-        /(?:\[#?(TCKT-\d+|\d+)\]|Ticket\s*(?:Created\s*-\s*|#)(\d+)|#(TCKT-\d+|\d+))/i,
+        /(?:\[#(TCKT-\d+|\d+)\]|Ticket\s*(?:Created\s*-\s*|#)(TCKT-\d+|\d+)|\b(TCKT-\d+)\b)/i,
       );
       const matchedNumber =
         ticketMatch?.[1] || ticketMatch?.[2] || ticketMatch?.[3];
@@ -1185,9 +1223,45 @@ class SimpleEmailTicketSystem {
           where: { ticket_number: matchedNumber.toUpperCase() },
           include: {
             customers: true,
+            cc_of_ticket: {
+              include: {
+                user_of_ticket_cc: {
+                  select: { email: true },
+                },
+              },
+            },
           },
         });
-        if (byNumber) return byNumber;
+        if (byNumber) {
+          const normalizedSender = senderEmail.trim().toLowerCase();
+          const isTicketOwner =
+            byNumber.customer_email?.toLowerCase() === normalizedSender ||
+            byNumber.customers?.email?.toLowerCase() === normalizedSender;
+          const isTicketCc = Array.isArray(byNumber.cc_of_ticket)
+            ? byNumber.cc_of_ticket.some(
+                (cc: any) =>
+                  cc?.others_of_ticket_cc?.toLowerCase() === normalizedSender ||
+                  cc?.user_of_ticket_cc?.email?.toLowerCase() ===
+                    normalizedSender,
+              )
+            : false;
+
+          if (isTicketOwner || isTicketCc) {
+            return byNumber;
+          }
+
+          const internalUser = await prisma.users.findFirst({
+            where: { email: normalizedSender, is_active: true },
+            select: { id: true },
+          });
+          if (internalUser) {
+            return byNumber;
+          }
+
+          console.warn(
+            `⚠️ Ignoring subject ticket match #${byNumber.ticket_number} for unrelated sender: ${normalizedSender}`,
+          );
+        }
       }
 
       return null;

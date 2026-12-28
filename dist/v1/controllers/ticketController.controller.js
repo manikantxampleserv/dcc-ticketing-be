@@ -666,7 +666,7 @@ exports.ticketController = {
                 dataToUpdate.updated_at = new Date();
                 dataToUpdate.reopen_count =
                     newStatus == "ReOpen"
-                        ? Number(existing === null || existing === void 0 ? void 0 : existing.reopen_count) + 1
+                        ? (Number(existing === null || existing === void 0 ? void 0 : existing.reopen_count) || 0) + 1
                         : existing === null || existing === void 0 ? void 0 : existing.reopen_count;
                 const isFromReply = req.body.from_reply === true ||
                     String(req.body.from_reply).toLowerCase() === "true";
@@ -782,8 +782,8 @@ exports.ticketController = {
                             },
                         }),
                     ]);
-                    if (newStatus === "Resolved") {
-                        yield (0, sendSatisfactionEmail_1.sendSatisfactionEmail)({
+                    if (newStatus === "Resolved" && prevStatus !== "Resolved") {
+                        void (0, sendSatisfactionEmail_1.sendSatisfactionEmail)({
                             body: "Resolved",
                             ticketId: updatedTicket.id,
                             companyId: ((_c = updatedTicket === null || updatedTicket === void 0 ? void 0 : updatedTicket.customers) === null || _c === void 0 ? void 0 : _c.company_id) || null,
