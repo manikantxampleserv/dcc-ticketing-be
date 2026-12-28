@@ -92,7 +92,7 @@ export const sendSatisfactionEmail = async ({
   const yesUrl = `${baseUrl}/feedback?t=${encodeURIComponent(token)}&v=1`;
   const noUrl = `${baseUrl}/feedback?t=${encodeURIComponent(token)}&v=0`;
 
-  const [{ transporter, fromEmail, fromName }, companySignature, companyFooter] =
+  const [{ transporter, fromEmail, fromName, replyTo }, companySignature, companyFooter] =
     await Promise.all([
       getMailer(),
       getCompanySignature({ companyId, requesterEmail: normalizedEmail }),
@@ -161,7 +161,7 @@ export const sendSatisfactionEmail = async ({
       ? `"${requesterName.replace(/"/g, "")}" <${normalizedEmail}>`
       : normalizedEmail,
     from: fromAddress,
-    ...(fromEmail ? { replyTo: fromEmail } : {}),
+    ...(replyTo || fromEmail ? { replyTo: replyTo || fromEmail } : {}),
     // cc: ["shreyansh.tripathi@ampleserv.com", "anil.kumar@ampleserv.com"],
     subject: `Ticket #${ticketNumber} resolved — quick feedback`,
     html,

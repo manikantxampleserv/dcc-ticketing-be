@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sendTicketCreatedEmail = void 0;
+exports.clearMailerCache = clearMailerCache;
 exports.getMailer = getMailer;
 exports.warmMailerCache = warmMailerCache;
 const nodemailer_1 = __importDefault(require("nodemailer"));
@@ -25,6 +26,9 @@ let cachedTransporter = null;
 let cachedTransportKey = null;
 let cachedConfig = null;
 let refreshPromise = null;
+function clearMailerCache() {
+    cachedConfig = null;
+}
 const CONFIG_TTL_MS = 5 * 60 * 1000;
 function refreshMailerConfig() {
     return __awaiter(this, void 0, void 0, function* () {
@@ -54,7 +58,10 @@ function refreshMailerConfig() {
                     : 587;
         const user = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.username) || process.env.SMTP_USERNAME || "";
         const pass = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.password) || process.env.SMTP_PASSWORD || "";
-        const fromEmail = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.from_email) || process.env.SMTP_FROM_EMAIL || user;
+        const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
+        const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
+        const fromEmail = envFromEmail || (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.from_email) || user;
+        const replyTo = envReplyTo || fromEmail;
         const fromName = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.from_name) || "Doubleclick Consulting Limited";
         const transportKey = `${host}:${port}:${user}:${pass}`;
         if (!cachedTransporter || cachedTransportKey !== transportKey) {
@@ -84,6 +91,7 @@ function refreshMailerConfig() {
         cachedConfig = {
             fromEmail,
             fromName,
+            replyTo,
             autoReplyMessage: (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.auto_reply_message) || null,
             fetchedAt: Date.now(),
         };
@@ -91,6 +99,7 @@ function refreshMailerConfig() {
             transporter: cachedTransporter,
             fromEmail,
             fromName,
+            replyTo,
             autoReplyMessage: cachedConfig.autoReplyMessage,
         };
     });
@@ -112,6 +121,7 @@ function getMailer() {
                 transporter: cachedTransporter,
                 fromEmail: cachedConfig.fromEmail,
                 fromName: cachedConfig.fromName,
+                replyTo: cachedConfig.replyTo,
                 autoReplyMessage: cachedConfig.autoReplyMessage,
             };
         }
@@ -217,7 +227,7 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
             return null;
         }
         const allowedCc = cc ? (0, emailWhitelist_1.filterAllowedEmails)(cc) : [];
-        const [{ transporter, fromEmail, fromName, autoReplyMessage }, companySignature, companyFooter,] = yield Promise.all([
+        const [{ transporter, fromEmail, fromName, replyTo, autoReplyMessage }, companySignature, companyFooter,] = yield Promise.all([
             getMailer(),
             (0, userSignature_1.getCompanySignature)({ companyId, requesterEmail }),
             (0, userSignature_1.getCompanyFooter)({ companyId, requesterEmail }),
@@ -287,7 +297,7 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
             headers["References"] = originalMessageId;
             headers["X-Original-Message-ID"] = originalMessageId;
         }
-        const info = yield transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: requesterEmail.trim().toLowerCase() }, (allowedCc.length > 0 ? { cc: allowedCc } : {})), { subject: threadedSubject, html: htmlContent, messageId: confirmationMessageId, headers }));
+        const info = yield transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: replyTo || fromEmail, to: requesterEmail.trim().toLowerCase() }, (allowedCc.length > 0 ? { cc: allowedCc } : {})), { subject: threadedSubject, html: htmlContent, messageId: confirmationMessageId, headers }));
         return info.messageId || confirmationMessageId;
     }
     catch (error) {

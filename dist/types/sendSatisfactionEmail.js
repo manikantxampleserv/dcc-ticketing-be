@@ -53,7 +53,7 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
     const baseUrl = getBaseUrl();
     const yesUrl = `${baseUrl}/feedback?t=${encodeURIComponent(token)}&v=1`;
     const noUrl = `${baseUrl}/feedback?t=${encodeURIComponent(token)}&v=0`;
-    const [{ transporter, fromEmail, fromName }, companySignature, companyFooter] = yield Promise.all([
+    const [{ transporter, fromEmail, fromName, replyTo }, companySignature, companyFooter] = yield Promise.all([
         (0, sendCreatedResponse_1.getMailer)(),
         (0, userSignature_1.getCompanySignature)({ companyId, requesterEmail: normalizedEmail }),
         (0, userSignature_1.getCompanyFooter)({ companyId, requesterEmail: normalizedEmail }),
@@ -105,7 +105,7 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
         (fromEmail ? `"${fromName.replace(/"/g, "")}" <${fromEmail}>` : undefined);
     yield transporter.sendMail(Object.assign(Object.assign({ to: requesterName
             ? `"${requesterName.replace(/"/g, "")}" <${normalizedEmail}>`
-            : normalizedEmail, from: fromAddress }, (fromEmail ? { replyTo: fromEmail } : {})), { 
+            : normalizedEmail, from: fromAddress }, (replyTo || fromEmail ? { replyTo: replyTo || fromEmail } : {})), { 
         // cc: ["shreyansh.tripathi@ampleserv.com", "anil.kumar@ampleserv.com"],
         subject: `Ticket #${ticketNumber} resolved — quick feedback`, html }));
 });

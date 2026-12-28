@@ -34,6 +34,10 @@ class EmailService {
         }
         return EmailService.instance;
     }
+    clearConfigCache() {
+        this.cachedConfig = null;
+        this.configFetchedAt = 0;
+    }
     // ✅ Dynamic transporter initialization
     initializeTransporter() {
         return __awaiter(this, void 0, void 0, function* () {
@@ -248,7 +252,14 @@ class EmailService {
                     throw new Error("Email transporter not available");
                 }
                 const config = yield this.loadEmailConfiguration();
-                const fromEmail = config.from_email || config.username || process.env.SMTP_USERNAME || "";
+                const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
+                const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
+                const fromEmail = envFromEmail ||
+                    config.from_email ||
+                    config.username ||
+                    process.env.SMTP_USERNAME ||
+                    "";
+                const replyToEmail = envReplyTo || fromEmail;
                 const fromName = (config.from_name || "Doubleclick Consulting Limited").replace(/[\r\n"]+/g, "");
                 const domain = fromEmail.includes("@")
                     ? fromEmail.split("@")[1]
@@ -406,7 +417,7 @@ class EmailService {
                 if (hasCustomerRecipients) {
                     const custTo = customerToList.length > 0 ? customerToList : customerCcList;
                     const custCc = customerToList.length > 0 ? customerCcList : [];
-                    const customerMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: custTo }, (custCc.length > 0 ? { cc: custCc } : {})), { subject, html: customerHtml, messageId: newMessageId, headers: buildHeaders(newMessageId) });
+                    const customerMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: replyToEmail, to: custTo }, (custCc.length > 0 ? { cc: custCc } : {})), { subject, html: customerHtml, messageId: newMessageId, headers: buildHeaders(newMessageId) });
                     if (emailAttachments.length > 0) {
                         customerMailOptions.attachments = emailAttachments;
                     }
@@ -418,14 +429,14 @@ class EmailService {
                     const internalMessageId = hasCustomerRecipients
                         ? `<ticket-${ticket.id}-internal-${(comment === null || comment === void 0 ? void 0 : comment.id) || "sys"}-${Date.now()}@${domain}>`
                         : newMessageId;
-                    const internalMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: intTo }, (intCc.length > 0 ? { cc: intCc } : {})), { subject, html: internalHtml, messageId: internalMessageId, headers: buildHeaders(internalMessageId) });
+                    const internalMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: replyToEmail, to: intTo }, (intCc.length > 0 ? { cc: intCc } : {})), { subject, html: internalHtml, messageId: internalMessageId, headers: buildHeaders(internalMessageId) });
                     if (emailAttachments.length > 0) {
                         internalMailOptions.attachments = emailAttachments;
                     }
                     sendTasks.push(this.transporter.sendMail(internalMailOptions));
                 }
                 if (sendTasks.length === 0) {
-                    const fallbackMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: toEmails }, (ccEmails.length > 0 ? { cc: ccEmails } : {})), { subject, html: internalHtml || customerHtml, messageId: newMessageId, headers: buildHeaders(newMessageId) });
+                    const fallbackMailOptions = Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: replyToEmail, to: toEmails }, (ccEmails.length > 0 ? { cc: ccEmails } : {})), { subject, html: internalHtml || customerHtml, messageId: newMessageId, headers: buildHeaders(newMessageId) });
                     if (emailAttachments.length > 0) {
                         fallbackMailOptions.attachments = emailAttachments;
                     }
@@ -713,14 +724,28 @@ class EmailService {
                 if (!this.transporter) {
                     throw new Error("Email transporter not available");
                 }
+                const config = yield this.loadEmailConfiguration();
+                const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
+                const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
+                const fromEmail = envFromEmail ||
+                    config.from_email ||
+                    config.username ||
+                    process.env.SMTP_USERNAME ||
+                    "";
+                const replyToEmail = envReplyTo || fromEmail;
+                const fromName = (config.from_name || "Doubleclick Consulting Limited").replace(/[\r\n"]+/g, "");
+                const domain = fromEmail.includes("@")
+                    ? fromEmail.split("@")[1]
+                    : "dcctz.com";
                 const subject = `Ticket Created: ${ticket.subject} [#${ticket.ticket_number}]`;
                 // Generate unique message ID for this outgoing email
-                const newMessageId = `<ticket-${ticket.id}-created-${Date.now()}@gmail.com>`;
+                const newMessageId = `<ticket-${ticket.id}-created-${Date.now()}@${domain}>`;
                 // For new tickets, this will be the thread starter
                 const threadId = ticket.email_thread_id || newMessageId;
                 const htmlContent = yield this.ticketCreationEmailTemplate(ticket);
                 const mailOptions = {
-                    from: `"Support Team" <${process.env.SMTP_USERNAME}>`,
+                    from: `"${fromName}" <${fromEmail}>`,
+                    replyTo: replyToEmail,
                     to: allowedTo,
                     subject,
                     html: htmlContent,
@@ -1043,13 +1068,17 @@ class EmailService {
                     throw new Error("Email transporter not available");
                 }
                 const config = yield this.loadEmailConfiguration();
-                const fromEmail = config.from_email ||
+                const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
+                const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
+                const fromEmail = envFromEmail ||
+                    config.from_email ||
                     config.username ||
                     process.env.SMTP_FROM_EMAIL ||
                     process.env.SMTP_USERNAME ||
                     "";
-                const fromName = config.from_name || "Doubleclick Consulting Limited";
-                yield this.transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: fromEmail, to: recipients, subject: options.subject, html: options.html }, (options.text ? { text: options.text } : {})), (options.headers ? { headers: options.headers } : {})));
+                const replyToEmail = envReplyTo || fromEmail;
+                const fromName = (config.from_name || "Doubleclick Consulting Limited").replace(/[\r\n"]+/g, "");
+                yield this.transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: replyToEmail, to: recipients, subject: options.subject, html: options.html }, (options.text ? { text: options.text } : {})), (options.headers ? { headers: options.headers } : {})));
                 return true;
             }
             catch (error) {

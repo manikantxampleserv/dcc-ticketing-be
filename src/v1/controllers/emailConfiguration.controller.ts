@@ -1,6 +1,8 @@
 import { Request, Response } from "express";
 import prisma from "../../utils/prisma.config";
 import { paginate } from "../../utils/pagination";
+import { clearMailerCache } from "../../types/sendCreatedResponse";
+import emailService from "../../types/sendEmailComment";
 
 const serializeEmailConfiguration = (
   email: any,
@@ -52,6 +54,8 @@ export const emailConfigurationController = {
           auto_reply_message,
         },
       });
+      clearMailerCache();
+      emailService.clearConfigCache();
 
       res.success(
         "Email Configuration created successfully",
@@ -150,6 +154,8 @@ export const emailConfigurationController = {
         where: { id },
         data: updateData,
       });
+      clearMailerCache();
+      emailService.clearConfigCache();
 
       res.success(
         "Email Configuration updated successfully",
@@ -209,6 +215,8 @@ export const emailConfigurationController = {
           auto_reply_message,
         },
       });
+      clearMailerCache();
+      emailService.clearConfigCache();
 
       res.success(
         id

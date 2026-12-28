@@ -93,6 +93,7 @@ class SimpleEmailTicketSystem {
   private lastUidFilePath: string;
   private emailConfig: EmailConfig | null = null;
   private supportEmail = "";
+  private supportEmails = new Set<string>();
   private autoReplyEnabled = true;
   private cachedSlaConfig: { id: number; fetchedAt: number } | null = null;
   private static readonly SLA_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -143,12 +144,26 @@ class SimpleEmailTicketSystem {
 
       this.autoReplyEnabled = emailConfiguration.auto_reply_enabled !== false;
 
+      const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim().toLowerCase();
+      const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim().toLowerCase();
       this.supportEmail = (
+        envFromEmail ||
         emailConfiguration.from_email ||
         emailConfiguration.username ||
-        process.env.SMTP_FROM_EMAIL ||
         ""
-      ).toLowerCase();
+      ).trim().toLowerCase();
+      this.supportEmails = new Set(
+        [
+          this.supportEmail,
+          emailConfiguration.from_email,
+          emailConfiguration.username,
+          envFromEmail,
+          envReplyTo,
+          process.env.SMTP_USERNAME,
+        ]
+          .map((e) => (e || "").trim().toLowerCase())
+          .filter(Boolean),
+      );
 
       // Use IMAP port (993/143); avoid accidentally using SMTP ports (25/465/587)
       const configuredPort = emailConfiguration.smtp_port;
@@ -992,7 +1007,10 @@ class SimpleEmailTicketSystem {
     email: ParsedEmail,
     senderEmail: string,
   ): boolean {
-    if (this.supportEmail && senderEmail === this.supportEmail) {
+    if (
+      (this.supportEmail && senderEmail === this.supportEmail) ||
+      this.supportEmails.has(senderEmail)
+    ) {
       return true;
     }
 
@@ -1217,13 +1235,20 @@ class SimpleEmailTicketSystem {
       // Strict subject fallback: only match explicit ticket references (never bare "#123" like "Invoice #123")
       // and verify the sender belongs to the ticket to avoid cross-customer ticket hijacking.
       const ticketMatch = subject.match(
-        /(?:\[#(TCKT-\d+|\d+)\]|Ticket\s*(?:Created\s*-\s*|#)(TCKT-\d+|\d+)|\b(TCKT-\d+)\b)/i,
+        /(?:\[#((?:TCKT|ZEN|ZD)-?\d+|\d+)\]|Ticket\s*(?:Created\s*-\s*|#)((?:TCKT|ZEN|ZD)-?\d+|\d+)|\b((?:TCKT|ZEN|ZD)-\d+)\b)/i,
       );
       const matchedNumber =
         ticketMatch?.[1] || ticketMatch?.[2] || ticketMatch?.[3];
       if (matchedNumber) {
+        const upperMatched = matchedNumber.toUpperCase();
+        const candidateNumbers = Array.from(
+          new Set([
+            upperMatched,
+            upperMatched.replace(/^(TCKT|ZEN|ZD)(\d+)$/, "$1-$2"),
+          ]),
+        );
         const byNumber = await prisma.tickets.findFirst({
-          where: { ticket_number: matchedNumber.toUpperCase() },
+          where: { ticket_number: { in: candidateNumbers } },
           include: {
             customers: true,
             cc_of_ticket: {
@@ -1736,9 +1761,11 @@ class SimpleEmailTicketSystem {
             .map((e) => e.address?.toLowerCase())
             .filter(
               (addr): addr is string =>
-                Boolean(addr) &&
+                typeof addr === "string" &&
+                addr.length > 0 &&
                 addr !== senderEmail &&
-                addr !== this.supportEmail,
+                addr !== this.supportEmail &&
+                !this.supportEmails.has(addr),
             ),
         ),
       );

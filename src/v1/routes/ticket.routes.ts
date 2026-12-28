@@ -120,6 +120,22 @@ const startZendeskImportHandler = async (req: any, res: any) => {
       : typeof req.query?.excludedStatuses === "string"
         ? req.query.excludedStatuses.split(",")
         : undefined;
+    const syncExistingNumbers =
+      req.body?.syncExistingNumbers === undefined
+        ? req.query?.syncExistingNumbers !== "false"
+        : Boolean(req.body.syncExistingNumbers);
+    const sendCustomerEmail =
+      req.body?.sendCustomerEmail === true ||
+      req.query?.sendCustomerEmail === "true";
+    const emailIncludeHistory: "latest" | "full" =
+      req.body?.emailIncludeHistory === "full" ||
+      req.query?.emailIncludeHistory === "full"
+        ? "full"
+        : "latest";
+    const customEmailMessage =
+      typeof req.body?.customEmailMessage === "string"
+        ? req.body.customEmailMessage
+        : null;
 
     // Run in background
     setImmediate(() => {
@@ -127,6 +143,10 @@ const startZendeskImportHandler = async (req: any, res: any) => {
         createdFrom,
         excludedStatuses,
         excludeSolved,
+        syncExistingNumbers,
+        sendCustomerEmail,
+        emailIncludeHistory,
+        customEmailMessage,
       })
         .then(() => console.log("Import completed"))
         .catch((err) => console.error("Import failed:", err));
@@ -134,7 +154,7 @@ const startZendeskImportHandler = async (req: any, res: any) => {
 
     res.json({
       success: true,
-      message: "Zendesk initial ticket import started",
+      message: "Zendesk ticket import started",
       data: await ZendeskTicketImportService.getImportStatus(),
     });
   } catch (error) {
@@ -168,6 +188,102 @@ router.get(
       success: true,
       data: await ZendeskTicketImportService.getImportStatus(),
     });
+  },
+);
+
+router.get(
+  "/import-zendesk-tickets/continuation-summary",
+  authenticateToken,
+  requireAdmin,
+  async (_req, res) => {
+    try {
+      const summary =
+        await ZendeskTicketImportService.getContinuationEmailSummary();
+      res.json({ success: true, data: summary });
+    } catch (error: any) {
+      res.status(500).json({
+        success: false,
+        message: error?.message || "Failed to load continuation email summary",
+      });
+    }
+  },
+);
+
+router.post(
+  "/import-zendesk-tickets/send-continuation-emails",
+  authenticateToken,
+  requireAdmin,
+  async (req: any, res: any) => {
+    try {
+      const status = await ZendeskTicketImportService.getImportStatus();
+      if (status.isSendingEmails) {
+        res.status(200).json({
+          success: true,
+          message: "Continuation email job is already running",
+          data: status.emailJob,
+        });
+        return;
+      }
+
+      const includeHistory: "latest" | "full" =
+        req.body?.includeHistory === "full" ? "full" : "latest";
+      const customMessage =
+        typeof req.body?.customMessage === "string"
+          ? req.body.customMessage
+          : null;
+      const ticketIds = Array.isArray(req.body?.ticketIds)
+        ? req.body.ticketIds.map(Number).filter(Boolean)
+        : undefined;
+
+      setImmediate(() => {
+        ZendeskTicketImportService.sendPendingContinuationEmails({
+          includeHistory,
+          customMessage,
+          ticketIds,
+        })
+          .then((result) =>
+            console.log(
+              `Zendesk continuation email job completed: sent=${result.sent}, skipped=${result.skipped}, failed=${result.failed}`,
+            ),
+          )
+          .catch((err) =>
+            console.error("Zendesk continuation email job failed:", err),
+          );
+      });
+
+      res.json({
+        success: true,
+        message: "Continuation email sending started",
+        data: (await ZendeskTicketImportService.getImportStatus()).emailJob,
+      });
+    } catch (error: any) {
+      res.status(500).json({
+        success: false,
+        message: error?.message || "Failed to start continuation emails",
+      });
+    }
+  },
+);
+
+router.post(
+  "/import-zendesk-tickets/backfill-numbers",
+  authenticateToken,
+  requireAdmin,
+  async (_req, res) => {
+    try {
+      const result =
+        await ZendeskTicketImportService.backfillZendeskTicketNumbers();
+      res.json({
+        success: true,
+        message: `Updated ${result.updated} ticket(s) to ZEN- format (${result.alreadyPrefixed} already prefixed${result.conflicts.length ? `, ${result.conflicts.length} conflict(s)` : ""})`,
+        data: result,
+      });
+    } catch (error: any) {
+      res.status(500).json({
+        success: false,
+        message: error?.message || "Failed to backfill ZEN- ticket numbers",
+      });
+    }
   },
 );
 const cleanDuplicateTickets = async () => {

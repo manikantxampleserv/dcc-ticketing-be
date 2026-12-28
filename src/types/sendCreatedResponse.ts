@@ -20,10 +20,15 @@ let cachedTransportKey: string | null = null;
 let cachedConfig: {
   fromEmail: string;
   fromName: string;
+  replyTo: string;
   autoReplyMessage: string | null;
   fetchedAt: number;
 } | null = null;
 let refreshPromise: Promise<void> | null = null;
+
+export function clearMailerCache(): void {
+  cachedConfig = null;
+}
 
 const CONFIG_TTL_MS = 5 * 60 * 1000;
 
@@ -31,6 +36,7 @@ async function refreshMailerConfig(): Promise<{
   transporter: nodemailer.Transporter;
   fromEmail: string;
   fromName: string;
+  replyTo: string;
   autoReplyMessage: string | null;
 }> {
   const dbConfig = await prisma.email_configurations.findFirst({
@@ -61,7 +67,10 @@ async function refreshMailerConfig(): Promise<{
           : 587;
   const user = dbConfig?.username || process.env.SMTP_USERNAME || "";
   const pass = dbConfig?.password || process.env.SMTP_PASSWORD || "";
-  const fromEmail = dbConfig?.from_email || process.env.SMTP_FROM_EMAIL || user;
+  const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
+  const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
+  const fromEmail = envFromEmail || dbConfig?.from_email || user;
+  const replyTo = envReplyTo || fromEmail;
   const fromName = dbConfig?.from_name || "Doubleclick Consulting Limited";
 
   const transportKey = `${host}:${port}:${user}:${pass}`;
@@ -92,6 +101,7 @@ async function refreshMailerConfig(): Promise<{
   cachedConfig = {
     fromEmail,
     fromName,
+    replyTo,
     autoReplyMessage: dbConfig?.auto_reply_message || null,
     fetchedAt: Date.now(),
   };
@@ -100,6 +110,7 @@ async function refreshMailerConfig(): Promise<{
     transporter: cachedTransporter,
     fromEmail,
     fromName,
+    replyTo,
     autoReplyMessage: cachedConfig.autoReplyMessage,
   };
 }
@@ -108,6 +119,7 @@ export async function getMailer(): Promise<{
   transporter: nodemailer.Transporter;
   fromEmail: string;
   fromName: string;
+  replyTo: string;
   autoReplyMessage: string | null;
 }> {
   const now = Date.now();
@@ -126,6 +138,7 @@ export async function getMailer(): Promise<{
       transporter: cachedTransporter,
       fromEmail: cachedConfig.fromEmail,
       fromName: cachedConfig.fromName,
+      replyTo: cachedConfig.replyTo,
       autoReplyMessage: cachedConfig.autoReplyMessage,
     };
   }
@@ -265,7 +278,7 @@ export const sendTicketCreatedEmail = async ({
     const allowedCc = cc ? filterAllowedEmails(cc) : [];
 
     const [
-      { transporter, fromEmail, fromName, autoReplyMessage },
+      { transporter, fromEmail, fromName, replyTo, autoReplyMessage },
       companySignature,
       companyFooter,
     ] = await Promise.all([
@@ -354,7 +367,7 @@ export const sendTicketCreatedEmail = async ({
 
     const info = await transporter.sendMail({
       from: `"${fromName}" <${fromEmail}>`,
-      replyTo: fromEmail,
+      replyTo: replyTo || fromEmail,
       to: requesterEmail.trim().toLowerCase(),
       ...(allowedCc.length > 0 ? { cc: allowedCc } : {}),
       subject: threadedSubject,

@@ -59,6 +59,11 @@ class EmailService {
     return EmailService.instance;
   }
 
+  public clearConfigCache(): void {
+    this.cachedConfig = null;
+    this.configFetchedAt = 0;
+  }
+
   // ✅ Dynamic transporter initialization
   private async initializeTransporter(): Promise<void> {
     try {
@@ -313,8 +318,15 @@ class EmailService {
       }
 
       const config = await this.loadEmailConfiguration();
+      const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
+      const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
       const fromEmail =
-        config.from_email || config.username || process.env.SMTP_USERNAME || "";
+        envFromEmail ||
+        config.from_email ||
+        config.username ||
+        process.env.SMTP_USERNAME ||
+        "";
+      const replyToEmail = envReplyTo || fromEmail;
       const fromName = (
         config.from_name || "Doubleclick Consulting Limited"
       ).replace(/[\r\n"]+/g, "");
@@ -534,7 +546,7 @@ class EmailService {
         const custCc = customerToList.length > 0 ? customerCcList : [];
         const customerMailOptions: any = {
           from: `"${fromName}" <${fromEmail}>`,
-          replyTo: fromEmail,
+          replyTo: replyToEmail,
           to: custTo,
           ...(custCc.length > 0 ? { cc: custCc } : {}),
           subject,
@@ -556,7 +568,7 @@ class EmailService {
           : newMessageId;
         const internalMailOptions: any = {
           from: `"${fromName}" <${fromEmail}>`,
-          replyTo: fromEmail,
+          replyTo: replyToEmail,
           to: intTo,
           ...(intCc.length > 0 ? { cc: intCc } : {}),
           subject,
@@ -573,7 +585,7 @@ class EmailService {
       if (sendTasks.length === 0) {
         const fallbackMailOptions: any = {
           from: `"${fromName}" <${fromEmail}>`,
-          replyTo: fromEmail,
+          replyTo: replyToEmail,
           to: toEmails,
           ...(ccEmails.length > 0 ? { cc: ccEmails } : {}),
           subject,
@@ -929,12 +941,29 @@ class EmailService {
       if (!this.transporter) {
         throw new Error("Email transporter not available");
       }
+      const config = await this.loadEmailConfiguration();
+      const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
+      const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
+      const fromEmail =
+        envFromEmail ||
+        config.from_email ||
+        config.username ||
+        process.env.SMTP_USERNAME ||
+        "";
+      const replyToEmail = envReplyTo || fromEmail;
+      const fromName = (
+        config.from_name || "Doubleclick Consulting Limited"
+      ).replace(/[\r\n"]+/g, "");
+      const domain = fromEmail.includes("@")
+        ? fromEmail.split("@")[1]
+        : "dcctz.com";
+
       const subject = `Ticket Created: ${ticket.subject} [#${ticket.ticket_number}]`;
 
       // Generate unique message ID for this outgoing email
       const newMessageId = `<ticket-${
         ticket.id
-      }-created-${Date.now()}@gmail.com>`;
+      }-created-${Date.now()}@${domain}>`;
 
       // For new tickets, this will be the thread starter
       const threadId = ticket.email_thread_id || newMessageId;
@@ -942,7 +971,8 @@ class EmailService {
       const htmlContent = await this.ticketCreationEmailTemplate(ticket);
 
       const mailOptions: any = {
-        from: `"Support Team" <${process.env.SMTP_USERNAME}>`,
+        from: `"${fromName}" <${fromEmail}>`,
+        replyTo: replyToEmail,
         to: allowedTo,
         subject,
         html: htmlContent,
@@ -1302,17 +1332,23 @@ class EmailService {
       }
 
       const config = await this.loadEmailConfiguration();
+      const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
+      const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
       const fromEmail =
+        envFromEmail ||
         config.from_email ||
         config.username ||
         process.env.SMTP_FROM_EMAIL ||
         process.env.SMTP_USERNAME ||
         "";
-      const fromName = config.from_name || "Doubleclick Consulting Limited";
+      const replyToEmail = envReplyTo || fromEmail;
+      const fromName = (
+        config.from_name || "Doubleclick Consulting Limited"
+      ).replace(/[\r\n"]+/g, "");
 
       await this.transporter.sendMail({
         from: `"${fromName}" <${fromEmail}>`,
-        replyTo: fromEmail,
+        replyTo: replyToEmail,
         to: recipients,
         subject: options.subject,
         html: options.html,

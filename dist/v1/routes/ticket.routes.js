@@ -55,7 +55,7 @@ router.post("/remove-duplicate", auth_1.authenticateToken, auth_1.requireAdmin, 
     }
 }));
 const startZendeskImportHandler = (req, res) => __awaiter(void 0, void 0, void 0, function* () {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o;
     try {
         const current = yield ZendeskTicketImportService_1.ZendeskTicketImportService.getImportStatus();
         if (current.isImporting) {
@@ -73,19 +73,35 @@ const startZendeskImportHandler = (req, res) => __awaiter(void 0, void 0, void 0
             : typeof ((_f = req.query) === null || _f === void 0 ? void 0 : _f.excludedStatuses) === "string"
                 ? req.query.excludedStatuses.split(",")
                 : undefined;
+        const syncExistingNumbers = ((_g = req.body) === null || _g === void 0 ? void 0 : _g.syncExistingNumbers) === undefined
+            ? ((_h = req.query) === null || _h === void 0 ? void 0 : _h.syncExistingNumbers) !== "false"
+            : Boolean(req.body.syncExistingNumbers);
+        const sendCustomerEmail = ((_j = req.body) === null || _j === void 0 ? void 0 : _j.sendCustomerEmail) === true ||
+            ((_k = req.query) === null || _k === void 0 ? void 0 : _k.sendCustomerEmail) === "true";
+        const emailIncludeHistory = ((_l = req.body) === null || _l === void 0 ? void 0 : _l.emailIncludeHistory) === "full" ||
+            ((_m = req.query) === null || _m === void 0 ? void 0 : _m.emailIncludeHistory) === "full"
+            ? "full"
+            : "latest";
+        const customEmailMessage = typeof ((_o = req.body) === null || _o === void 0 ? void 0 : _o.customEmailMessage) === "string"
+            ? req.body.customEmailMessage
+            : null;
         // Run in background
         setImmediate(() => {
             ZendeskTicketImportService_1.ZendeskTicketImportService.importTickets({
                 createdFrom,
                 excludedStatuses,
                 excludeSolved,
+                syncExistingNumbers,
+                sendCustomerEmail,
+                emailIncludeHistory,
+                customEmailMessage,
             })
                 .then(() => console.log("Import completed"))
                 .catch((err) => console.error("Import failed:", err));
         });
         res.json({
             success: true,
-            message: "Zendesk initial ticket import started",
+            message: "Zendesk ticket import started",
             data: yield ZendeskTicketImportService_1.ZendeskTicketImportService.getImportStatus(),
         });
     }
@@ -103,6 +119,75 @@ router.get("/import-zendesk-tickets/status", auth_1.authenticateToken, auth_1.re
         success: true,
         data: yield ZendeskTicketImportService_1.ZendeskTicketImportService.getImportStatus(),
     });
+}));
+router.get("/import-zendesk-tickets/continuation-summary", auth_1.authenticateToken, auth_1.requireAdmin, (_req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const summary = yield ZendeskTicketImportService_1.ZendeskTicketImportService.getContinuationEmailSummary();
+        res.json({ success: true, data: summary });
+    }
+    catch (error) {
+        res.status(500).json({
+            success: false,
+            message: (error === null || error === void 0 ? void 0 : error.message) || "Failed to load continuation email summary",
+        });
+    }
+}));
+router.post("/import-zendesk-tickets/send-continuation-emails", auth_1.authenticateToken, auth_1.requireAdmin, (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    var _a, _b, _c;
+    try {
+        const status = yield ZendeskTicketImportService_1.ZendeskTicketImportService.getImportStatus();
+        if (status.isSendingEmails) {
+            res.status(200).json({
+                success: true,
+                message: "Continuation email job is already running",
+                data: status.emailJob,
+            });
+            return;
+        }
+        const includeHistory = ((_a = req.body) === null || _a === void 0 ? void 0 : _a.includeHistory) === "full" ? "full" : "latest";
+        const customMessage = typeof ((_b = req.body) === null || _b === void 0 ? void 0 : _b.customMessage) === "string"
+            ? req.body.customMessage
+            : null;
+        const ticketIds = Array.isArray((_c = req.body) === null || _c === void 0 ? void 0 : _c.ticketIds)
+            ? req.body.ticketIds.map(Number).filter(Boolean)
+            : undefined;
+        setImmediate(() => {
+            ZendeskTicketImportService_1.ZendeskTicketImportService.sendPendingContinuationEmails({
+                includeHistory,
+                customMessage,
+                ticketIds,
+            })
+                .then((result) => console.log(`Zendesk continuation email job completed: sent=${result.sent}, skipped=${result.skipped}, failed=${result.failed}`))
+                .catch((err) => console.error("Zendesk continuation email job failed:", err));
+        });
+        res.json({
+            success: true,
+            message: "Continuation email sending started",
+            data: (yield ZendeskTicketImportService_1.ZendeskTicketImportService.getImportStatus()).emailJob,
+        });
+    }
+    catch (error) {
+        res.status(500).json({
+            success: false,
+            message: (error === null || error === void 0 ? void 0 : error.message) || "Failed to start continuation emails",
+        });
+    }
+}));
+router.post("/import-zendesk-tickets/backfill-numbers", auth_1.authenticateToken, auth_1.requireAdmin, (_req, res) => __awaiter(void 0, void 0, void 0, function* () {
+    try {
+        const result = yield ZendeskTicketImportService_1.ZendeskTicketImportService.backfillZendeskTicketNumbers();
+        res.json({
+            success: true,
+            message: `Updated ${result.updated} ticket(s) to ZEN- format (${result.alreadyPrefixed} already prefixed${result.conflicts.length ? `, ${result.conflicts.length} conflict(s)` : ""})`,
+            data: result,
+        });
+    }
+    catch (error) {
+        res.status(500).json({
+            success: false,
+            message: (error === null || error === void 0 ? void 0 : error.message) || "Failed to backfill ZEN- ticket numbers",
+        });
+    }
 }));
 const cleanDuplicateTickets = () => __awaiter(void 0, void 0, void 0, function* () {
     const duplicates = yield prisma_config_1.default.tickets.groupBy({

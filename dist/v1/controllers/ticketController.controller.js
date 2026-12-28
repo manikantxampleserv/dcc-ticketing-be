@@ -1957,6 +1957,15 @@ exports.ticketController = {
                 const andClauses = [];
                 // Add search filters using OR condition
                 if (searchTerm) {
+                    const numericSearchMatch = searchTerm.match(/^(?:zen-?|zd-?)?(\d+)$/i);
+                    const numericSearchId = numericSearchMatch
+                        ? Number(numericSearchMatch[1])
+                        : NaN;
+                    const validZendeskSearchId = Number.isSafeInteger(numericSearchId) &&
+                        numericSearchId > 0 &&
+                        numericSearchId <= 2147483647
+                        ? numericSearchId
+                        : null;
                     andClauses.push({
                         OR: [
                             {
@@ -1979,6 +1988,9 @@ exports.ticketController = {
                                     contains: searchTerm,
                                 },
                             },
+                            ...(validZendeskSearchId !== null
+                                ? [{ zendesk_ticket_id: validZendeskSearchId }]
+                                : []),
                             {
                                 sla_priority: {
                                     priority: {
@@ -2203,6 +2215,7 @@ exports.ticketController = {
                     select: {
                         id: true,
                         ticket_number: true,
+                        zendesk_ticket_id: true,
                         customer_id: true,
                         customer_name: true,
                         customer_email: true,
@@ -2555,6 +2568,7 @@ exports.ticketController = {
                     select: {
                         id: true,
                         ticket_number: true,
+                        zendesk_ticket_id: true,
                         customer_id: true,
                         customer_name: true,
                         customer_email: true,
@@ -2846,6 +2860,7 @@ exports.ticketController = {
                     select: {
                         id: true,
                         ticket_number: true,
+                        zendesk_ticket_id: true,
                         customer_id: true,
                         customer_name: true,
                         customer_email: true,

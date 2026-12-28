@@ -324,8 +324,8 @@ export function extractTicketNumbers(question: string, now: Date = new Date()): 
     results.add(token);
   }
 
-  // Alphanumeric ticket codes like TCKT-14543 or TKT1234
-  const codes = question.matchAll(/\b((?:tckt|tkt|inc|req)[-_]?\d{2,10})\b/gi);
+  // Alphanumeric ticket codes like TCKT-14543, ZEN-14543, or TKT1234
+  const codes = question.matchAll(/\b((?:tckt|tkt|zen|zd|inc|req)[-_]?\d{2,10})\b/gi);
   for (const match of codes) {
     if (match[1]) results.add(match[1]);
   }

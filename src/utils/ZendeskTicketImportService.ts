@@ -1,58 +1,170 @@
 import axios from "axios";
-import { PrismaClient } from "@prisma/client";
-// import ExcelJS from "exceljs";
-// import { uploadToBackblaze } from "types/uploadBackblaze";
-import { uploadFile } from "./blackbaze";
-import { generateTicketNumber } from "./GenerateTicket";
-import { generateSLAHistory } from "../v1/controllers/ticketController.controller";
 import pLimit from "p-limit";
+import prisma from "./prisma.config";
+import { uploadFile } from "./blackbaze";
+import { generateZendeskTicketNumber } from "./GenerateTicket";
+import { BusinessHoursSLACalculator } from "./BussinessHoursSLACalculation";
+import { getMailer } from "../types/sendCreatedResponse";
+import {
+  filterAllowedEmails,
+  getAllowedEmailSet,
+  isEmailAllowed,
+  normalizeUniqueEmails,
+} from "./emailWhitelist";
+import {
+  formatCompanyFooterHtml,
+  getCompanyFooter,
+} from "./userSignature";
+import {
+  escapeEmailHtml,
+  formatEmailDate,
+  formatEmailFragmentHtml,
+  getInitials,
+  getStatusBadgeStyle,
+  parseAttachmentUrlList,
+  renderAvatarCircle,
+  renderEmailDocument,
+  renderPillBadge,
+  renderThreadAttachmentLinks,
+} from "./emailTemplate";
 
-const limit = pLimit(2); // max 2 parallel requests
+const ZENDESK_DOMAIN = (
+  process.env.ZENDESK_DOMAIN || "https://dcctz.zendesk.com"
+).replace(/\/+$/, "");
 
-const prisma = new PrismaClient();
-
-const ZENDESK_DOMAIN =
-  process.env.ZENDESK_DOMAIN || "https://dcctz.zendesk.com";
 const ZENDESK_CLIENT_ID = process.env.ZENDESK_CLIENT_ID || "";
 const ZENDESK_CLIENT_SECRET = process.env.ZENDESK_CLIENT_SECRET || "";
 
-// Token cache in memory
-let cachedAccessToken: string | null = null;
-let tokenExpiresAt = 0;
-
-const getZendeskAccessToken = async (forceRefresh = false): Promise<string> => {
-  const now = Date.now();
-
-  // Return cached token if still valid (with a 60-second safety buffer)
-  if (!forceRefresh && cachedAccessToken && now < tokenExpiresAt - 60_000) {
-    return cachedAccessToken;
+const ZENDESK_HOST = (() => {
+  try {
+    return new URL(ZENDESK_DOMAIN).hostname.toLowerCase();
+  } catch {
+    return "dcctz.zendesk.com";
   }
+})();
 
-  if (!ZENDESK_CLIENT_ID || !ZENDESK_CLIENT_SECRET) {
-    throw new Error(
-      "Missing ZENDESK_CLIENT_ID or ZENDESK_CLIENT_SECRET in environment variables."
-    );
-  }
+const MAX_ATTACHMENT_BYTES =
+  parseInt(process.env.MAX_ATTACHMENT_SIZE || "10485760", 10) ||
+  10 * 1024 * 1024;
 
-  const response = await axios.post(
-    `${ZENDESK_DOMAIN}/oauth/tokens`,
-    {
-      grant_type: "client_credentials",
-      client_id: ZENDESK_CLIENT_ID,
-      client_secret: ZENDESK_CLIENT_SECRET,
-      scope: "read",
-    },
-    {
-      headers: { "Content-Type": "application/json" },
-    }
-  );
+const INITIAL_IMPORT_SETTING_KEY = "zendesk_initial_import_info";
+const EMAIL_JOB_SETTING_KEY = "zendesk_continuation_email_job";
 
-  cachedAccessToken = response.data.access_token;
-  // expires_in is returned in seconds (typically 3600)
-  const expiresInMs = (response.data.expires_in || 3600) * 1000;
-  tokenExpiresAt = now + expiresInMs;
+const VALID_ZENDESK_STATUSES = [
+  "new",
+  "open",
+  "pending",
+  "hold",
+  "solved",
+  "closed",
+] as const;
 
-  return cachedAccessToken!;
+const ACTIVE_TICKET_STATUSES = [
+  "New",
+  "Open",
+  "In Progress",
+  "Waiting for Customer Response",
+  "Waiting for Technical Team Response",
+];
+
+const ACTIVE_STATUS_SET = new Set(ACTIVE_TICKET_STATUSES);
+
+const FREE_EMAIL_DOMAINS = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "yahoo.com",
+  "yahoo.co.in",
+  "yahoo.co.uk",
+  "ymail.com",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "msn.com",
+  "icloud.com",
+  "me.com",
+  "mac.com",
+  "aol.com",
+  "proton.me",
+  "protonmail.com",
+  "mail.com",
+  "gmx.com",
+  "gmx.net",
+  "zoho.com",
+  "yandex.com",
+  "yandex.ru",
+]);
+
+const SYSTEM_EMAIL_RE =
+  /^(mailer-daemon|postmaster|noreply|no-reply|donotreply|do-not-reply|bounces?|notifications?|automated)@/i;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const ZENDESK_TO_SLA_PRIORITY: Record<string, string> = {
+  urgent: "Critical",
+  high: "High",
+  normal: "Medium",
+  low: "Low",
+};
+
+const RETRYABLE_HTTP_STATUSES = new Set([500, 502, 503, 504]);
+const RETRYABLE_NET_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ECONNABORTED",
+  "EAI_AGAIN",
+]);
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const truncate = (value: string | null | undefined, max: number): string => {
+  if (!value) return "";
+  return value.length > max ? value.slice(0, max) : value;
+};
+
+const stripHtmlToPlain = (raw?: string | null): string => {
+  if (!raw) return "";
+  return String(raw)
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+};
+
+const buildSortPreview = (
+  raw: string | null | undefined,
+  maxWords = 30,
+  maxChars = 950,
+): string | null => {
+  const plain = stripHtmlToPlain(raw);
+  if (!plain) return null;
+  const words = plain.split(/\s+/);
+  const shortened =
+    words.length > maxWords ? `${words.slice(0, maxWords).join(" ")}...` : plain;
+  return truncate(shortened, maxChars);
+};
+
+const sanitizeFileName = (name?: string | null): string => {
+  const base = (name || "attachment")
+    .replace(/[/\\]/g, "_")
+    .replace(/[\r\n\t\0"]/g, "_")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/_{2,}/g, "_")
+    .trim();
+  return truncate(base || "attachment", 120);
+};
+
+const formatChannelSource = (channel?: string | null): string => {
+  const normalized = (channel || "email").trim().toLowerCase();
+  if (!normalized) return "Email";
+  if (normalized === "api") return "API";
+  if (normalized === "sms") return "SMS";
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
 };
 
 const mapZendeskStatus = (status?: string): string => {
@@ -73,36 +185,88 @@ const mapZendeskStatus = (status?: string): string => {
   }
 };
 
-// Zendesk → SLA Priority Mapping
-const zendeskToSLAPriority: any = {
-  urgent: "Critical",
-  high: "High",
-  normal: "Medium",
-  low: "Low",
+const isZendeskEmail = (email: string): boolean => {
+  const lower = email.toLowerCase();
+  if (lower.endsWith(`@${ZENDESK_HOST}`)) return true;
+  if (/@[^@]+\.zendesk\.com$/i.test(lower)) return true;
+  return false;
 };
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const isRfcMessageId = (value?: string | null): value is string => {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return /^<[^<>\s]+@[^<>\s]+>$/.test(trimmed);
+};
+
+const getHandoffMessageIdPrefix = (ticketId: number): string =>
+  `<ticket-${ticketId}-zendesk-handoff-`;
+
+const isCorporateDomain = (domain?: string | null): boolean => {
+  if (!domain) return false;
+  return !FREE_EMAIL_DOMAINS.has(domain.toLowerCase());
+};
+
+// OAuth token cache in memory
+let cachedAccessToken: string | null = null;
+let tokenExpiresAt = 0;
+
+const getZendeskAccessToken = async (forceRefresh = false): Promise<string> => {
+  const now = Date.now();
+
+  if (!forceRefresh && cachedAccessToken && now < tokenExpiresAt - 60_000) {
+    return cachedAccessToken;
+  }
+
+  if (!ZENDESK_CLIENT_ID || !ZENDESK_CLIENT_SECRET) {
+    throw new Error(
+      "Missing ZENDESK_CLIENT_ID or ZENDESK_CLIENT_SECRET in environment variables.",
+    );
+  }
+
+  const response = await axios.post(
+    `${ZENDESK_DOMAIN}/oauth/tokens`,
+    {
+      grant_type: "client_credentials",
+      client_id: ZENDESK_CLIENT_ID,
+      client_secret: ZENDESK_CLIENT_SECRET,
+      scope: "read",
+    },
+    {
+      headers: { "Content-Type": "application/json" },
+      timeout: 30_000,
+    },
+  );
+
+  cachedAccessToken = response.data.access_token;
+  const expiresInMs = (response.data.expires_in || 3600) * 1000;
+  tokenExpiresAt = now + expiresInMs;
+
+  return cachedAccessToken!;
+};
+
 let lastRequestTime = 0;
+
+const throttleZendesk = async (): Promise<void> => {
+  const now = Date.now();
+  const diff = now - lastRequestTime;
+  if (diff < 200) {
+    await sleep(200 - diff);
+  }
+  lastRequestTime = Date.now();
+};
 
 const safeAxios = async (url: string, options: any = {}, retries = 5) => {
   let tokenRefreshed = false;
+  let attempt = 0;
 
-  while (retries > 0) {
+  while (attempt < retries) {
+    attempt++;
     try {
-      // ✅ GLOBAL THROTTLE (200ms gap)
-      const now = Date.now();
-      const diff = now - lastRequestTime;
-
-      if (diff < 200) {
-        await sleep(200 - diff);
-      }
-
-      lastRequestTime = Date.now();
-
-      // Get valid Bearer token
+      await throttleZendesk();
       const token = await getZendeskAccessToken();
 
       return await axios.get(url, {
+        timeout: 30_000,
         ...options,
         headers: {
           ...options.headers,
@@ -111,86 +275,281 @@ const safeAxios = async (url: string, options: any = {}, retries = 5) => {
         },
       });
     } catch (err: any) {
-      // Handle Rate Limiting (429)
-      if (err.response?.status === 429) {
-        const retryAfter = err.response.headers["retry-after"];
-        const wait = retryAfter ? Number(retryAfter) * 1000 : 10000;
+      const status = err.response?.status;
+      if (status === 429 && attempt < retries) {
+        const retryAfter = Number(err.response?.headers?.["retry-after"]);
+        const waitMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(retryAfter * 1000, 60_000)
+            : 10_000;
+        console.log(`429 -> waiting ${waitMs / 1000}s before retrying Zendesk API`);
+        await sleep(waitMs);
+        continue;
+      }
 
-        console.log(`429 → waiting ${wait / 1000}s`);
-        await sleep(wait);
-        retries--;
-      } 
-      // Handle Expired Token Mid-Run (401)
-      else if (err.response?.status === 401 && !tokenRefreshed) {
-        console.log("401 → refreshing Zendesk OAuth token...");
+      if (status === 401 && !tokenRefreshed) {
+        console.log("401 -> refreshing Zendesk OAuth token...");
         await getZendeskAccessToken(true);
         tokenRefreshed = true;
-      } 
-      else {
-        throw err;
+        attempt--; // Don't burn a retry on a one-time token refresh
+        continue;
       }
+
+      if (
+        attempt < retries &&
+        (RETRYABLE_HTTP_STATUSES.has(status) ||
+          RETRYABLE_NET_CODES.has(err.code))
+      ) {
+        const waitMs = Math.min(1000 * Math.pow(2, attempt - 1), 10_000);
+        console.warn(
+          `Zendesk transient error (${status || err.code}) -> retrying in ${waitMs / 1000}s`,
+        );
+        await sleep(waitMs);
+        continue;
+      }
+
+      throw err;
     }
   }
 
-  throw new Error("Max retries exceeded");
+  throw new Error("Max retries exceeded while calling Zendesk API");
 };
-const INITIAL_IMPORT_SETTING_KEY = "zendesk_initial_import_info";
-const VALID_ZENDESK_STATUSES = [
-  "new",
-  "open",
-  "pending",
-  "hold",
-  "solved",
-  "closed",
-] as const;
+
+const isZendeskUrl = (rawUrl: string): boolean => {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === ZENDESK_HOST || host.endsWith(".zendesk.com");
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Downloads a Zendesk attachment safely, following cross-origin redirects (e.g. to S3/CloudFront)
+ * WITHOUT forwarding the Zendesk OAuth Bearer token to third-party storage hosts.
+ */
+const downloadZendeskAttachment = async (
+  contentUrl: string,
+  expectedSize?: number,
+): Promise<Buffer> => {
+  if (expectedSize && expectedSize > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`Attachment exceeds max size (${expectedSize} bytes)`);
+  }
+
+  let currentUrl = contentUrl;
+  let tokenRefreshed = false;
+
+  for (let redirects = 0; redirects < 6; redirects++) {
+    const attachAuth = isZendeskUrl(currentUrl);
+    if (attachAuth) await throttleZendesk();
+    const headers: Record<string, string> = {};
+    if (attachAuth) {
+      headers.Authorization = `Bearer ${await getZendeskAccessToken()}`;
+    }
+
+    const res = await axios.get(currentUrl, {
+      responseType: "arraybuffer",
+      timeout: 30_000,
+      maxRedirects: 0,
+      headers,
+      validateStatus: (status) => status >= 200 && status < 400,
+    });
+
+    if (res.status >= 300 && res.status < 400 && res.headers?.location) {
+      currentUrl = new URL(res.headers.location, currentUrl).toString();
+      continue;
+    }
+
+    if (res.status === 401 && attachAuth && !tokenRefreshed) {
+      await getZendeskAccessToken(true);
+      tokenRefreshed = true;
+      redirects--;
+      continue;
+    }
+
+    const buffer = Buffer.from(res.data);
+    if (buffer.length > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Attachment exceeds max size (${buffer.length} bytes)`);
+    }
+    return buffer;
+  }
+
+  throw new Error("Too many redirects while downloading Zendesk attachment");
+};
 
 export interface ZendeskImportSummary {
   status: "idle" | "running" | "completed" | "failed";
   startedAt?: string;
   finishedAt?: string;
   imported: number;
+  updatedExisting: number;
   skipped: number;
   failed: number;
   totalScanned: number;
+  totalExpected: number | null;
+  commentsImported: number;
+  attachmentsUploaded: number;
+  attachmentsFailed: number;
+  emailsSent: number;
+  emailsSkipped: number;
+  emailsFailed: number;
   createdFrom?: string | null;
   excludedStatuses: string[];
+  syncExistingNumbers: boolean;
+  sendCustomerEmail: boolean;
+  emailIncludeHistory: "latest" | "full";
   error?: string;
 }
 
+export interface ZendeskEmailJobSummary {
+  status: "idle" | "running" | "completed" | "failed";
+  startedAt?: string;
+  finishedAt?: string;
+  totalEligible: number;
+  sent: number;
+  skipped: number;
+  failed: number;
+  includeHistory: "latest" | "full";
+  error?: string;
+}
+
+export interface ZendeskContinuationSummary {
+  totalZendeskTickets: number;
+  legacyNumberCount: number;
+  activeZendeskTickets: number;
+  alreadyNotifiedCount: number;
+  eligibleCount: number;
+  skippedNoOrInvalidEmailCount: number;
+  skippedBlockedByWhitelistCount: number;
+  customerEmailsDisabled: boolean;
+  whitelistActive: boolean;
+  whitelistCount: number;
+  supportEmail: string;
+  sampleEligible: Array<{
+    id: number;
+    ticket_number: string;
+    zendesk_ticket_id: number;
+    subject: string;
+    customer_email: string;
+    status: string;
+  }>;
+}
+
+export interface ZendeskImportOptions {
+  createdFrom?: string | null;
+  excludedStatuses?: string[];
+  excludeSolved?: boolean;
+  syncExistingNumbers?: boolean;
+  sendCustomerEmail?: boolean;
+  emailIncludeHistory?: "latest" | "full";
+  customEmailMessage?: string | null;
+}
+
+export interface ZendeskContinuationEmailOptions {
+  includeHistory?: "latest" | "full";
+  customMessage?: string | null;
+  ticketIds?: number[];
+}
+
+export interface ZendeskBackfillResult {
+  totalZendeskTickets: number;
+  alreadyPrefixed: number;
+  updated: number;
+  conflicts: Array<{
+    ticketId: number;
+    zendeskTicketId: number;
+    currentNumber: string;
+    targetNumber: string;
+    reason: string;
+  }>;
+}
+
+type UserMapEntry = { email?: string; name?: string } | null;
+
 export class ZendeskTicketImportService {
   private static isImporting = false;
+  private static isSendingEmails = false;
+
   private static lastImportSummary: ZendeskImportSummary = {
     status: "idle",
     imported: 0,
+    updatedExisting: 0,
     skipped: 0,
     failed: 0,
     totalScanned: 0,
+    totalExpected: null,
+    commentsImported: 0,
+    attachmentsUploaded: 0,
+    attachmentsFailed: 0,
+    emailsSent: 0,
+    emailsSkipped: 0,
+    emailsFailed: 0,
     createdFrom: null,
     excludedStatuses: ["closed"],
+    syncExistingNumbers: true,
+    sendCustomerEmail: false,
+    emailIncludeHistory: "latest",
   };
 
-  private static async persistImportSummary(summary: ZendeskImportSummary) {
+  private static lastEmailJob: ZendeskEmailJobSummary = {
+    status: "idle",
+    totalEligible: 0,
+    sent: 0,
+    skipped: 0,
+    failed: 0,
+    includeHistory: "latest",
+  };
+
+  private static async persistJsonSetting(
+    key: string,
+    payload: unknown,
+    description: string,
+  ): Promise<void> {
     try {
       await prisma.system_settings.upsert({
-        where: { setting_key: INITIAL_IMPORT_SETTING_KEY },
+        where: { setting_key: key },
         create: {
-          setting_key: INITIAL_IMPORT_SETTING_KEY,
-          setting_value: JSON.stringify(summary),
-          description: "Last Zendesk initial ticket import summary",
+          setting_key: key,
+          setting_value: JSON.stringify(payload),
+          description,
           data_type: "JSON",
         },
         update: {
-          setting_value: JSON.stringify(summary),
+          setting_value: JSON.stringify(payload),
           updated_at: new Date(),
         },
       });
     } catch (err) {
-      console.warn("⚠️ Failed to persist Zendesk import summary:", err);
+      console.warn(`⚠️ Failed to persist ${key}:`, err);
     }
   }
 
+  private static async persistImportSummary(
+    summary: ZendeskImportSummary,
+  ): Promise<void> {
+    await this.persistJsonSetting(
+      INITIAL_IMPORT_SETTING_KEY,
+      summary,
+      "Last Zendesk initial ticket import summary",
+    );
+  }
+
+  private static async persistEmailJob(
+    job: ZendeskEmailJobSummary,
+  ): Promise<void> {
+    await this.persistJsonSetting(
+      EMAIL_JOB_SETTING_KEY,
+      job,
+      "Last Zendesk continuation email job summary",
+    );
+  }
+
   static async getImportStatus(): Promise<
-    ZendeskImportSummary & { isImporting: boolean }
+    ZendeskImportSummary & {
+      isImporting: boolean;
+      isSendingEmails: boolean;
+      emailJob: ZendeskEmailJobSummary;
+    }
   > {
     if (!this.isImporting && this.lastImportSummary.status === "idle") {
       try {
@@ -211,18 +570,78 @@ export class ZendeskTicketImportService {
       }
     }
 
+    if (!this.isSendingEmails && this.lastEmailJob.status === "idle") {
+      try {
+        const saved = await prisma.system_settings.findUnique({
+          where: { setting_key: EMAIL_JOB_SETTING_KEY },
+        });
+        if (saved?.setting_value) {
+          const parsed = JSON.parse(saved.setting_value);
+          if (parsed && typeof parsed === "object") {
+            this.lastEmailJob = {
+              ...this.lastEmailJob,
+              ...parsed,
+            };
+          }
+        }
+      } catch {
+        // Ignore parse errors
+      }
+    }
+
     return {
       ...this.lastImportSummary,
       isImporting: this.isImporting,
+      isSendingEmails: this.isSendingEmails,
+      emailJob: { ...this.lastEmailJob },
     };
+  }
+
+  private static async getSupportEmailAddresses(): Promise<{
+    fromEmail: string;
+    internalInboxSet: Set<string>;
+  }> {
+    const internalInboxSet = new Set<string>();
+    const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim().toLowerCase();
+    const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim().toLowerCase();
+    const envUsername = (process.env.SMTP_USERNAME || "").trim().toLowerCase();
+    let fromEmail = envFromEmail || envUsername;
+
+    try {
+      const dbConfig = await prisma.email_configurations.findFirst({
+        where: { log_inst: 1, is_active: { not: false } },
+        select: { from_email: true, username: true },
+      });
+      if (dbConfig?.from_email) {
+        const dbFrom = dbConfig.from_email.trim().toLowerCase();
+        internalInboxSet.add(dbFrom);
+        if (!envFromEmail) {
+          fromEmail = dbFrom;
+        }
+      }
+      if (dbConfig?.username) {
+        internalInboxSet.add(dbConfig.username.trim().toLowerCase());
+      }
+    } catch {
+      // Fallback to env values
+    }
+
+    if (fromEmail) internalInboxSet.add(fromEmail);
+    if (envFromEmail) internalInboxSet.add(envFromEmail);
+    if (envReplyTo) internalInboxSet.add(envReplyTo);
+    if (envUsername) internalInboxSet.add(envUsername);
+    return { fromEmail, internalInboxSet };
   }
 
   private static async resolveZendeskUser(
     zendeskUserId: number | null | undefined,
-    userMap: Record<number, { email?: string; name?: string }>,
-  ) {
+    userMap: Record<number, UserMapEntry>,
+  ): Promise<UserMapEntry> {
     if (!zendeskUserId) return null;
-    if (userMap[zendeskUserId]) return userMap[zendeskUserId];
+    if (Object.prototype.hasOwnProperty.call(userMap, zendeskUserId)) {
+      return userMap[zendeskUserId];
+    }
+
     try {
       const res = await safeAxios(
         `${ZENDESK_DOMAIN}/api/v2/users/${zendeskUserId}.json`,
@@ -230,23 +649,1223 @@ export class ZendeskTicketImportService {
       const u = res.data?.user;
       if (u) {
         userMap[zendeskUserId] = {
-          email: u.email?.toLowerCase(),
-          name: u.name,
+          email: u.email ? String(u.email).trim().toLowerCase() : undefined,
+          name: u.name ? String(u.name).trim() : undefined,
         };
         return userMap[zendeskUserId];
       }
     } catch {
-      // Ignore unresolvable Zendesk user IDs
+      // Cache negative lookup so deleted/unresolvable users aren't hammered repeatedly
     }
+    userMap[zendeskUserId] = null;
     return null;
   }
 
-  /*********** Initial Import via Zendesk Search Export API *******/
-  static async importTickets(options?: {
-    createdFrom?: string | null;
-    excludedStatuses?: string[];
-    excludeSolved?: boolean;
-  }) {
+  private static isEligibleCustomerRecipient(
+    email: string | null | undefined,
+    internalInboxSet: Set<string>,
+    agentEmailSet: Set<string>,
+  ): boolean {
+    if (!email) return false;
+    const normalized = email.trim().toLowerCase();
+    if (!EMAIL_RE.test(normalized)) return false;
+    if (SYSTEM_EMAIL_RE.test(normalized)) return false;
+    if (isZendeskEmail(normalized)) return false;
+    if (internalInboxSet.has(normalized)) return false;
+    if (agentEmailSet.has(normalized)) return false;
+    return true;
+  }
+
+  private static async hasHandoffEmailBeenSent(
+    ticketId: number,
+  ): Promise<boolean> {
+    const existing = await prisma.ticket_comments.findFirst({
+      where: {
+        ticket_id: ticketId,
+        email_message_id: {
+          startsWith: getHandoffMessageIdPrefix(ticketId),
+        },
+      },
+      select: { id: true },
+    });
+    return Boolean(existing);
+  }
+
+  /**
+   * Computes accurate initial SLA history rows for an imported Zendesk ticket WITHOUT
+   * leaving past-due rows as "Pending" (which would trigger an alert email storm from SLA cron).
+   */
+  private static async createImportedTicketSLAHistory(params: {
+    ticketId: number;
+    slaConfig: any;
+    createdAt: Date;
+    updatedAt: Date;
+    status: string;
+    firstAgentReplyAt: Date | null;
+  }): Promise<void> {
+    const {
+      ticketId,
+      slaConfig,
+      createdAt,
+      updatedAt,
+      status,
+      firstAgentReplyAt,
+    } = params;
+
+    if (!slaConfig || status === "Resolved" || status === "Closed" || status === "Merged") {
+      return;
+    }
+
+    const now = new Date();
+    const businessConfig = {
+      business_hours_only: slaConfig.business_hours_only ?? false,
+      business_start_time: slaConfig.business_start_time || "09:00:00",
+      business_end_time: slaConfig.business_end_time || "17:00:00",
+      include_weekends: slaConfig.include_weekends ?? false,
+    };
+
+    const responseDeadline = BusinessHoursSLACalculator.calculateSLADeadline(
+      createdAt,
+      slaConfig.response_time_hours,
+      businessConfig,
+    );
+    const resolutionDeadline = BusinessHoursSLACalculator.calculateSLADeadline(
+      createdAt,
+      slaConfig.resolution_time_hours,
+      businessConfig,
+    );
+
+    let responseStatus = "Pending";
+    let responseActual: Date | null = null;
+    let responseBreachMin: number | null = null;
+
+    if (firstAgentReplyAt) {
+      responseActual = firstAgentReplyAt;
+      if (firstAgentReplyAt <= responseDeadline) {
+        responseStatus = "Met";
+      } else {
+        responseStatus = "Breached";
+        responseBreachMin = Math.floor(
+          (firstAgentReplyAt.getTime() - responseDeadline.getTime()) / 60000,
+        );
+      }
+    } else if (responseDeadline <= now) {
+      responseStatus = "Breached";
+      responseActual = now;
+      responseBreachMin = Math.floor(
+        (now.getTime() - responseDeadline.getTime()) / 60000,
+      );
+    }
+
+    const isWaitingCustomer = status === "Waiting for Customer Response";
+    let resolutionStatus = "Pending";
+    let resolutionActual: Date | null = null;
+    let resolutionPausedAt: Date | null = null;
+    let resolutionBreachMin: number | null = null;
+    let ticketSlaStatus = "Within";
+
+    if (isWaitingCustomer) {
+      resolutionStatus = "Paused";
+      resolutionPausedAt = updatedAt;
+      ticketSlaStatus = "Paused";
+    } else if (resolutionDeadline <= now) {
+      resolutionStatus = "Breached";
+      resolutionActual = now;
+      resolutionBreachMin = Math.floor(
+        (now.getTime() - resolutionDeadline.getTime()) / 60000,
+      );
+      ticketSlaStatus = "Breached";
+    } else if (responseStatus === "Breached") {
+      ticketSlaStatus = "Breached";
+    }
+
+    await Promise.all([
+      prisma.sla_history.createMany({
+        data: [
+          {
+            ticket_id: ticketId,
+            sla_type: "Response",
+            target_time: responseDeadline,
+            actual_time: responseActual,
+            status: responseStatus,
+            time_to_breach: responseBreachMin,
+          },
+          {
+            ticket_id: ticketId,
+            sla_type: "Resolution",
+            target_time: resolutionDeadline,
+            actual_time: resolutionActual,
+            paused_at: resolutionPausedAt,
+            status: resolutionStatus,
+            time_to_breach: resolutionBreachMin,
+          },
+        ],
+      }),
+      prisma.tickets.update({
+        where: { id: ticketId },
+        data: {
+          sla_deadline: resolutionDeadline,
+          sla_status: ticketSlaStatus,
+          ...(isWaitingCustomer ? { sla_paused_at: updatedAt } : {}),
+          updated_at: updatedAt,
+        },
+      }),
+    ]);
+  }
+
+  private static async syncTicketCCs(params: {
+    localTicketId: number;
+    zendeskTicket: any;
+    extraEmails: string[];
+    requesterEmail: string | null;
+    userMap: Record<number, UserMapEntry>;
+    userEmailMap: Record<string, number>;
+    internalInboxSet: Set<string>;
+  }): Promise<void> {
+    const {
+      localTicketId,
+      zendeskTicket,
+      extraEmails,
+      requesterEmail,
+      userMap,
+      userEmailMap,
+      internalInboxSet,
+    } = params;
+
+    const ccIdCandidates = new Set<number>([
+      ...(Array.isArray(zendeskTicket?.email_cc_ids)
+        ? zendeskTicket.email_cc_ids
+        : []),
+      ...(Array.isArray(zendeskTicket?.collaborator_ids)
+        ? zendeskTicket.collaborator_ids
+        : []),
+      ...(Array.isArray(zendeskTicket?.follower_ids)
+        ? zendeskTicket.follower_ids
+        : []),
+    ]);
+
+    const candidateEmails = new Set<string>(
+      extraEmails.map((e) => e.trim().toLowerCase()).filter(Boolean),
+    );
+
+    for (const ccUserId of ccIdCandidates) {
+      if (!ccUserId || ccUserId === zendeskTicket?.requester_id || ccUserId === zendeskTicket?.assignee_id) {
+        continue;
+      }
+      const resolved = await this.resolveZendeskUser(ccUserId, userMap);
+      if (resolved?.email) candidateEmails.add(resolved.email);
+    }
+
+    if (candidateEmails.size === 0) return;
+
+    const existingRows = await prisma.cc_of_ticket.findMany({
+      where: { ticket_id: localTicketId },
+      select: { user_id: true, others_of_ticket_cc: true },
+    });
+
+    const existingUserIds = new Set<number>();
+    const existingExternalEmails = new Set<string>();
+    for (const row of existingRows) {
+      if (row.user_id) existingUserIds.add(row.user_id);
+      if (row.others_of_ticket_cc) {
+        existingExternalEmails.add(row.others_of_ticket_cc.trim().toLowerCase());
+      }
+    }
+
+    const toInsert: Array<{
+      ticket_id: number;
+      user_id?: number;
+      others_of_ticket_cc?: string;
+    }> = [];
+
+    for (const email of candidateEmails) {
+      if (!EMAIL_RE.test(email)) continue;
+      if (requesterEmail && email === requesterEmail) continue;
+      if (isZendeskEmail(email)) continue;
+      if (internalInboxSet.has(email)) continue;
+      if (SYSTEM_EMAIL_RE.test(email)) continue;
+
+      const matchedUserId = userEmailMap[email];
+      if (matchedUserId) {
+        if (!existingUserIds.has(matchedUserId)) {
+          existingUserIds.add(matchedUserId);
+          toInsert.push({ ticket_id: localTicketId, user_id: matchedUserId });
+        }
+      } else if (!existingExternalEmails.has(email)) {
+        existingExternalEmails.add(email);
+        toInsert.push({
+          ticket_id: localTicketId,
+          others_of_ticket_cc: truncate(email, 255),
+        });
+      }
+    }
+
+    if (toInsert.length > 0) {
+      await prisma.cc_of_ticket.createMany({ data: toInsert });
+    }
+  }
+
+  private static async fetchAllZendeskComments(
+    zendeskTicketId: number,
+  ): Promise<any[]> {
+    const allComments: any[] = [];
+    const seenUrls = new Set<string>();
+    let url: string | null =
+      `${ZENDESK_DOMAIN}/api/v2/tickets/${zendeskTicketId}/comments.json?sort_order=asc&page[size]=100`;
+
+    while (url && !seenUrls.has(url)) {
+      seenUrls.add(url);
+      const response = await safeAxios(url);
+      const batch = Array.isArray(response.data?.comments)
+        ? response.data.comments
+        : [];
+      allComments.push(...batch);
+
+      url = response.data?.meta?.has_more
+        ? response.data?.links?.next || null
+        : response.data?.next_page || null;
+    }
+
+    allComments.sort((a, b) => {
+      const tA = a?.created_at ? new Date(a.created_at).getTime() : 0;
+      const tB = b?.created_at ? new Date(b.created_at).getTime() : 0;
+      return tA - tB;
+    });
+
+    return allComments;
+  }
+
+  private static async uploadCommentAttachments(
+    zendeskTicketId: number,
+    attachments: any[],
+    summaryStats: { uploaded: number; failed: number },
+  ): Promise<string[]> {
+    if (!Array.isArray(attachments) || attachments.length === 0) return [];
+
+    const attachmentLimit = pLimit(2);
+    const results = await Promise.all(
+      attachments.map((a: any) =>
+        attachmentLimit(async () => {
+          try {
+            if (!a?.content_url) return null;
+            const buffer = await downloadZendeskAttachment(
+              a.content_url,
+              Number(a.size) || undefined,
+            );
+            const cleanName = sanitizeFileName(a.file_name);
+            const storageKey = `ticket-comment-attachments/ZEN-${zendeskTicketId}/${Date.now()}-${cleanName}`;
+            const uploadedUrl = await uploadFile(
+              buffer,
+              storageKey,
+              a.content_type || "application/octet-stream",
+            );
+            summaryStats.uploaded += 1;
+            return uploadedUrl;
+          } catch (attErr: any) {
+            summaryStats.failed += 1;
+            console.warn(
+              `⚠️ Failed to upload attachment "${a?.file_name}" on Zendesk #${zendeskTicketId}: ${attErr?.message || attErr}`,
+            );
+            return null;
+          }
+        }),
+      ),
+    );
+
+    return results.filter((u): u is string => Boolean(u));
+  }
+
+  /**
+   * Imports all paginated comments for a Zendesk ticket, folds the initial public comment
+   * into the ticket's description/attachments/original_email_message_id, syncs deduplicated CCs,
+   * and returns metadata needed to keep ticket fields accurate.
+   */
+  static async importComments(
+    zendeskTicket: any,
+    localTicketId: number,
+    userMap: Record<number, UserMapEntry>,
+    customerEmailMap: Record<string, number>,
+    customerDomainMap: Record<string, number>,
+    userEmailMap: Record<string, number>,
+    internalInboxSet: Set<string>,
+    requesterEmail: string | null,
+  ): Promise<{
+    commentsImported: number;
+    attachmentsUploaded: number;
+    attachmentsFailed: number;
+    firstAgentReplyAt: Date | null;
+    originalMessageId: string | null;
+    latestThreadMessageId: string | null;
+    initialDescriptionHtml: string | null;
+    initialPlainText: string | null;
+    initialAttachmentUrls: string[];
+    sortComment: string | null;
+  }> {
+    const zendeskTicketId = Number(zendeskTicket.id);
+    const attachmentStats = { uploaded: 0, failed: 0 };
+    const result = {
+      commentsImported: 0,
+      attachmentsUploaded: 0,
+      attachmentsFailed: 0,
+      firstAgentReplyAt: null as Date | null,
+      originalMessageId: null as string | null,
+      latestThreadMessageId: null as string | null,
+      initialDescriptionHtml: null as string | null,
+      initialPlainText: null as string | null,
+      initialAttachmentUrls: [] as string[],
+      sortComment: null as string | null,
+    };
+
+    const comments = await this.fetchAllZendeskComments(zendeskTicketId);
+    const collectedCcEmails: string[] = [];
+
+    // Check existing comments for idempotency
+    const existingComments = await prisma.ticket_comments.findMany({
+      where: { ticket_id: localTicketId },
+      select: {
+        email_message_id: true,
+        created_at: true,
+        is_internal: true,
+        comment_text: true,
+      },
+    });
+    const existingMsgIds = new Set(
+      existingComments
+        .map((ec) => ec.email_message_id)
+        .filter((m): m is string => Boolean(m)),
+    );
+    const existingSignatures = new Set(
+      existingComments.map(
+        (ec) =>
+          `${new Date(ec.created_at).getTime()}|${ec.is_internal ? 1 : 0}|${stripHtmlToPlain(ec.comment_text).slice(0, 120)}`,
+      ),
+    );
+
+    let lastPublicCommentText: string | null = null;
+    let lastAnyCommentText: string | null = null;
+
+    for (let idx = 0; idx < comments.length; idx++) {
+      const c = comments[idx];
+      const msgIdRaw = c?.metadata?.system?.message_id
+        ? String(c.metadata.system.message_id).trim()
+        : null;
+      const msgId = msgIdRaw ? truncate(msgIdRaw, 255) : null;
+
+      if (msgId) {
+        if (!result.originalMessageId) result.originalMessageId = msgId;
+        if (c.public !== false) result.latestThreadMessageId = msgId;
+      }
+
+      const recipients = c?.via?.source?.from?.original_recipients;
+      if (Array.isArray(recipients)) {
+        for (const r of recipients) {
+          if (r && typeof r === "string") collectedCcEmails.push(r);
+        }
+      }
+
+      const isPublic = c.public !== false;
+      const commentBodyHtml = c.html_body || c.body || "";
+      const commentPlain = c.plain_body || stripHtmlToPlain(commentBodyHtml);
+
+      // Fold the initial public Zendesk comment into ticket.description/attachments
+      // (matches how native inbound email tickets avoid duplicating the initial email as comment #1)
+      if (idx === 0 && isPublic) {
+        result.initialDescriptionHtml = commentBodyHtml || null;
+        result.initialPlainText = commentPlain || null;
+        if (Array.isArray(c.attachments) && c.attachments.length > 0) {
+          result.initialAttachmentUrls = await this.uploadCommentAttachments(
+            zendeskTicketId,
+            c.attachments,
+            attachmentStats,
+          );
+        }
+        continue;
+      }
+
+      if (isPublic && (commentPlain || commentBodyHtml)) {
+        lastPublicCommentText = commentPlain || commentBodyHtml;
+      }
+      if (commentPlain || commentBodyHtml) {
+        lastAnyCommentText = commentPlain || commentBodyHtml;
+      }
+
+      const commentCreatedAt = c.created_at ? new Date(c.created_at) : new Date();
+      const signature = `${commentCreatedAt.getTime()}|${isPublic ? 0 : 1}|${stripHtmlToPlain(commentBodyHtml).slice(0, 120)}`;
+      if (
+        (msgId && existingMsgIds.has(msgId)) ||
+        existingSignatures.has(signature)
+      ) {
+        continue;
+      }
+
+      const zendeskAuthor = await this.resolveZendeskUser(c.author_id, userMap);
+      const authorEmail = zendeskAuthor?.email?.toLowerCase() || null;
+
+      let userId: number | null = null;
+      let customerId: number | null = null;
+
+      if (authorEmail) {
+        userId = userEmailMap[authorEmail] || null;
+        if (!userId) {
+          customerId = customerEmailMap[authorEmail] || null;
+          if (!customerId && authorEmail.includes("@")) {
+            const domain = authorEmail.split("@")[1];
+            if (isCorporateDomain(domain)) {
+              customerId = customerDomainMap[domain] || null;
+            }
+          }
+        }
+      }
+
+      if (
+        isPublic &&
+        userId &&
+        authorEmail !== requesterEmail &&
+        (!result.firstAgentReplyAt || commentCreatedAt < result.firstAgentReplyAt)
+      ) {
+        result.firstAgentReplyAt = commentCreatedAt;
+      }
+
+      const attachmentUrls = await this.uploadCommentAttachments(
+        zendeskTicketId,
+        c.attachments || [],
+        attachmentStats,
+      );
+
+      // Classify comment_type so TicketDetail renders non-agent public replies as Customer (not "System")
+      const commentType = !isPublic
+        ? "internal"
+        : userId
+          ? "public"
+          : "Email";
+
+      await prisma.ticket_comments.create({
+        data: {
+          ticket_id: localTicketId,
+          comment_text: commentBodyHtml || "",
+          email_body_text: commentPlain || null,
+          comment_type: commentType,
+          is_internal: !isPublic,
+          email_message_id: msgId,
+          created_at: commentCreatedAt,
+          user_id: userId,
+          customer_id: customerId,
+          attachment_urls: attachmentUrls.length
+            ? JSON.stringify(attachmentUrls)
+            : null,
+        },
+      });
+
+      if (msgId) existingMsgIds.add(msgId);
+      existingSignatures.add(signature);
+      result.commentsImported += 1;
+    }
+
+    await this.syncTicketCCs({
+      localTicketId,
+      zendeskTicket,
+      extraEmails: collectedCcEmails,
+      requesterEmail,
+      userMap,
+      userEmailMap,
+      internalInboxSet,
+    }).catch((ccErr) => {
+      console.warn(
+        `⚠️ CC sync failed for Zendesk #${zendeskTicketId}: ${ccErr?.message || ccErr}`,
+      );
+    });
+
+    result.attachmentsUploaded = attachmentStats.uploaded;
+    result.attachmentsFailed = attachmentStats.failed;
+    result.sortComment = buildSortPreview(
+      lastPublicCommentText || lastAnyCommentText,
+    );
+
+    return result;
+  }
+
+  /**
+   * Sends ONE consolidated continuation email for an active imported Zendesk ticket
+   * so the customer can reply directly to keep the conversation going under #ZEN-<id>.
+   * Strictly idempotent and excludes all internal notes.
+   */
+  static async sendContinuationEmailForTicket(
+    ticketId: number,
+    options?: {
+      includeHistory?: "latest" | "full";
+      customMessage?: string | null;
+      internalInboxSet?: Set<string>;
+      agentEmailSet?: Set<string>;
+    },
+  ): Promise<{
+    sent: boolean;
+    reason?: string;
+    messageId?: string;
+  }> {
+    if (process.env.DISABLE_CUSTOMER_EMAILS === "true") {
+      return { sent: false, reason: "DISABLE_CUSTOMER_EMAILS is enabled" };
+    }
+
+    const ticket = await prisma.tickets.findUnique({
+      where: { id: ticketId },
+      include: {
+        customers: {
+          include: { companies: true },
+        },
+        agents_user: {
+          select: { id: true, first_name: true, last_name: true, email: true },
+        },
+        cc_of_ticket: {
+          include: {
+            user_of_ticket_cc: { select: { email: true } },
+          },
+        },
+        ticket_comments: {
+          where: {
+            is_internal: false,
+            comment_type: { not: "System" },
+          },
+          include: {
+            ticket_comment_users: {
+              select: { first_name: true, last_name: true, email: true },
+            },
+            ticket_comment_customers: {
+              select: { first_name: true, last_name: true, email: true },
+            },
+          },
+          orderBy: { created_at: "desc" },
+          take: options?.includeHistory === "full" ? 10 : 5,
+        },
+      },
+    });
+
+    if (!ticket) {
+      return { sent: false, reason: "Ticket not found" };
+    }
+
+    if (!ticket.zendesk_ticket_id) {
+      return { sent: false, reason: "Not a Zendesk-imported ticket" };
+    }
+
+    if (!ACTIVE_STATUS_SET.has(ticket.status)) {
+      return {
+        sent: false,
+        reason: `Skipped non-active status (${ticket.status})`,
+      };
+    }
+
+    if (await this.hasHandoffEmailBeenSent(ticket.id)) {
+      return { sent: false, reason: "Continuation email already sent" };
+    }
+
+    const internalInboxSet =
+      options?.internalInboxSet ||
+      (await this.getSupportEmailAddresses()).internalInboxSet;
+
+    let agentEmailSet = options?.agentEmailSet;
+    if (!agentEmailSet) {
+      const users = await prisma.users.findMany({ select: { email: true } });
+      agentEmailSet = new Set(
+        users.map((u) => u.email.trim().toLowerCase()).filter(Boolean),
+      );
+    }
+
+    const candidateEmails = normalizeUniqueEmails([
+      ticket.customer_email,
+      ticket.customers?.email,
+    ]);
+    const validRecipients = candidateEmails.filter((email) =>
+      this.isEligibleCustomerRecipient(email, internalInboxSet, agentEmailSet!),
+    );
+
+    if (validRecipients.length === 0) {
+      return { sent: false, reason: "No eligible customer email address" };
+    }
+
+    const recipientEmail = validRecipients[0];
+    if (!isEmailAllowed(recipientEmail)) {
+      return {
+        sent: false,
+        reason: `Recipient ${recipientEmail} blocked by ALLOWED_TICKET_EMAILS`,
+      };
+    }
+
+    const externalCcs = filterAllowedEmails(
+      (ticket.cc_of_ticket || [])
+        .map((cc) => cc.others_of_ticket_cc)
+        .filter((e): e is string => Boolean(e)),
+    ).filter(
+      (email) =>
+        email !== recipientEmail &&
+        this.isEligibleCustomerRecipient(email, internalInboxSet, agentEmailSet!),
+    );
+
+    const [{ transporter, fromEmail, fromName, replyTo }, companyFooter] =
+      await Promise.all([
+        getMailer(),
+        getCompanyFooter({
+          companyId: ticket.customers?.company_id || null,
+          requesterEmail: recipientEmail,
+        }),
+      ]);
+
+    const domain = fromEmail.includes("@")
+      ? fromEmail.split("@")[1]
+      : "dcctz.com";
+    const safeFromName = (fromName || "Doubleclick Consulting Limited").replace(
+      /[\r\n"]+/g,
+      "",
+    );
+
+    const includeHistory = options?.includeHistory || "latest";
+    const publicComments = ticket.ticket_comments || [];
+    const commentsToShow =
+      includeHistory === "full" ? publicComments : publicComments.slice(0, 1);
+
+    const requesterDisplay =
+      ticket.customer_name ||
+      (ticket.customers
+        ? `${ticket.customers.first_name || ""} ${ticket.customers.last_name || ""}`.trim()
+        : "") ||
+      recipientEmail;
+
+    const cleanSub = (ticket.subject || "Support Ticket")
+      .replace(/^(Re:|RE:)\s*/i, "")
+      .trim();
+    const subject = cleanSub.includes(`[#${ticket.ticket_number}]`)
+      ? `Re: ${cleanSub}`
+      : `Re: ${cleanSub} [#${ticket.ticket_number}]`;
+
+    const handoffMessageId = `${getHandoffMessageIdPrefix(ticket.id)}${Date.now()}@${domain}>`;
+
+    const referenceIds = Array.from(
+      new Set(
+        [
+          ticket.original_email_message_id,
+          ...[...publicComments]
+            .reverse()
+            .map((c) => c.email_message_id)
+            .filter((m): m is string => Boolean(m)),
+          ticket.email_thread_id,
+        ].filter(isRfcMessageId),
+      ),
+    );
+
+    const headers: Record<string, string> = {
+      "X-Ticket-ID": ticket.ticket_number,
+      "X-Ticket-DB-ID": String(ticket.id),
+      "X-Zendesk-Ticket-ID": String(ticket.zendesk_ticket_id),
+      "Thread-Topic": cleanSub,
+    };
+
+    if (referenceIds.length > 0) {
+      headers["In-Reply-To"] = referenceIds[referenceIds.length - 1];
+      headers["References"] = referenceIds.join(" ");
+    }
+
+    const defaultIntro = `We have migrated your open support request from Zendesk (#${ticket.zendesk_ticket_id}) to our updated support platform. Your new ticket reference is #${ticket.ticket_number}.`;
+    const introText = options?.customMessage?.trim() || defaultIntro;
+    const introHtml = formatEmailFragmentHtml(introText);
+
+    const threadCards: string[] = [];
+
+    for (const c of commentsToShow) {
+      const isAgent = Boolean(c.ticket_comment_users);
+      const authorName = c.ticket_comment_users
+        ? `${c.ticket_comment_users.first_name || ""} ${c.ticket_comment_users.last_name || ""}`.trim()
+        : c.ticket_comment_customers
+          ? `${c.ticket_comment_customers.first_name || ""} ${c.ticket_comment_customers.last_name || ""}`.trim()
+          : requesterDisplay;
+      const authorLabel = authorName || (isAgent ? "Support Team" : requesterDisplay);
+      const borderColor = isAgent ? "#2563eb" : "#16a34a";
+      const badge = isAgent
+        ? renderPillBadge({
+            label: "Support",
+            bg: "#eff6ff",
+            color: "#1d4ed8",
+            border: "#bfdbfe",
+          })
+        : renderPillBadge({
+            label: "Customer",
+            bg: "#f0fdf4",
+            color: "#15803d",
+            border: "#bbf7d0",
+          });
+      const dateStr = formatEmailDate(c.created_at);
+      const bodyHtml = formatEmailFragmentHtml(c.comment_text);
+      const attHtml = renderThreadAttachmentLinks(
+        parseAttachmentUrlList(c.attachment_urls),
+      );
+
+      if (!bodyHtml && !attHtml) continue;
+
+      threadCards.push(`
+        <tr>
+          <td>
+            <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid ${borderColor}; border-radius:8px; overflow:hidden;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                <tr>
+                  <td class="dcc-thread-card" style="padding:14px 18px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                      <tr>
+                        <td width="28" valign="middle" style="width:28px; vertical-align:middle;">
+                          ${renderAvatarCircle(getInitials(authorLabel), borderColor, 28)}
+                        </td>
+                        <td valign="middle" style="padding-left:10px; vertical-align:middle;">
+                          <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
+                            ${escapeEmailHtml(authorLabel)}${badge}
+                          </div>
+                          ${
+                            dateStr
+                              ? `<div style="font-size:11px; color:#64748b; line-height:1.3; margin-top:1px;">${escapeEmailHtml(dateStr)}</div>`
+                              : ""
+                          }
+                        </td>
+                      </tr>
+                    </table>
+                    ${
+                      bodyHtml
+                        ? `<div class="dcc-prose" style="padding-top:10px; font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">${bodyHtml}</div>`
+                        : ""
+                    }
+                    ${attHtml}
+                  </td>
+                </tr>
+              </table>
+            </div>
+          </td>
+        </tr>`);
+    }
+
+    const originalDescriptionHtml = formatEmailFragmentHtml(ticket.description);
+    if (originalDescriptionHtml) {
+      const origDate = formatEmailDate(ticket.created_at);
+      const origAttHtml = renderThreadAttachmentLinks(
+        parseAttachmentUrlList(ticket.attachment_urls),
+      );
+      threadCards.push(`
+        <tr>
+          <td>
+            <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid #64748b; border-radius:8px; overflow:hidden;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                <tr>
+                  <td class="dcc-thread-card" style="padding:14px 18px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                      <tr>
+                        <td width="28" valign="middle" style="width:28px; vertical-align:middle;">
+                          ${renderAvatarCircle(getInitials(requesterDisplay), "#475569", 28)}
+                        </td>
+                        <td valign="middle" style="padding-left:10px; vertical-align:middle;">
+                          <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
+                            ${escapeEmailHtml(requesterDisplay)}${renderPillBadge({
+                              label: "Original Request",
+                              bg: "#f1f5f9",
+                              color: "#475569",
+                              border: "#cbd5e1",
+                            })}
+                          </div>
+                          ${
+                            origDate
+                              ? `<div style="font-size:11px; color:#64748b; line-height:1.3; margin-top:1px;">${escapeEmailHtml(origDate)}</div>`
+                              : ""
+                          }
+                        </td>
+                      </tr>
+                    </table>
+                    <div class="dcc-prose" style="padding-top:10px; font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
+                      ${originalDescriptionHtml}
+                    </div>
+                    ${origAttHtml}
+                  </td>
+                </tr>
+              </table>
+            </div>
+          </td>
+        </tr>`);
+    }
+
+    const threadSeparatorRow = `
+      <tr>
+        <td height="10" style="height:10px; line-height:10px; font-size:0;">&nbsp;</td>
+      </tr>`;
+
+    const belowCardTitle =
+      commentsToShow.length > 0
+        ? includeHistory === "full"
+          ? "Conversation History"
+          : "Latest Update & Original Request"
+        : "Original Request";
+
+    const belowCardHtml =
+      threadCards.length > 0
+        ? `
+          <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.7px; color:#64748b; padding:0 2px 10px 2px;">
+            ${belowCardTitle}
+          </div>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+            ${threadCards.join(threadSeparatorRow)}
+          </table>`
+        : "";
+
+    const companyFooterHtml = formatCompanyFooterHtml(companyFooter);
+    const bodySectionsHtml = `
+      <tr>
+        <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
+          <p style="margin:0 0 10px 0;">Hi ${escapeEmailHtml(requesterDisplay)},</p>
+          <div class="dcc-prose" style="margin:0 0 12px 0;">${introHtml}</div>
+          <div style="margin:12px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; font-size:13px; color:#334155;">
+            <div><strong>New Reference:</strong> #${escapeEmailHtml(ticket.ticket_number)}</div>
+            <div><strong>Previous Zendesk ID:</strong> #${escapeEmailHtml(ticket.zendesk_ticket_id)}</div>
+            <div><strong>Current Status:</strong> ${escapeEmailHtml(ticket.status)}</div>
+          </div>
+          <p style="margin:0; color:#475569;">Please <strong style="color:#1e293b;">reply directly to this email</strong> (keeping <strong>[#${escapeEmailHtml(ticket.ticket_number)}]</strong> in the subject line) to continue this conversation or send attachments.</p>
+          ${companyFooterHtml}
+        </td>
+      </tr>`;
+
+    const html = renderEmailDocument({
+      title: `Ticket #${ticket.ticket_number} - ${cleanSub}`,
+      emailType: "zendesk-continuation",
+      accentColor: "#2563eb",
+      ticketNumber: ticket.ticket_number,
+      subject: cleanSub,
+      headerBadge: getStatusBadgeStyle(ticket.status),
+      bodySectionsHtml,
+      cardFooterHtml: `Please keep the reference <strong style="color:#334155;">[#${escapeEmailHtml(ticket.ticket_number)}]</strong> in the subject line so your reply threads directly onto this ticket.`,
+      belowCardHtml,
+    });
+
+    await transporter.sendMail({
+      from: `"${safeFromName}" <${fromEmail}>`,
+      replyTo: replyTo || fromEmail,
+      to: recipientEmail,
+      ...(externalCcs.length > 0 ? { cc: externalCcs } : {}),
+      subject,
+      html,
+      messageId: handoffMessageId,
+      headers,
+    });
+
+    // Save internal System audit row holding handoffMessageId so future replies match
+    // AND re-runs are strictly idempotent (cannot double-email the same ticket).
+    await prisma.$transaction([
+      prisma.ticket_comments.create({
+        data: {
+          ticket_id: ticket.id,
+          user_id: null,
+          comment_text: `Zendesk continuation email sent to ${recipientEmail} for ticket #${ticket.ticket_number} (Zendesk #${ticket.zendesk_ticket_id}).`,
+          comment_type: "System",
+          is_internal: true,
+          email_message_id: handoffMessageId,
+        },
+      }),
+      ...(ticket.email_thread_id
+        ? []
+        : [
+            prisma.tickets.update({
+              where: { id: ticket.id },
+              data: {
+                email_thread_id: handoffMessageId,
+                updated_at: ticket.updated_at || new Date(),
+              },
+            }),
+          ]),
+    ]);
+
+    console.log(
+      `📧 Sent Zendesk continuation email for #${ticket.ticket_number} -> ${recipientEmail}`,
+    );
+    return { sent: true, messageId: handoffMessageId };
+  }
+
+  /**
+   * Returns counts of Zendesk-imported tickets eligible for continuation emails
+   * and legacy tickets missing the ZEN- prefix, so admins can preview before sending.
+   */
+  static async getContinuationEmailSummary(): Promise<ZendeskContinuationSummary> {
+    const [{ fromEmail, internalInboxSet }, users, allZendeskTickets, sentRows] =
+      await Promise.all([
+        this.getSupportEmailAddresses(),
+        prisma.users.findMany({ select: { email: true } }),
+        prisma.tickets.findMany({
+          where: { zendesk_ticket_id: { not: null } },
+          select: {
+            id: true,
+            ticket_number: true,
+            zendesk_ticket_id: true,
+            subject: true,
+            status: true,
+            customer_email: true,
+            customers: { select: { email: true } },
+          },
+        }),
+        prisma.ticket_comments.findMany({
+          where: {
+            email_message_id: { contains: "-zendesk-handoff-" },
+          },
+          select: { ticket_id: true },
+        }),
+      ]);
+
+    const agentEmailSet = new Set(
+      users.map((u) => u.email.trim().toLowerCase()).filter(Boolean),
+    );
+    const notifiedTicketIds = new Set(sentRows.map((r) => r.ticket_id));
+    const allowedSet = getAllowedEmailSet();
+
+    let legacyNumberCount = 0;
+    let activeZendeskTickets = 0;
+    let alreadyNotifiedCount = 0;
+    let eligibleCount = 0;
+    let skippedNoOrInvalidEmailCount = 0;
+    let skippedBlockedByWhitelistCount = 0;
+    const sampleEligible: ZendeskContinuationSummary["sampleEligible"] = [];
+
+    for (const t of allZendeskTickets) {
+      if (!t.zendesk_ticket_id) continue;
+      if (t.ticket_number !== generateZendeskTicketNumber(t.zendesk_ticket_id)) {
+        legacyNumberCount += 1;
+      }
+
+      if (!ACTIVE_STATUS_SET.has(t.status)) continue;
+      activeZendeskTickets += 1;
+
+      if (notifiedTicketIds.has(t.id)) {
+        alreadyNotifiedCount += 1;
+        continue;
+      }
+
+      const candidateEmails = normalizeUniqueEmails([
+        t.customer_email,
+        t.customers?.email,
+      ]);
+      const validRecipients = candidateEmails.filter((email) =>
+        this.isEligibleCustomerRecipient(email, internalInboxSet, agentEmailSet),
+      );
+
+      if (validRecipients.length === 0) {
+        skippedNoOrInvalidEmailCount += 1;
+        continue;
+      }
+
+      const recipientEmail = validRecipients[0];
+      if (!isEmailAllowed(recipientEmail)) {
+        skippedBlockedByWhitelistCount += 1;
+        continue;
+      }
+
+      eligibleCount += 1;
+      if (sampleEligible.length < 5) {
+        sampleEligible.push({
+          id: t.id,
+          ticket_number: t.ticket_number,
+          zendesk_ticket_id: t.zendesk_ticket_id,
+          subject: t.subject,
+          customer_email: recipientEmail,
+          status: t.status,
+        });
+      }
+    }
+
+    return {
+      totalZendeskTickets: allZendeskTickets.length,
+      legacyNumberCount,
+      activeZendeskTickets,
+      alreadyNotifiedCount,
+      eligibleCount,
+      skippedNoOrInvalidEmailCount,
+      skippedBlockedByWhitelistCount,
+      customerEmailsDisabled: process.env.DISABLE_CUSTOMER_EMAILS === "true",
+      whitelistActive: allowedSet !== null,
+      whitelistCount: allowedSet ? allowedSet.size : 0,
+      supportEmail: fromEmail,
+      sampleEligible,
+    };
+  }
+
+  /**
+   * Sends continuation emails in the background for eligible active imported Zendesk tickets
+   * that have not yet received a handoff email.
+   */
+  static async sendPendingContinuationEmails(
+    options?: ZendeskContinuationEmailOptions,
+  ): Promise<ZendeskEmailJobSummary & { alreadyRunning?: boolean }> {
+    if (this.isSendingEmails) {
+      return { alreadyRunning: true, ...this.lastEmailJob };
+    }
+
+    const includeHistory: "latest" | "full" =
+      options?.includeHistory === "full" ? "full" : "latest";
+
+    this.isSendingEmails = true;
+    this.lastEmailJob = {
+      status: "running",
+      startedAt: new Date().toISOString(),
+      totalEligible: 0,
+      sent: 0,
+      skipped: 0,
+      failed: 0,
+      includeHistory,
+    };
+
+    try {
+      const [{ internalInboxSet }, users, sentRows] = await Promise.all([
+        this.getSupportEmailAddresses(),
+        prisma.users.findMany({ select: { email: true } }),
+        prisma.ticket_comments.findMany({
+          where: { email_message_id: { contains: "-zendesk-handoff-" } },
+          select: { ticket_id: true },
+        }),
+      ]);
+      const agentEmailSet = new Set(
+        users.map((u) => u.email.trim().toLowerCase()).filter(Boolean),
+      );
+      const notifiedIds = new Set(sentRows.map((r) => r.ticket_id));
+
+      const whereClause: any = {
+        zendesk_ticket_id: { not: null },
+        status: { in: ACTIVE_TICKET_STATUSES },
+      };
+      if (Array.isArray(options?.ticketIds) && options.ticketIds.length > 0) {
+        whereClause.id = { in: options.ticketIds.map(Number).filter(Boolean) };
+      }
+
+      const candidates = await prisma.tickets.findMany({
+        where: whereClause,
+        select: { id: true },
+        orderBy: { created_at: "desc" },
+      });
+
+      const pending = candidates.filter((t) => !notifiedIds.has(t.id));
+      this.lastEmailJob.totalEligible = pending.length;
+      await this.persistEmailJob(this.lastEmailJob);
+
+      for (let i = 0; i < pending.length; i++) {
+        try {
+          const outcome = await this.sendContinuationEmailForTicket(
+            pending[i].id,
+            {
+              includeHistory,
+              customMessage: options?.customMessage,
+              internalInboxSet,
+              agentEmailSet,
+            },
+          );
+          if (outcome.sent) {
+            this.lastEmailJob.sent += 1;
+            await sleep(400); // Gentle SMTP throttle
+          } else {
+            this.lastEmailJob.skipped += 1;
+          }
+        } catch (err: any) {
+          this.lastEmailJob.failed += 1;
+          console.error(
+            `❌ Failed sending continuation email for ticket ID ${pending[i].id}:`,
+            err?.message || err,
+          );
+        }
+
+        if ((i + 1) % 10 === 0) {
+          await this.persistEmailJob(this.lastEmailJob);
+        }
+      }
+
+      this.lastEmailJob.status = "completed";
+      this.lastEmailJob.finishedAt = new Date().toISOString();
+      await this.persistEmailJob(this.lastEmailJob);
+      return { ...this.lastEmailJob };
+    } catch (err: any) {
+      this.lastEmailJob.status = "failed";
+      this.lastEmailJob.finishedAt = new Date().toISOString();
+      this.lastEmailJob.error = err?.message || "Failed to send continuation emails";
+      await this.persistEmailJob(this.lastEmailJob);
+      throw err;
+    } finally {
+      this.isSendingEmails = false;
+    }
+  }
+
+  /**
+   * Backfills existing imported Zendesk tickets so their ticket_number becomes ZEN-<zendesk_ticket_id>.
+   * Safely skips and reports any conflict where another row already holds that ticket_number.
+   */
+  static async backfillZendeskTicketNumbers(): Promise<ZendeskBackfillResult> {
+    const zendeskTickets = await prisma.tickets.findMany({
+      where: { zendesk_ticket_id: { not: null } },
+      select: {
+        id: true,
+        ticket_number: true,
+        zendesk_ticket_id: true,
+        updated_at: true,
+      },
+    });
+
+    const result: ZendeskBackfillResult = {
+      totalZendeskTickets: zendeskTickets.length,
+      alreadyPrefixed: 0,
+      updated: 0,
+      conflicts: [],
+    };
+
+    const targetNumbers = Array.from(
+      new Set(
+        zendeskTickets
+          .filter((t) => t.zendesk_ticket_id)
+          .map((t) => generateZendeskTicketNumber(t.zendesk_ticket_id!)),
+      ),
+    );
+    const existingOwners = targetNumbers.length
+      ? await prisma.tickets.findMany({
+          where: { ticket_number: { in: targetNumbers } },
+          select: { id: true, ticket_number: true },
+        })
+      : [];
+    const ownerByNumber = new Map<string, number>();
+    for (const row of existingOwners) {
+      ownerByNumber.set(row.ticket_number.toUpperCase(), row.id);
+    }
+
+    for (const t of zendeskTickets) {
+      if (!t.zendesk_ticket_id) continue;
+      const targetNumber = generateZendeskTicketNumber(t.zendesk_ticket_id);
+      if (t.ticket_number === targetNumber) {
+        result.alreadyPrefixed += 1;
+        continue;
+      }
+
+      const ownerId = ownerByNumber.get(targetNumber.toUpperCase());
+      if (ownerId && ownerId !== t.id) {
+        result.conflicts.push({
+          ticketId: t.id,
+          zendeskTicketId: t.zendesk_ticket_id,
+          currentNumber: t.ticket_number,
+          targetNumber,
+          reason: `Ticket ID ${ownerId} already uses ${targetNumber}`,
+        });
+        continue;
+      }
+
+      await prisma.tickets.update({
+        where: { id: t.id },
+        data: {
+          ticket_number: targetNumber,
+          updated_at: t.updated_at || new Date(),
+        },
+      });
+      ownerByNumber.delete(t.ticket_number.toUpperCase());
+      ownerByNumber.set(targetNumber.toUpperCase(), t.id);
+      result.updated += 1;
+    }
+
+    return result;
+  }
+
+  /**
+   * Initial / Catch-up Import via Zendesk Search Export API.
+   * Assigns ZEN-<zendesk_ticket_id> as ticket_number, prevents duplicates & alert storms,
+   * and optionally sends one consolidated continuation email per active ticket.
+   */
+  static async importTickets(options?: ZendeskImportOptions) {
     if (this.isImporting) {
       return {
         alreadyRunning: true,
@@ -283,70 +1902,107 @@ export class ZendeskTicketImportService {
       }
     }
 
+    const syncExistingNumbers = options?.syncExistingNumbers !== false;
+    const sendCustomerEmail = options?.sendCustomerEmail === true;
+    const emailIncludeHistory: "latest" | "full" =
+      options?.emailIncludeHistory === "full" ? "full" : "latest";
+
     this.isImporting = true;
     this.lastImportSummary = {
       status: "running",
       startedAt: new Date().toISOString(),
       imported: 0,
+      updatedExisting: 0,
       skipped: 0,
       failed: 0,
       totalScanned: 0,
+      totalExpected: null,
+      commentsImported: 0,
+      attachmentsUploaded: 0,
+      attachmentsFailed: 0,
+      emailsSent: 0,
+      emailsSkipped: 0,
+      emailsFailed: 0,
       createdFrom: createdFromDate ? createdFromDate.toISOString() : null,
       excludedStatuses,
+      syncExistingNumbers,
+      sendCustomerEmail,
+      emailIncludeHistory,
     };
 
     try {
+      await this.persistImportSummary(this.lastImportSummary);
       console.log(
-        `Starting Zendesk Initial Ticket Import (createdFrom=${this.lastImportSummary.createdFrom || "ALL"}, excluded=${excludedStatuses.join(",") || "NONE"})...`,
+        `Starting Zendesk Ticket Import (createdFrom=${this.lastImportSummary.createdFrom || "ALL"}, excluded=${excludedStatuses.join(",") || "NONE"}, syncExistingNumbers=${syncExistingNumbers}, sendCustomerEmail=${sendCustomerEmail})...`,
       );
 
-      const queryParts: string[] = excludedStatuses.map((s) => `-status:${s}`);
+      const queryParts: string[] = [
+        "-status:deleted",
+        ...excludedStatuses.map((s) => `-status:${s}`),
+      ];
       if (createdFromDate) {
-        queryParts.push(`created>=${createdFromDate.toISOString()}`);
+        const zendeskIso = createdFromDate
+          .toISOString()
+          .replace(/\.\d{3}Z$/, "Z");
+        queryParts.push(`created>=${zendeskIso}`);
       }
-      const query = queryParts.join(" ").trim() || "type:ticket";
-      let url: string | null =
-        `${ZENDESK_DOMAIN}/api/v2/search/export.json?filter[type]=ticket&page[size]=100&query=${encodeURIComponent(query)}`;
+      const query = queryParts.join(" ").trim();
 
-      const slaPriorities = await prisma.sla_configurations.findMany({
-        where: { is_active: true },
-      });
+      // Fetch expected total count up front for an accurate progress bar
+      try {
+        const countRes = await safeAxios(
+          `${ZENDESK_DOMAIN}/api/v2/search/count.json?query=${encodeURIComponent(`type:ticket ${query}`)}`,
+        );
+        const countVal = Number(countRes.data?.count);
+        if (Number.isFinite(countVal) && countVal >= 0) {
+          this.lastImportSummary.totalExpected = countVal;
+          await this.persistImportSummary(this.lastImportSummary);
+        }
+      } catch (countErr: any) {
+        console.warn(
+          "⚠️ Could not fetch Zendesk expected ticket count:",
+          countErr?.message || countErr,
+        );
+      }
 
-      const slaPriorityMap: Record<string, number> = {};
+      const [slaPriorities, users, customers, categories, supportInfo] =
+        await Promise.all([
+          prisma.sla_configurations.findMany({ where: { is_active: true } }),
+          prisma.users.findMany(),
+          prisma.customers.findMany(),
+          prisma.categories.findMany({ where: { is_active: true } }),
+          this.getSupportEmailAddresses(),
+        ]);
+
+      const slaPriorityMap: Record<string, any> = {};
       slaPriorities.forEach((p) => {
-        slaPriorityMap[p.priority] = p.id;
+        slaPriorityMap[p.priority] = p;
       });
-      const fallbackSlaId =
-        slaPriorityMap["Medium"] ??
-        slaPriorityMap["Low"] ??
-        slaPriorities[0]?.id;
+      const fallbackSlaConfig =
+        slaPriorityMap["Medium"] ?? slaPriorityMap["Low"] ?? slaPriorities[0];
 
-      if (!fallbackSlaId) {
+      if (!fallbackSlaConfig) {
         throw new Error(
           "No active SLA configuration found to assign imported tickets.",
         );
       }
 
-      /* -------- LOAD USERS, CUSTOMERS & CATEGORIES ONCE -------- */
-
-      const [users, customers, categories] = await Promise.all([
-        prisma.users.findMany(),
-        prisma.customers.findMany(),
-        prisma.categories.findMany({ where: { is_active: true } }),
-      ]);
-
       const userEmailMap: Record<string, number> = {};
+      const agentEmailSet = new Set<string>();
       users.forEach((u) => {
-        userEmailMap[u.email.toLowerCase()] = u.id;
+        const lower = u.email.trim().toLowerCase();
+        userEmailMap[lower] = u.id;
+        agentEmailSet.add(lower);
       });
 
       const customerEmailMap: Record<string, number> = {};
       const customerDomainMap: Record<string, number> = {};
       customers.forEach((c) => {
-        const emailLower = c.email?.toLowerCase();
-        if (emailLower) customerEmailMap[emailLower] = c.id;
-        const domain = emailLower?.split("@")[1];
-        if (domain && !customerDomainMap[domain]) {
+        const emailLower = c.email?.trim().toLowerCase();
+        if (!emailLower) return;
+        customerEmailMap[emailLower] = c.id;
+        const domain = emailLower.split("@")[1];
+        if (isCorporateDomain(domain) && !customerDomainMap[domain]) {
           customerDomainMap[domain] = c.id;
         }
       });
@@ -358,24 +2014,34 @@ export class ZendeskTicketImportService {
         }
       });
 
-      const userMap: Record<number, { email?: string; name?: string }> = {};
-      const excludedSet = new Set(excludedStatuses);
+      const userMap: Record<number, UserMapEntry> = {};
+      const excludedSet = new Set([...excludedStatuses, "deleted"]);
+      const seenUrls = new Set<string>();
+      let url: string | null =
+        `${ZENDESK_DOMAIN}/api/v2/search/export.json?filter[type]=ticket&page[size]=100&query=${encodeURIComponent(query)}`;
 
-      while (url) {
+      while (url && !seenUrls.has(url)) {
+        seenUrls.add(url);
         const response = await safeAxios(url);
         const tickets = response.data?.results || response.data?.tickets || [];
 
         (response.data?.users || []).forEach((u: any) => {
           userMap[u.id] = {
-            email: u.email?.toLowerCase(),
-            name: u.name,
+            email: u.email ? String(u.email).trim().toLowerCase() : undefined,
+            name: u.name ? String(u.name).trim() : undefined,
           };
         });
 
         for (const t of tickets) {
           this.lastImportSummary.totalScanned += 1;
 
-          const statusLower = (t.status || "").toLowerCase();
+          const zendeskTicketId = Number(t?.id);
+          if (!Number.isSafeInteger(zendeskTicketId) || zendeskTicketId <= 0) {
+            this.lastImportSummary.failed += 1;
+            continue;
+          }
+
+          const statusLower = String(t.status || "").trim().toLowerCase();
           if (excludedSet.has(statusLower)) {
             this.lastImportSummary.skipped += 1;
             continue;
@@ -387,54 +2053,125 @@ export class ZendeskTicketImportService {
             continue;
           }
 
+          const zenTicketNumber = truncate(
+            generateZendeskTicketNumber(zendeskTicketId),
+            50,
+          );
+
           try {
             const exists = await prisma.tickets.findFirst({
-              where: { zendesk_ticket_id: Number(t.id) },
-              select: { id: true },
+              where: {
+                OR: [
+                  { zendesk_ticket_id: zendeskTicketId },
+                  { ticket_number: zenTicketNumber },
+                ],
+              },
+              select: {
+                id: true,
+                ticket_number: true,
+                zendesk_ticket_id: true,
+                status: true,
+                updated_at: true,
+              },
             });
 
             if (exists) {
-              this.lastImportSummary.skipped += 1;
+              let didUpdate = false;
+              if (
+                syncExistingNumbers &&
+                (exists.ticket_number !== zenTicketNumber ||
+                  exists.zendesk_ticket_id !== zendeskTicketId)
+              ) {
+                const owner = await prisma.tickets.findFirst({
+                  where: {
+                    ticket_number: zenTicketNumber,
+                    id: { not: exists.id },
+                  },
+                  select: { id: true },
+                });
+                if (!owner) {
+                  await prisma.tickets.update({
+                    where: { id: exists.id },
+                    data: {
+                      ticket_number: zenTicketNumber,
+                      zendesk_ticket_id: zendeskTicketId,
+                      updated_at: exists.updated_at || new Date(),
+                    },
+                  });
+                  didUpdate = true;
+                  this.lastImportSummary.updatedExisting += 1;
+                }
+              }
+              if (!didUpdate) {
+                this.lastImportSummary.skipped += 1;
+              }
+
+              if (sendCustomerEmail && ACTIVE_STATUS_SET.has(exists.status)) {
+                try {
+                  const emailOutcome =
+                    await this.sendContinuationEmailForTicket(exists.id, {
+                      includeHistory: emailIncludeHistory,
+                      customMessage: options?.customEmailMessage,
+                      internalInboxSet: supportInfo.internalInboxSet,
+                      agentEmailSet,
+                    });
+                  if (emailOutcome.sent) {
+                    this.lastImportSummary.emailsSent += 1;
+                    await sleep(400);
+                  } else {
+                    this.lastImportSummary.emailsSkipped += 1;
+                  }
+                } catch (mailErr: any) {
+                  this.lastImportSummary.emailsFailed += 1;
+                  console.error(
+                    `❌ Failed continuation email for existing ticket ${zenTicketNumber}:`,
+                    mailErr?.message || mailErr,
+                  );
+                }
+              }
+
               continue;
             }
 
-            let email = t?.via?.source?.from?.address?.toLowerCase();
-            let name = t?.via?.source?.from?.name;
+            let email = t?.via?.source?.from?.address
+              ? String(t.via.source.from.address).trim().toLowerCase()
+              : undefined;
+            let name = t?.via?.source?.from?.name
+              ? String(t.via.source.from.name).trim()
+              : undefined;
 
-            if (!email && t.requester_id) {
+            if ((!email || !name) && t.requester_id) {
               const reqUser = await this.resolveZendeskUser(
                 t.requester_id,
                 userMap,
               );
-              email = reqUser?.email;
+              email = email || reqUser?.email;
               name = name || reqUser?.name;
             }
 
-            /* -------- CUSTOMER EMAIL / DOMAIN MATCH -------- */
-
+            // Customer match: exact email first, then corporate domain only (never free webmail)
             let customerId: number | null = null;
             if (email) {
               customerId = customerEmailMap[email] || null;
               if (!customerId && email.includes("@")) {
                 const domain = email.split("@")[1];
-                customerId = customerDomainMap[domain] || null;
+                if (isCorporateDomain(domain)) {
+                  customerId = customerDomainMap[domain] || null;
+                }
               }
             }
 
-            /* -------- ASSIGNEE MATCH -------- */
-
+            // Assignee match by email
             let assigneeId: number | null = null;
             const zendeskAssignee = await this.resolveZendeskUser(
               t.assignee_id,
               userMap,
             );
-
             if (zendeskAssignee?.email) {
               assigneeId = userEmailMap[zendeskAssignee.email] || null;
             }
 
-            /* -------- CATEGORY MATCH -------- */
-
+            // Category match by Zendesk type or tag
             let categoryId: number | null = null;
             if (t.type) {
               categoryId =
@@ -451,14 +2188,14 @@ export class ZendeskTicketImportService {
               }
             }
 
-            const slaPriorityName = zendeskToSLAPriority[t.priority] || "Low";
-            const slaPriorityId =
-              slaPriorityMap[slaPriorityName] ?? fallbackSlaId;
+            const priorityKey = String(t.priority || "").trim().toLowerCase();
+            const slaPriorityName =
+              ZENDESK_TO_SLA_PRIORITY[priorityKey] || "Medium";
+            const slaConfig =
+              slaPriorityMap[slaPriorityName] ?? fallbackSlaConfig;
 
             const formattedStatus = mapZendeskStatus(t.status);
-            const updatedAt = t.updated_at
-              ? new Date(t.updated_at)
-              : createdAt;
+            const updatedAt = t.updated_at ? new Date(t.updated_at) : createdAt;
             const resolvedAt =
               formattedStatus === "Resolved"
                 ? t.solved_at
@@ -466,26 +2203,27 @@ export class ZendeskTicketImportService {
                   : updatedAt
                 : null;
             const closedAt = formattedStatus === "Closed" ? updatedAt : null;
-            const plainDescription = String(t.description || "")
-              .replace(/<[^>]+>/g, " ")
-              .replace(/\s+/g, " ")
-              .trim();
+
+            const rawDescription = String(t.description || "");
+            const plainDescription = stripHtmlToPlain(rawDescription);
             const sortDescription = plainDescription
-              ? plainDescription.slice(0, 200)
+              ? truncate(plainDescription, 200)
               : null;
 
             const ticket = await prisma.tickets.create({
               data: {
-                ticket_number: `ZD-${t.id}-${Date.now()}`,
-                subject: t.subject || "No Subject",
-                zendesk_ticket_id: Number(t.id),
-                description: t.description || "",
-                email_body_text: t.description || "",
+                ticket_number: zenTicketNumber,
+                subject: truncate(t.subject || "No Subject", 500),
+                zendesk_ticket_id: zendeskTicketId,
+                description: rawDescription,
+                email_body_text: rawDescription,
                 sort_description: sortDescription,
-                priority: slaPriorityId,
+                priority: slaConfig.id,
                 status: formattedStatus,
-                source: t.via?.channel || "Email",
-                tags: Array.isArray(t.tags) ? t.tags.join(",") : null,
+                source: formatChannelSource(t.via?.channel),
+                tags: Array.isArray(t.tags)
+                  ? truncate(t.tags.join(","), 500)
+                  : null,
                 category_id: categoryId,
                 customer_id: customerId,
                 assigned_agent_id: assigneeId,
@@ -493,53 +2231,147 @@ export class ZendeskTicketImportService {
                 updated_at: updatedAt,
                 resolved_at: resolvedAt,
                 closed_at: closedAt,
-                customer_email: email || null,
-                customer_name: name || null,
+                customer_email: email ? truncate(email, 255) : null,
+                customer_name: name ? truncate(name, 255) : null,
               },
             });
 
-            const finalTicketNumber = generateTicketNumber(ticket.id);
+            this.lastImportSummary.imported += 1;
+            console.log(`Ticket Imported: ${zenTicketNumber}`);
 
-            if (formattedStatus !== "Resolved" && formattedStatus !== "Closed") {
-              await generateSLAHistory(
+            let commentMeta: Awaited<
+              ReturnType<typeof ZendeskTicketImportService.importComments>
+            > | null = null;
+            try {
+              commentMeta = await this.importComments(
+                t,
                 ticket.id,
-                slaPriorityId,
-                createdAt,
-              ).catch((slaErr) =>
-                console.error("SLA history generation error:", slaErr),
+                userMap,
+                customerEmailMap,
+                customerDomainMap,
+                userEmailMap,
+                supportInfo.internalInboxSet,
+                email || null,
+              );
+              this.lastImportSummary.commentsImported +=
+                commentMeta.commentsImported;
+              this.lastImportSummary.attachmentsUploaded +=
+                commentMeta.attachmentsUploaded;
+              this.lastImportSummary.attachmentsFailed +=
+                commentMeta.attachmentsFailed;
+            } catch (commentErr: any) {
+              console.error(
+                `❌ Comment import failed for ${zenTicketNumber}:`,
+                commentErr?.message || commentErr,
               );
             }
 
-            this.lastImportSummary.imported += 1;
-            console.log("Ticket Imported:", finalTicketNumber);
-
-            const firstAgentReplyAt = await limit(() =>
-              this.importComments(
-                t.id,
-                ticket.id,
-                userMap,
-                customerDomainMap,
-                userEmailMap,
-              ),
-            );
+            const ticketPatch: Record<string, any> = {
+              created_at: createdAt,
+              updated_at: updatedAt,
+            };
+            if (commentMeta) {
+              if (commentMeta.initialDescriptionHtml) {
+                ticketPatch.description = commentMeta.initialDescriptionHtml;
+                ticketPatch.sort_description =
+                  buildSortPreview(
+                    commentMeta.initialPlainText ||
+                      commentMeta.initialDescriptionHtml,
+                    30,
+                    200,
+                  ) || sortDescription;
+              }
+              if (commentMeta.initialPlainText) {
+                ticketPatch.email_body_text = commentMeta.initialPlainText;
+              }
+              if (commentMeta.initialAttachmentUrls.length > 0) {
+                ticketPatch.attachment_urls = JSON.stringify(
+                  commentMeta.initialAttachmentUrls,
+                );
+              }
+              if (commentMeta.firstAgentReplyAt) {
+                ticketPatch.first_response_at = commentMeta.firstAgentReplyAt;
+              }
+              if (commentMeta.originalMessageId) {
+                ticketPatch.original_email_message_id = truncate(
+                  commentMeta.originalMessageId,
+                  255,
+                );
+              }
+              if (
+                commentMeta.latestThreadMessageId ||
+                commentMeta.originalMessageId
+              ) {
+                ticketPatch.email_thread_id = truncate(
+                  commentMeta.latestThreadMessageId ||
+                    commentMeta.originalMessageId,
+                  255,
+                );
+              }
+              if (commentMeta.sortComment) {
+                ticketPatch.sort_comment = commentMeta.sortComment;
+              }
+            }
 
             await prisma.tickets.update({
               where: { id: ticket.id },
-              data: {
-                ticket_number: finalTicketNumber,
-                created_at: createdAt,
-                updated_at: updatedAt,
-                ...(firstAgentReplyAt
-                  ? { first_response_at: firstAgentReplyAt }
-                  : {}),
-              },
+              data: ticketPatch,
             });
+
+            await this.createImportedTicketSLAHistory({
+              ticketId: ticket.id,
+              slaConfig,
+              createdAt,
+              updatedAt,
+              status: formattedStatus,
+              firstAgentReplyAt: commentMeta?.firstAgentReplyAt || null,
+            }).catch((slaErr) => {
+              console.error(
+                `SLA history generation error for ${zenTicketNumber}:`,
+                slaErr,
+              );
+            });
+
+            if (sendCustomerEmail && ACTIVE_STATUS_SET.has(formattedStatus)) {
+              try {
+                const emailOutcome =
+                  await this.sendContinuationEmailForTicket(ticket.id, {
+                    includeHistory: emailIncludeHistory,
+                    customMessage: options?.customEmailMessage,
+                    internalInboxSet: supportInfo.internalInboxSet,
+                    agentEmailSet,
+                  });
+                if (emailOutcome.sent) {
+                  this.lastImportSummary.emailsSent += 1;
+                  await sleep(400);
+                } else {
+                  this.lastImportSummary.emailsSkipped += 1;
+                }
+              } catch (mailErr: any) {
+                this.lastImportSummary.emailsFailed += 1;
+                console.error(
+                  `❌ Failed continuation email for ${zenTicketNumber}:`,
+                  mailErr?.message || mailErr,
+                );
+              }
+            }
           } catch (ticketErr: any) {
-            this.lastImportSummary.failed += 1;
-            console.error(
-              `❌ Failed to import Zendesk ticket ${t?.id}:`,
-              ticketErr?.message || ticketErr,
-            );
+            if (ticketErr?.code === "P2002") {
+              this.lastImportSummary.skipped += 1;
+              console.warn(
+                `⏭️ Skipped duplicate ticket ${zenTicketNumber} (unique constraint)`,
+              );
+            } else {
+              this.lastImportSummary.failed += 1;
+              console.error(
+                `❌ Failed to import Zendesk ticket ${zenTicketNumber}:`,
+                ticketErr?.message || ticketErr,
+              );
+            }
+          }
+
+          if (this.lastImportSummary.totalScanned % 10 === 0) {
+            await this.persistImportSummary(this.lastImportSummary);
           }
         }
 
@@ -552,7 +2384,7 @@ export class ZendeskTicketImportService {
       this.lastImportSummary.finishedAt = new Date().toISOString();
       await this.persistImportSummary(this.lastImportSummary);
       console.log(
-        `Zendesk Initial Ticket Import Completed: imported=${this.lastImportSummary.imported}, skipped=${this.lastImportSummary.skipped}, failed=${this.lastImportSummary.failed}`,
+        `Zendesk Ticket Import Completed: imported=${this.lastImportSummary.imported}, updatedExisting=${this.lastImportSummary.updatedExisting}, skipped=${this.lastImportSummary.skipped}, failed=${this.lastImportSummary.failed}, emailsSent=${this.lastImportSummary.emailsSent}`,
       );
       return await this.getImportStatus();
     } catch (error: any) {
@@ -560,1259 +2392,10 @@ export class ZendeskTicketImportService {
       this.lastImportSummary.finishedAt = new Date().toISOString();
       this.lastImportSummary.error = error?.message || "Unknown import error";
       await this.persistImportSummary(this.lastImportSummary);
-      console.error("Ticket Import Error:", error.message);
+      console.error("Ticket Import Error:", error?.message || error);
       throw error;
     } finally {
       this.isImporting = false;
     }
   }
-
-  static async importComments(
-    zendeskTicketId: number,
-    localTicketId: number,
-    userMap: any,
-    customerDomainMap: any,
-    userEmailMap: any,
-  ): Promise<Date | null> {
-    let firstAgentReplyAt: Date | null = null;
-    try {
-      const url = `${ZENDESK_DOMAIN}/api/v2/tickets/${zendeskTicketId}/comments.json`;
-
-      // const response = await axios.get(url, { auth: AUTH });
-      const response = await safeAxios(url);
-
-      const comments = response.data.comments || [];
-      for (const c of comments) {
-        // ✅ prevent duplicate comments safely (only check message_id when present)
-        const msgId = c.metadata?.system?.message_id;
-        if (msgId) {
-          const existsComment = await prisma.ticket_comments.findFirst({
-            where: { email_message_id: msgId },
-          });
-          if (existsComment) continue;
-        }
-
-        let userId = null;
-        let customerId = null;
-        let attachmentUrls: string[] = [];
-
-        const zendeskAuthor = await this.resolveZendeskUser(c.author_id, userMap);
-        const authorEmail = zendeskAuthor?.email?.toLowerCase();
-
-        if (authorEmail) {
-          userId = userEmailMap[authorEmail] || null;
-
-          if (!userId) {
-            const domain = authorEmail.split("@")[1];
-            customerId = customerDomainMap[domain] || null;
-          }
-        }
-
-        /* -------- CC HANDLING (OPTIMIZED) -------- */
-
-        const recipients = c?.via?.source?.from?.original_recipients || [];
-
-        const ccData: any[] = [];
-
-        for (const recipient of recipients) {
-          const email = recipient.toLowerCase();
-
-          if (email.includes("@dcctz.zendesk.com")) continue;
-
-          const userId = userEmailMap[email] || null;
-
-          if (userId) {
-            ccData.push({ ticket_id: localTicketId, user_id: userId });
-          } else {
-            ccData.push({
-              ticket_id: localTicketId,
-              others_of_ticket_cc: email,
-            });
-          }
-        }
-
-        if (ccData.length) {
-          await prisma.cc_of_ticket.createMany({
-            data: ccData,
-            // skipDuplicates: true,
-          });
-        }
-
-        /* -------- ATTACHMENTS -------- */
-
-        if (c.attachments?.length) {
-          const attachmentLimit = pLimit(1);
-
-          attachmentUrls = await Promise.all(
-            c.attachments.map((a: any) =>
-              attachmentLimit(async () => {
-                await sleep(300);
-                const fileResponse = await safeAxios(a.content_url, {
-                  responseType: "arraybuffer",
-                });
-
-                const buffer = Buffer.from(fileResponse.data);
-
-                const fileName = `ticket-comment-attachments/ZD-${zendeskTicketId}/${Date.now()}-${a.file_name}`;
-
-                return uploadFile(buffer, fileName, a.content_type);
-              }),
-            ),
-          );
-        }
-
-        /* -------- SAVE COMMENT -------- */
-
-        const commentCreatedAt = new Date(c.created_at);
-        if (userId && c.public && (!firstAgentReplyAt || commentCreatedAt < firstAgentReplyAt)) {
-          firstAgentReplyAt = commentCreatedAt;
-        }
-
-        await prisma.ticket_comments.create({
-          data: {
-            ticket_id: localTicketId,
-            comment_text: c.html_body || c.body,
-            email_body_text: c.plain_body,
-            comment_type: c.public ? "public" : "internal",
-            is_internal: !c.public,
-            email_message_id: c.metadata?.system?.message_id || null,
-            created_at: commentCreatedAt,
-            user_id: userId,
-            customer_id: customerId,
-            attachment_urls: attachmentUrls.length
-              ? attachmentUrls.join(",")
-              : null,
-          },
-        });
-      }
-      // for (const c of comments) {
-      //   await new Promise((r) => setTimeout(r, 200));
-      //   let userId = null;
-      //   let customerId = null;
-      //   let attachmentUrls: string[] = [];
-
-      //   const zendeskAuthor = userMap[c.author_id];
-      //   const authorEmail = zendeskAuthor?.email?.toLowerCase();
-
-      //   if (authorEmail) {
-      //     userId = userEmailMap[authorEmail] || null;
-
-      //     if (!userId) {
-      //       const domain = authorEmail.split("@")[1];
-      //       customerId = customerDomainMap[domain] || null;
-      //     }
-      //   }
-
-      //   const recipients = c?.via?.source?.from?.original_recipients || [];
-
-      //   for (const recipient of recipients) {
-      //     const email = recipient.toLowerCase();
-
-      //     /* skip zendesk system emails if needed */
-      //     if (email.includes("@dcctz.zendesk.com")) continue;
-
-      //     const userId = userEmailMap[email] || null;
-
-      //     if (userId) {
-      //       const exists = await prisma.cc_of_ticket.findFirst({
-      //         where: {
-      //           ticket_id: localTicketId,
-      //           user_id: userId,
-      //         },
-      //       });
-
-      //       if (!exists) {
-      //         await prisma.cc_of_ticket.create({
-      //           data: {
-      //             ticket_id: localTicketId,
-      //             user_id: userId,
-      //           },
-      //         });
-      //       }
-      //     } else {
-      //       const exists = await prisma.cc_of_ticket.findFirst({
-      //         where: {
-      //           ticket_id: localTicketId,
-      //           others_of_ticket_cc: email,
-      //         },
-      //       });
-
-      //       if (!exists) {
-      //         await prisma.cc_of_ticket.create({
-      //           data: {
-      //             ticket_id: localTicketId,
-      //             others_of_ticket_cc: email,
-      //           },
-      //         });
-      //       }
-      //     }
-      //   }
-      //   /* -------- ATTACHMENTS -------- */
-
-      //   // if (c.attachments?.length) {
-      //   //   attachmentUrls = await Promise.all(
-      //   //     c.attachments.map(async (a: any) => {
-      //   //       const fileResponse = await axios.get(a.content_url, {
-      //   //         responseType: "arraybuffer",
-      //   //         auth: AUTH,
-      //   //       });
-
-      //   //       const buffer = Buffer.from(fileResponse.data);
-
-      //   //       return uploadToBackblaze(buffer, a.file_name, a.content_type, {
-      //   //         folder: `ticket-attachments/ZD-${zendeskTicketId}`,
-      //   //         processImage: false,
-      //   //       });
-      //   //     }),
-      //   //   );
-      //   // }
-      //   if (c.attachments?.length) {
-      //     const attachmentLimit = pLimit(2);
-
-      //     attachmentUrls = await Promise.all(
-      //       c.attachments.map((a: any) =>
-      //         attachmentLimit(async () => {
-      //           const fileResponse = await safeAxios(a.content_url, {
-      //             responseType: "arraybuffer",
-      //           });
-
-      //           const buffer = Buffer.from(fileResponse.data);
-
-      //           const fileName = `ticket-comment-attachments/ZD-${zendeskTicketId}/${Date.now()}-${a.file_name}`;
-
-      //           return uploadFile(buffer, fileName, a.content_type);
-      //         }),
-      //       ),
-      //     );
-      //   }
-      //   // if (c.attachments?.length) {
-      //   //   attachmentUrls = await Promise.all(
-      //   //     c.attachments.map(async (a: any) => {
-      //   //       const fileResponse = await safeAxios(a.content_url, {
-      //   //         responseType: "arraybuffer",
-      //   //       });
-      //   //       // const fileResponse = await axios.get(a.content_url, {
-      //   //       //   responseType: "arraybuffer",
-      //   //       //   auth: AUTH,
-      //   //       // });
-
-      //   //       const buffer = Buffer.from(fileResponse.data);
-
-      //   //       const fileName = `ticket-comment-attachments/ZD-${zendeskTicketId}/${Date.now()}-${a.file_name}`;
-
-      //   //       return uploadFile(buffer, fileName, a.content_type);
-      //   //     }),
-      //   //   );
-      //   // }
-
-      //   await prisma.ticket_comments.create({
-      //     data: {
-      //       ticket_id: localTicketId,
-      //       comment_text: c.html_body || c.body,
-      //       email_body_text: c.plain_body,
-      //       comment_type: c.public ? "public" : "internal",
-      //       is_internal: !c.public,
-      //       email_message_id: c.metadata?.system?.message_id || null,
-      //       created_at: new Date(c.created_at),
-      //       user_id: userId,
-      //       customer_id: customerId,
-      //       attachment_urls: attachmentUrls.length
-      //         ? attachmentUrls.join(",")
-      //         : null,
-      //     },
-      //   });
-      // }
-
-      console.log(`Comments Imported for ticket ${zendeskTicketId}`);
-      return firstAgentReplyAt;
-    } catch (error: any) {
-      console.error(
-        `Comment Import Error for ticket ${zendeskTicketId}:`,
-        error.message,
-      );
-      return firstAgentReplyAt;
-    }
-  }
 }
-// export class ZendeskTicketImportService {
-// static async importTickets() {
-//   try {
-//     console.log("Starting Zendesk Ticket Import...");
-
-//     const url = `${ZENDESK_DOMAIN}/api/v2/incremental/tickets.json?start_time=0`;
-
-//     const response = await axios.get(url, { auth: AUTH });
-
-//     const tickets = response.data.tickets;
-
-//     const slaPriorities = await prisma.sla_configurations.findMany({
-//       where: { is_active: true },
-//     });
-
-//     const slaPriorityMap: any = {};
-
-//     slaPriorities.forEach((p) => {
-//       slaPriorityMap[p.priority] = p.id;
-//     });
-
-//     for (const t of tickets) {
-//       const ticketNumber = `ZD-${t.id}`;
-//       const email = t?.via?.source?.from?.address;
-
-//       const exists = await prisma.tickets.findUnique({
-//         where: { ticket_number: ticketNumber },
-//       });
-
-//       if (exists) {
-//         console.log(`Ticket already exists ${ticketNumber}`);
-//         continue;
-//       }
-
-//       const slaPriorityName = zendeskToSLAPriority[t.priority] || "Low";
-
-//       const slaPriorityId = slaPriorityMap[slaPriorityName];
-
-//       const formattedStatus = t.status
-//         ? t.status.charAt(0).toUpperCase() + t.status.slice(1)
-//         : "Open";
-//       const ticket = await prisma.tickets.create({
-//         data: {
-//           ticket_number: ticketNumber,
-//           subject: t.subject || "No Subject",
-//           description: t.description || "",
-//           email_body_text: t.description || "",
-//           priority: slaPriorityId,
-//           status: formattedStatus || "Open",
-//           source: t.via?.channel || "Email",
-//           tags: t.tags?.join(","),
-//           created_at: new Date(t.created_at),
-//           updated_at: new Date(t.updated_at),
-//         },
-//       });
-
-//       console.log("Ticket Imported:", ticket.ticket_number);
-
-//       await this.importComments(t.id, ticket.id);
-//     }
-//     console.log("Excel file created: zendesk_ticket_emails.xlsx");
-//   } catch (error: any) {
-//     console.error("Ticket Import Error:", error.message);
-//   }
-// }
-/*********** Final Data *******/
-// static async importTickets() {
-//   try {
-//     console.log("Starting Zendesk Ticket Import...");
-
-//     let url = `${ZENDESK_DOMAIN}/api/v2/incremental/tickets.json?start_time=1767100000&include=users`;
-
-//     const slaPriorities = await prisma.sla_configurations.findMany({
-//       where: { is_active: true },
-//     });
-
-//     const slaPriorityMap: any = {};
-//     slaPriorities.forEach((p) => {
-//       slaPriorityMap[p.priority] = p.id;
-//     });
-
-//     /* -------- LOAD USERS & CUSTOMERS ONCE -------- */
-
-//     const users = await prisma.users.findMany();
-//     const customers = await prisma.customers.findMany();
-
-//     const userEmailMap: any = {};
-//     users.forEach((u) => {
-//       userEmailMap[u.email.toLowerCase()] = u.id;
-//     });
-
-//     const customerDomainMap: any = {};
-//     customers.forEach((c) => {
-//       const domain = c.email?.split("@")[1];
-//       if (domain) customerDomainMap[domain] = c.id;
-//     });
-
-//     while (url) {
-//       // let response;
-//       const response = await safeAxios(url);
-//       // try {
-//       //   response = await axios.get(url, { auth: AUTH });
-//       // } catch (err: any) {
-//       //   if (err.response?.status === 429) {
-//       //     console.log("Rate limit hit, waiting 10 seconds...");
-//       //     await new Promise((r) => setTimeout(r, 10000));
-//       //     continue;
-//       //   }
-//       //   throw err;
-//       // }
-//       const tickets = response.data.tickets;
-
-//       const userMap: any = {};
-//       (response.data.users || [])?.forEach((u: any) => {
-//         userMap[u.id] = {
-//           email: u.email?.toLowerCase(),
-//           name: u.name,
-//         };
-//       });
-
-//       for (const t of tickets) {
-//         const ticketNumber = `TCKT-${t.id}`;
-//         const email = t?.via?.source?.from?.address?.toLowerCase();
-//         const name = t?.via?.source?.from?.name?.toLowerCase();
-
-//         // const exists = await prisma.tickets.findUnique({
-//         //   where: { ticket_number: ticketNumber },
-//         // });
-
-//         // if (exists) continue;
-
-//         /* -------- CUSTOMER DOMAIN MATCH -------- */
-
-//         let customerId = null;
-
-//         if (email && email.includes("@")) {
-//           const domain = email.split("@")[1];
-//           customerId = customerDomainMap[domain] || null;
-//         }
-
-//         /* -------- ASSIGNEE MATCH -------- */
-
-//         let assigneeId = null;
-
-//         const zendeskAssignee = userMap[t.assignee_id];
-
-//         if (zendeskAssignee?.email) {
-//           assigneeId = userEmailMap[zendeskAssignee.email] || null;
-//         }
-
-//         const slaPriorityName = zendeskToSLAPriority[t.priority] || "Low";
-//         const slaPriorityId = slaPriorityMap[slaPriorityName];
-
-//         const formattedStatus = t.status
-//           ? t.status.charAt(0).toUpperCase() + t.status.slice(1)
-//           : "Open";
-
-//         const ticket = await prisma.tickets.create({
-//           data: {
-//             ticket_number: ticketNumber,
-//             subject: t.subject || "No Subject",
-//             zendesk_ticket_id: t.id,
-//             description: t.description || "",
-//             email_body_text: t.description || "",
-//             priority: slaPriorityId,
-//             status: formattedStatus,
-//             source: t.via?.channel || "Email",
-//             tags: t.tags?.join(","),
-//             customer_id: customerId,
-//             assigned_agent_id: assigneeId,
-//             created_at: new Date(t.created_at),
-//             updated_at: new Date(t.updated_at),
-//             customer_email: email,
-//             customer_name: name,
-//           },
-//         });
-
-//         await prisma.tickets.update({
-//           where: {
-//             id: ticket.id,
-//           },
-//           data: {
-//             ticket_number: generateTicketNumber(ticket.id),
-//           },
-//         });
-
-//         console.log("Ticket Imported:", ticket.ticket_number);
-
-//         // await this.importComments(
-//         //   t.id,
-//         //   ticket.id,
-//         //   userMap,
-//         //   customerDomainMap,
-//         //   userEmailMap,
-//         // );
-//         await limit(() =>
-//           this.importComments(
-//             t.id,
-//             ticket.id,
-//             userMap,
-//             customerDomainMap,
-//             userEmailMap,
-//           ),
-//         );
-//       }
-
-//       url = response.data.next_page;
-//     }
-
-//     console.log("Zendesk Ticket Import Completed");
-//   } catch (error: any) {
-//     console.error("Ticket Import Error:", error.message);
-//   }
-// }
-// static async importTickets() {
-//   try {
-//     console.log("Starting Zendesk Ticket Import...");
-
-//     let url = `${ZENDESK_DOMAIN}/api/v2/incremental/tickets.json?start_time=1767100000&include=users`;
-
-//     const slaPriorities = await prisma.sla_configurations.findMany({
-//       where: { is_active: true },
-//     });
-
-//     const slaPriorityMap: any = {};
-//     slaPriorities.forEach((p) => {
-//       slaPriorityMap[p.priority] = p.id;
-//     });
-
-//     while (url) {
-//       const response = await axios.get(url, { auth: AUTH });
-
-//       const tickets = response.data.tickets;
-
-//       const userMap: any = {};
-//       response.data.users?.forEach((u: any) => {
-//         userMap[u.id] = {
-//           email: u.email?.toLowerCase(),
-//           name: u.name,
-//         };
-//       });
-//       console.log("User Data : ", userMap);
-//       for (const t of tickets) {
-//         const ticketNumber = `ZD-${t.id}`;
-//         const email = t?.via?.source?.from?.address?.toLowerCase();
-//         const name = t?.via?.source?.from?.name?.toLowerCase();
-
-//         const exists = await prisma.tickets.findUnique({
-//           where: { ticket_number: ticketNumber },
-//         });
-
-//         if (exists) {
-//           console.log(`Ticket already exists ${ticketNumber}`);
-//           continue;
-//         }
-
-//         /* -------- GET CUSTOMER BY EMAIL -------- */
-//         let customerId = null;
-
-//         // fallback to domain match
-//         const domain = email?.split("@")[1];
-
-//         const domainCustomer = await prisma.customers.findFirst({
-//           where: {
-//             email: {
-//               contains: domain,
-//             },
-//           },
-//         });
-
-//         if (domainCustomer) {
-//           customerId = domainCustomer.id;
-//         }
-
-//         //  GET ASSIGNED TICKET ID
-//         let assigneeId = null;
-
-//         const zendeskAssignee = userMap[t.assignee_id];
-
-//         if (zendeskAssignee?.email) {
-//           const user = await prisma.users.findFirst({
-//             where: {
-//               email: zendeskAssignee?.email,
-//             },
-//           });
-
-//           if (user) {
-//             assigneeId = user.id;
-//           }
-//         }
-
-//         const slaPriorityName = zendeskToSLAPriority[t.priority] || "Low";
-//         const slaPriorityId = slaPriorityMap[slaPriorityName];
-
-//         const formattedStatus = t.status
-//           ? t.status.charAt(0).toUpperCase() + t.status.slice(1)
-//           : "Open";
-
-//         const ticket = await prisma.tickets.create({
-//           data: {
-//             ticket_number: ticketNumber,
-//             subject: t.subject || "No Subject",
-//             description: t.description || "",
-//             email_body_text: t.description || "",
-//             priority: slaPriorityId,
-//             status: formattedStatus,
-//             source: t.via?.channel || "Email",
-//             tags: t.tags?.join(","),
-//             customer_id: customerId,
-//             assigned_agent_id: assigneeId,
-//             created_at: new Date(t.created_at),
-//             updated_at: new Date(t.updated_at),
-//             customer_email: email,
-//             customer_name: name,
-//           },
-//         });
-
-//         console.log("Ticket Imported:", ticket.ticket_number);
-
-//         // await this.importComments(t.id, 0, userMap);
-//         await this.importComments(t.id, ticket.id, userMap);
-//       }
-
-//       /* -------- PAGINATION UNTIL TODAY -------- */
-//       url = response.data.next_page;
-//     }
-
-//     console.log("Zendesk Ticket Import Completed");
-//   } catch (error: any) {
-//     console.error("Ticket Import Error:", error.message);
-//   }
-// }
-// static async importTickets() {
-//   try {
-//     console.log("Starting Zendesk Ticket Import...");
-
-//     let url = `${ZENDESK_DOMAIN}/api/v2/incremental/tickets.json?start_time=0`;
-
-//     const slaPriorities = await prisma.sla_configurations.findMany({
-//       where: { is_active: true },
-//     });
-
-//     const slaPriorityMap: any = {};
-//     slaPriorities.forEach((p) => {
-//       slaPriorityMap[p.priority] = p.id;
-//     });
-
-//     while (url) {
-//       const response = await axios.get(url, { auth: AUTH });
-
-//       const tickets = response.data.tickets;
-
-//       for (const t of tickets) {
-//         const ticketNumber = `ZD-${t.id}`;
-//         const email = t?.via?.source?.from?.address?.toLowerCase();
-//         const name = t?.via?.source?.from?.name?.toLowerCase();
-
-//         const exists = await prisma.tickets.findUnique({
-//           where: { ticket_number: ticketNumber },
-//         });
-
-//         if (exists) {
-//           console.log(`Ticket already exists ${ticketNumber}`);
-//           continue;
-//         }
-
-//         /* -------- GET CUSTOMER BY EMAIL -------- */
-//         let customerId = null;
-
-//         if (email) {
-//           const customer = await prisma.customers.findFirst({
-//             where: {
-//               email: {
-//                 equals: email,
-//               },
-//             },
-//           });
-
-//           if (customer) {
-//             customerId = customer.id;
-//           }
-//         }
-
-//         const slaPriorityName = zendeskToSLAPriority[t.priority] || "Low";
-//         const slaPriorityId = slaPriorityMap[slaPriorityName];
-
-//         const formattedStatus = t.status
-//           ? t.status.charAt(0).toUpperCase() + t.status.slice(1)
-//           : "Open";
-
-//         const ticket = await prisma.tickets.create({
-//           data: {
-//             ticket_number: ticketNumber,
-//             subject: t.subject || "No Subject",
-//             description: t.description || "",
-//             email_body_text: t.description || "",
-//             priority: slaPriorityId,
-//             status: formattedStatus,
-//             source: t.via?.channel || "Email",
-//             tags: t.tags?.join(","),
-//             customer_id: customerId,
-//             created_at: new Date(t.created_at),
-//             updated_at: new Date(t.updated_at),
-//             customer_email: email,
-//             customer_name: name,
-//           },
-//         });
-
-//         console.log("Ticket Imported:", ticket.ticket_number);
-
-//         await this.importComments(t.id, ticket.id);
-//       }
-
-//       /* -------- PAGINATION UNTIL TODAY -------- */
-//       url = response.data.next_page;
-//     }
-
-//     console.log("Zendesk Ticket Import Completed");
-//   } catch (error: any) {
-//     console.error("Ticket Import Error:", error.message);
-//   }
-// }
-/************   Final for Excel print  ************/
-// static async importTickets() {
-//   try {
-//     console.log("Starting Zendesk Ticket Import...");
-
-//     let url = `${ZENDESK_DOMAIN}/api/v2/incremental/tickets.json?start_time=0000000000`;
-
-//     const emails: any[] = [];
-//     const uniqueEmails = new Set();
-
-//     const sleep = (ms: number) =>
-//       new Promise((resolve) => setTimeout(resolve, ms));
-
-//     while (url) {
-//       let response: any;
-
-//       try {
-//         response = await axios.get(url, { auth: AUTH });
-//       } catch (err: any) {
-//         if (err.response?.status === 429) {
-//           console.log("Rate limit hit. Waiting 10 seconds...");
-//           await sleep(10000);
-//           continue; // retry same URL
-//         } else {
-//           throw err;
-//         }
-//       }
-
-//       const tickets = response?.data?.tickets || [];
-
-//       console.log(`Fetched ${tickets.length} tickets`);
-
-//       for (const t of tickets) {
-//         const email = t?.via?.source?.from?.address?.toLowerCase();
-//         const name = t?.via?.source?.from?.name;
-
-//         if (!email) continue;
-
-//         // skip doubleclick domain
-//         if (email.endsWith("@doubleclick.co.tz")) continue;
-
-//         if (!uniqueEmails.has(email)) {
-//           uniqueEmails.add(email);
-
-//           emails.push({
-//             ticket_id: t.id,
-//             name,
-//             email,
-//           });
-//         }
-//       }
-
-//       if (response.data.end_of_stream) {
-//         console.log("All tickets fetched");
-//         break;
-//       }
-
-//       url = response.data.next_page;
-
-//       // prevent rate limit
-//       await sleep(1500);
-//     }
-
-//     console.log(`Total unique emails collected: ${emails.length}`);
-
-//     // Create Excel
-//     const workbook = new ExcelJS.Workbook();
-//     const worksheet = workbook.addWorksheet("Ticket Emails");
-
-//     worksheet.columns = [
-//       { header: "Ticket ID", key: "ticket_id", width: 20 },
-//       { header: "Name", key: "name", width: 40 },
-//       { header: "Email Address", key: "email", width: 50 },
-//     ];
-
-//     worksheet.addRows(emails);
-
-//     const buffer = await workbook.xlsx.writeBuffer();
-
-//     console.log("Excel file generated successfully");
-
-//     return buffer;
-//   } catch (error: any) {
-//     console.error("Ticket Import Error:", error.message);
-//   }
-// }
-// static async importTickets() {
-//   try {
-//     console.log("Starting Zendesk Ticket Import...");
-
-//     let url = `${ZENDESK_DOMAIN}/api/v2/incremental/tickets.json?start_time=0000000000`;
-
-//     const emails: any[] = [];
-
-//     while (url) {
-//       const response = await axios.get(url, { auth: AUTH });
-
-//       const tickets = response.data.tickets;
-
-//       console.log(`Fetched ${tickets.length} tickets`);
-
-//       for (const t of tickets) {
-//         const email = t?.via?.source?.from?.address;
-//         const name = t?.via?.source?.from?.name;
-//         if (t.status === "closed" || t.status === "deleted") {
-//           continue;
-//         }
-//         if (email) {
-//           emails.push({
-//             ticket_id: t.id,
-//             name: name,
-//             email: email,
-//           });
-//         }
-//       }
-
-//       // Stop if no more data
-//       if (response.data.end_of_stream) {
-//         console.log("All tickets fetched");
-//         break;
-//       }
-
-//       // Move to next page
-//       url = response.data.next_page;
-//     }
-
-//     // Create Excel
-//     const workbook = new ExcelJS.Workbook();
-//     const worksheet = workbook.addWorksheet("Ticket Emails");
-
-//     worksheet.columns = [
-//       { header: "Ticket ID", key: "ticket_id", width: 20 },
-//       { header: "Name", key: "name", width: 40 },
-//       { header: "Email Address", key: "email", width: 50 },
-//     ];
-
-//     emails.forEach((e) => worksheet.addRow(e));
-
-//     const buffer = await workbook.xlsx.writeBuffer();
-
-//     console.log(`Total emails exported: ${emails.length}`);
-
-//     return buffer;
-//   } catch (error: any) {
-//     console.error("Ticket Import Error:", error.message);
-//   }
-// }
-// static async importComments(
-//   zendeskTicketId: number,
-//   localTicketId: number,
-//   userMap: any,
-//   customerDomainMap: any,
-//   userEmailMap: any,
-// ) {
-//   try {
-//     const url = `${ZENDESK_DOMAIN}/api/v2/tickets/${zendeskTicketId}/comments.json`;
-
-//     // const response = await axios.get(url, { auth: AUTH });
-//     const response = await safeAxios(url);
-
-//     const comments = response.data.comments;
-//     for (const c of comments) {
-//       await new Promise((r) => setTimeout(r, 400));
-
-//       // ✅ prevent duplicate comments
-//       const existsComment = await prisma.ticket_comments.findFirst({
-//         where: {
-//           email_message_id: c.metadata?.system?.message_id,
-//         },
-//       });
-
-//       if (existsComment) continue;
-
-//       let userId = null;
-//       let customerId = null;
-//       let attachmentUrls: string[] = [];
-
-//       const zendeskAuthor = userMap[c.author_id];
-//       const authorEmail = zendeskAuthor?.email?.toLowerCase();
-
-//       if (authorEmail) {
-//         userId = userEmailMap[authorEmail] || null;
-
-//         if (!userId) {
-//           const domain = authorEmail.split("@")[1];
-//           customerId = customerDomainMap[domain] || null;
-//         }
-//       }
-
-//       /* -------- CC HANDLING (OPTIMIZED) -------- */
-
-//       const recipients = c?.via?.source?.from?.original_recipients || [];
-
-//       const ccData: any[] = [];
-
-//       for (const recipient of recipients) {
-//         const email = recipient.toLowerCase();
-
-//         if (email.includes("@dcctz.zendesk.com")) continue;
-
-//         const userId = userEmailMap[email] || null;
-
-//         if (userId) {
-//           ccData.push({ ticket_id: localTicketId, user_id: userId });
-//         } else {
-//           ccData.push({
-//             ticket_id: localTicketId,
-//             others_of_ticket_cc: email,
-//           });
-//         }
-//       }
-
-//       if (ccData.length) {
-//         await prisma.cc_of_ticket.createMany({
-//           data: ccData,
-//           // skipDuplicates: true,
-//         });
-//       }
-
-//       /* -------- ATTACHMENTS -------- */
-
-//       if (c.attachments?.length) {
-//         const attachmentLimit = pLimit(2);
-
-//         attachmentUrls = await Promise.all(
-//           c.attachments.map((a: any) =>
-//             attachmentLimit(async () => {
-//               const fileResponse = await safeAxios(a.content_url, {
-//                 responseType: "arraybuffer",
-//               });
-
-//               const buffer = Buffer.from(fileResponse.data);
-
-//               const fileName = `ticket-comment-attachments/ZD-${zendeskTicketId}/${Date.now()}-${a.file_name}`;
-
-//               return uploadFile(buffer, fileName, a.content_type);
-//             }),
-//           ),
-//         );
-//       }
-
-//       /* -------- SAVE COMMENT -------- */
-
-//       await prisma.ticket_comments.create({
-//         data: {
-//           ticket_id: localTicketId,
-//           comment_text: c.html_body || c.body,
-//           email_body_text: c.plain_body,
-//           comment_type: c.public ? "public" : "internal",
-//           is_internal: !c.public,
-//           email_message_id: c.metadata?.system?.message_id || null,
-//           created_at: new Date(c.created_at),
-//           user_id: userId,
-//           customer_id: customerId,
-//           attachment_urls: attachmentUrls.length
-//             ? attachmentUrls.join(",")
-//             : null,
-//         },
-//       });
-//     }
-//     // for (const c of comments) {
-//     //   await new Promise((r) => setTimeout(r, 200));
-//     //   let userId = null;
-//     //   let customerId = null;
-//     //   let attachmentUrls: string[] = [];
-
-//     //   const zendeskAuthor = userMap[c.author_id];
-//     //   const authorEmail = zendeskAuthor?.email?.toLowerCase();
-
-//     //   if (authorEmail) {
-//     //     userId = userEmailMap[authorEmail] || null;
-
-//     //     if (!userId) {
-//     //       const domain = authorEmail.split("@")[1];
-//     //       customerId = customerDomainMap[domain] || null;
-//     //     }
-//     //   }
-
-//     //   const recipients = c?.via?.source?.from?.original_recipients || [];
-
-//     //   for (const recipient of recipients) {
-//     //     const email = recipient.toLowerCase();
-
-//     //     /* skip zendesk system emails if needed */
-//     //     if (email.includes("@dcctz.zendesk.com")) continue;
-
-//     //     const userId = userEmailMap[email] || null;
-
-//     //     if (userId) {
-//     //       const exists = await prisma.cc_of_ticket.findFirst({
-//     //         where: {
-//     //           ticket_id: localTicketId,
-//     //           user_id: userId,
-//     //         },
-//     //       });
-
-//     //       if (!exists) {
-//     //         await prisma.cc_of_ticket.create({
-//     //           data: {
-//     //             ticket_id: localTicketId,
-//     //             user_id: userId,
-//     //           },
-//     //         });
-//     //       }
-//     //     } else {
-//     //       const exists = await prisma.cc_of_ticket.findFirst({
-//     //         where: {
-//     //           ticket_id: localTicketId,
-//     //           others_of_ticket_cc: email,
-//     //         },
-//     //       });
-
-//     //       if (!exists) {
-//     //         await prisma.cc_of_ticket.create({
-//     //           data: {
-//     //             ticket_id: localTicketId,
-//     //             others_of_ticket_cc: email,
-//     //           },
-//     //         });
-//     //       }
-//     //     }
-//     //   }
-//     //   /* -------- ATTACHMENTS -------- */
-
-//     //   // if (c.attachments?.length) {
-//     //   //   attachmentUrls = await Promise.all(
-//     //   //     c.attachments.map(async (a: any) => {
-//     //   //       const fileResponse = await axios.get(a.content_url, {
-//     //   //         responseType: "arraybuffer",
-//     //   //         auth: AUTH,
-//     //   //       });
-
-//     //   //       const buffer = Buffer.from(fileResponse.data);
-
-//     //   //       return uploadToBackblaze(buffer, a.file_name, a.content_type, {
-//     //   //         folder: `ticket-attachments/ZD-${zendeskTicketId}`,
-//     //   //         processImage: false,
-//     //   //       });
-//     //   //     }),
-//     //   //   );
-//     //   // }
-//     //   if (c.attachments?.length) {
-//     //     const attachmentLimit = pLimit(2);
-
-//     //     attachmentUrls = await Promise.all(
-//     //       c.attachments.map((a: any) =>
-//     //         attachmentLimit(async () => {
-//     //           const fileResponse = await safeAxios(a.content_url, {
-//     //             responseType: "arraybuffer",
-//     //           });
-
-//     //           const buffer = Buffer.from(fileResponse.data);
-
-//     //           const fileName = `ticket-comment-attachments/ZD-${zendeskTicketId}/${Date.now()}-${a.file_name}`;
-
-//     //           return uploadFile(buffer, fileName, a.content_type);
-//     //         }),
-//     //       ),
-//     //     );
-//     //   }
-//     //   // if (c.attachments?.length) {
-//     //   //   attachmentUrls = await Promise.all(
-//     //   //     c.attachments.map(async (a: any) => {
-//     //   //       const fileResponse = await safeAxios(a.content_url, {
-//     //   //         responseType: "arraybuffer",
-//     //   //       });
-//     //   //       // const fileResponse = await axios.get(a.content_url, {
-//     //   //       //   responseType: "arraybuffer",
-//     //   //       //   auth: AUTH,
-//     //   //       // });
-
-//     //   //       const buffer = Buffer.from(fileResponse.data);
-
-//     //   //       const fileName = `ticket-comment-attachments/ZD-${zendeskTicketId}/${Date.now()}-${a.file_name}`;
-
-//     //   //       return uploadFile(buffer, fileName, a.content_type);
-//     //   //     }),
-//     //   //   );
-//     //   // }
-
-//     //   await prisma.ticket_comments.create({
-//     //     data: {
-//     //       ticket_id: localTicketId,
-//     //       comment_text: c.html_body || c.body,
-//     //       email_body_text: c.plain_body,
-//     //       comment_type: c.public ? "public" : "internal",
-//     //       is_internal: !c.public,
-//     //       email_message_id: c.metadata?.system?.message_id || null,
-//     //       created_at: new Date(c.created_at),
-//     //       user_id: userId,
-//     //       customer_id: customerId,
-//     //       attachment_urls: attachmentUrls.length
-//     //         ? attachmentUrls.join(",")
-//     //         : null,
-//     //     },
-//     //   });
-//     // }
-
-//     console.log(`Comments Imported for ticket ${zendeskTicketId}`);
-//   } catch (error: any) {
-//     console.error(
-//       `Comment Import Error for ticket ${zendeskTicketId}:`,
-//       error.message,
-//     );
-//   }
-// }
-// static async importComments(
-//   zendeskTicketId: number,
-//   localTicketId: number,
-//   userMap: any,
-// ) {
-//   try {
-//     const url = `${ZENDESK_DOMAIN}/api/v2/tickets/${zendeskTicketId}/comments.json`;
-
-//     const response = await axios.get(url, { auth: AUTH });
-
-//     const comments = response.data.comments;
-
-//     for (const c of comments) {
-//       let userId = null;
-//       let customerId = null;
-//       let attachmentUrls: string[] = [];
-
-//       /* ---------------- AUTHOR RESOLUTION ---------------- */
-
-//       const zendeskAuthor = userMap[c.author_id];
-//       const authorEmail = zendeskAuthor?.email?.toLowerCase();
-
-//       if (authorEmail) {
-//         const user = await prisma.users.findFirst({
-//           where: { email: authorEmail },
-//         });
-
-//         if (user) {
-//           userId = user.id;
-//         } else {
-//           const domain = authorEmail.split("@")[1];
-
-//           const customer = await prisma.customers.findFirst({
-//             where: {
-//               email: {
-//                 contains: domain,
-//               },
-//             },
-//           });
-
-//           if (customer) {
-//             customerId = customer.id;
-//           }
-//         }
-//       }
-
-//       /* ---------------- ATTACHMENT HANDLING ---------------- */
-
-//       if (c.attachments && c.attachments.length > 0) {
-//         // for (const a of c.attachments) {
-//         //   try {
-//         //     const fileResponse = await axios.get(a.content_url, {
-//         //       responseType: "arraybuffer",
-//         //       auth: AUTH, // Zendesk requires auth
-//         //     });
-
-//         //     const buffer = Buffer.from(fileResponse.data);
-
-//         //     const uploadedUrl = await uploadToBackblaze(
-//         //       buffer,
-//         //       a.file_name,
-//         //       a.content_type,
-//         //       {
-//         //         folder: `ticket-attachments/ZD-${zendeskTicketId}`,
-//         //         processImage: false,
-//         //       },
-//         //     );
-
-//         //     attachmentUrls.push(uploadedUrl);
-//         //   } catch (err) {
-//         //     console.error(`Attachment upload failed for ${a.file_name}`, err);
-//         //   }
-//         // }
-//         attachmentUrls = await Promise.all(
-//           c.attachments.map(async (a: any) => {
-//             const fileResponse = await axios.get(a.content_url, {
-//               responseType: "arraybuffer",
-//               auth: AUTH,
-//             });
-
-//             const buffer = Buffer.from(fileResponse.data);
-
-//             return uploadToBackblaze(buffer, a.file_name, a.content_type, {
-//               folder: `ticket-attachments/ZD-${zendeskTicketId}`,
-//               processImage: false,
-//             });
-//           }),
-//         );
-//       }
-//       console.log("Comments : ", attachmentUrls, userId, customerId);
-//       /* ---------------- SAVE COMMENT ---------------- */
-
-//       await prisma.ticket_comments.create({
-//         data: {
-//           ticket_id: localTicketId,
-//           comment_text: c.html_body || c.body,
-//           email_body_text: c.plain_body,
-//           comment_type: c.public ? "public" : "internal",
-//           is_internal: !c.public,
-//           email_message_id: c.metadata?.system?.message_id || null,
-//           created_at: new Date(c.created_at),
-
-//           user_id: userId,
-//           customer_id: customerId,
-
-//           attachment_urls:
-//             attachmentUrls.length > 0 ? attachmentUrls.join(",") : null,
-//         },
-//       });
-//     }
-
-//     console.log(`Comments Imported for ticket ${zendeskTicketId}`);
-//   } catch (error: any) {
-//     console.error(
-//       `Comment Import Error for ticket ${zendeskTicketId}:`,
-//       error.message,
-//     );
-//   }
-// }
-// static async importComments(
-//   zendeskTicketId: number,
-//   localTicketId: number,
-//   userMap: any[],
-// ) {
-//   try {
-//     const url = `${ZENDESK_DOMAIN}/api/v2/tickets/${zendeskTicketId}/comments.json`;
-
-//     const response = await axios.get(url, { auth: AUTH });
-
-//     const comments = response.data.comments;
-
-//     for (const c of comments) {
-//       await prisma.ticket_comments.create({
-//         data: {
-//           ticket_id: localTicketId,
-//           comment_text: c.html_body || c.body,
-//           email_body_text: c.plain_body,
-//           comment_type: c.public ? "public" : "internal",
-//           is_internal: !c.public,
-//           email_message_id: c.metadata?.system?.message_id || null,
-//           created_at: new Date(c.created_at),
-//         },
-//       });
-//     }
-
-//     console.log(`Comments Imported for ticket ${zendeskTicketId}`);
-//   } catch (error: any) {
-//     console.error(
-//       `Comment Import Error for ticket ${zendeskTicketId}:`,
-//       error.message,
-//     );
-//   }
-// }
-// }

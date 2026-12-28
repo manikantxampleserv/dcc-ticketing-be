@@ -43,11 +43,12 @@ function sendSystemEmail(_a) {
                 pass: process.env.SMTP_PASSWORD,
             },
         });
-        yield transporter.sendMail({
-            from: `Doubleclick Consulting Limited <${process.env.SMTP_USERNAME}>`,
-            to,
+        const fromEmail = (process.env.SMTP_FROM_EMAIL ||
+            process.env.SMTP_USERNAME ||
+            "").trim();
+        const replyToEmail = (process.env.SMTP_REPLY_TO || fromEmail).trim();
+        yield transporter.sendMail(Object.assign(Object.assign({ from: `Doubleclick Consulting Limited <${fromEmail}>` }, (replyToEmail ? { replyTo: replyToEmail } : {})), { to,
             subject,
-            html,
-        });
+            html }));
     });
 }

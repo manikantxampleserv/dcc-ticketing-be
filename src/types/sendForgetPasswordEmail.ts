@@ -40,8 +40,16 @@ export async function sendSystemEmail({
     },
   });
 
+  const fromEmail = (
+    process.env.SMTP_FROM_EMAIL ||
+    process.env.SMTP_USERNAME ||
+    ""
+  ).trim();
+  const replyToEmail = (process.env.SMTP_REPLY_TO || fromEmail).trim();
+
   await transporter.sendMail({
-    from: `Doubleclick Consulting Limited <${process.env.SMTP_USERNAME}>`,
+    from: `Doubleclick Consulting Limited <${fromEmail}>`,
+    ...(replyToEmail ? { replyTo: replyToEmail } : {}),
     to,
     subject,
     html,

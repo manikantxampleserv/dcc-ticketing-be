@@ -15,6 +15,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.emailConfigurationController = void 0;
 const prisma_config_1 = __importDefault(require("../../utils/prisma.config"));
 const pagination_1 = require("../../utils/pagination");
+const sendCreatedResponse_1 = require("../../types/sendCreatedResponse");
+const sendEmailComment_1 = __importDefault(require("../../types/sendEmailComment"));
 const serializeEmailConfiguration = (email, includeCreatedAt = false, includeUpdatedAt = false) => {
     var _a;
     return (Object.assign(Object.assign({ id: email.id, smtp_server: email.smtp_server, smtp_port: Number(email.smtp_port), username: email.username, has_password: Boolean(email.password), enable_tls: Boolean(email.enable_tls), from_email: email.from_email, from_name: email.from_name, auto_reply_enabled: Boolean(email.auto_reply_enabled), auto_reply_message: (_a = email.auto_reply_message) !== null && _a !== void 0 ? _a : null, is_active: email.is_active }, (includeCreatedAt && { created_at: email.created_at })), (includeUpdatedAt && { updated_at: email.updated_at })));
@@ -38,6 +40,8 @@ exports.emailConfigurationController = {
                         auto_reply_message,
                     },
                 });
+                (0, sendCreatedResponse_1.clearMailerCache)();
+                sendEmailComment_1.default.clearConfigCache();
                 res.success("Email Configuration created successfully", serializeEmailConfiguration(emailConfiguration), 201);
             }
             catch (error) {
@@ -122,6 +126,8 @@ exports.emailConfigurationController = {
                     where: { id },
                     data: updateData,
                 });
+                (0, sendCreatedResponse_1.clearMailerCache)();
+                sendEmailComment_1.default.clearConfigCache();
                 res.success("Email Configuration updated successfully", serializeEmailConfiguration(emailConfiguration), 200);
             }
             catch (error) {
@@ -165,6 +171,8 @@ exports.emailConfigurationController = {
                         auto_reply_message,
                     },
                 });
+                (0, sendCreatedResponse_1.clearMailerCache)();
+                sendEmailComment_1.default.clearConfigCache();
                 res.success(id
                     ? "Email Configuration updated successfully"
                     : "Email Configuration created successfully", serializeEmailConfiguration(emailConfiguration, true, true), id ? 200 : 201);

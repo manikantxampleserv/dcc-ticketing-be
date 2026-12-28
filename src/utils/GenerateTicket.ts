@@ -9,3 +9,9 @@ export function generateTicketNumber(ticketId: number): string {
     return `${ticketId}`;
   }
 }
+
+export function generateZendeskTicketNumber(
+  zendeskTicketId: number | string,
+): string {
+  return `ZEN-${zendeskTicketId}`;
+}
