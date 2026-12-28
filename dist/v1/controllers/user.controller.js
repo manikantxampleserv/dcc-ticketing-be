@@ -36,12 +36,13 @@ const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const blackbaze_1 = require("../../utils/blackbaze");
 const userSignature_1 = require("../../utils/userSignature");
 const ticketReport_1 = require("../../utils/ticketReport");
+const rolePermissions_1 = require("../../utils/rolePermissions");
 const formatUserAvatar = (users) => {
     if (!users)
         return null;
-    const { password_hash } = users, user = __rest(users, ["password_hash"]);
+    const { password_hash, reset_otp, reset_otp_expiry, reset_otp_attempts } = users, user = __rest(users, ["password_hash", "reset_otp", "reset_otp_expiry", "reset_otp_attempts"]);
     if (user.avatar && !/^https?:\/\//.test(user.avatar)) {
-        return Object.assign(Object.assign({}, user), { avatar: `${process.env.BACKBLAZE_BUCKET_URL}/${user.avatar}` });
+        return Object.assign(Object.assign({}, user), { avatar: `${(process.env.BACKBLAZE_BUCKET_URL || "").replace(/\/+$/, "")}/${user.avatar.replace(/^\/+/, "")}` });
     }
     return user;
 };
@@ -393,6 +394,7 @@ function createUser(req, res) {
 }
 function updateUser(req, res) {
     return __awaiter(this, void 0, void 0, function* () {
+        var _a, _b;
         try {
             const id = parseInt(req.params.id, 10);
             if (isNaN(id)) {
@@ -425,6 +427,15 @@ function updateUser(req, res) {
                     return;
                 }
             }
+            const actorId = Number((_a = req.user) === null || _a === void 0 ? void 0 : _a.id);
+            const actorRecord = Number.isInteger(actorId) && actorId > 0
+                ? yield prisma_config_1.default.users.findUnique({
+                    where: { id: actorId },
+                    select: { is_active: true, user_role: { select: { name: true } } },
+                })
+                : null;
+            const isActorAdmin = Boolean(actorRecord && actorRecord.is_active !== false) &&
+                (0, rolePermissions_1.isPrivilegedRoleName)(((_b = actorRecord === null || actorRecord === void 0 ? void 0 : actorRecord.user_role) === null || _b === void 0 ? void 0 : _b.name) || "");
             const update_data = {};
             if (username)
                 update_data.username = username;
@@ -434,7 +445,7 @@ function updateUser(req, res) {
                 update_data.first_name = first_name;
             if (last_name)
                 update_data.last_name = last_name;
-            if (role_id !== undefined && role_id !== "" && !Number.isNaN(Number(role_id)) && Number(role_id) > 0) {
+            if (isActorAdmin && role_id !== undefined && role_id !== "" && !Number.isNaN(Number(role_id)) && Number(role_id) > 0) {
                 update_data.role_id = Number(role_id);
             }
             if (department_id !== undefined && department_id !== "" && !Number.isNaN(Number(department_id)) && Number(department_id) > 0) {
@@ -442,7 +453,7 @@ function updateUser(req, res) {
             }
             if (phone !== undefined)
                 update_data.phone = phone;
-            if (manager_id !== undefined) {
+            if (isActorAdmin && manager_id !== undefined) {
                 const parsedManagerId = Number(manager_id);
                 if (manager_id === "" || manager_id === null || manager_id === "null") {
                     update_data.manager_id = null;
@@ -451,7 +462,7 @@ function updateUser(req, res) {
                     update_data.manager_id = parsedManagerId;
                 }
             }
-            if (is_active !== undefined && is_active !== "") {
+            if (isActorAdmin && is_active !== undefined && is_active !== "") {
                 update_data.is_active =
                     is_active === true || String(is_active).toLowerCase() === "true";
             }
@@ -466,7 +477,7 @@ function updateUser(req, res) {
             if (req.file) {
                 if (existing_user.avatar) {
                     const filePath = existing_user.avatar.replace(`${process.env.BACKBLAZE_BUCKET_URL}/`, "");
-                    yield (0, blackbaze_1.deleteFile)(filePath);
+                    yield (0, blackbaze_1.deleteFile)(filePath).catch(() => { });
                 }
                 const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
                 const avatarUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
@@ -656,7 +667,7 @@ function updateUserStatus(req, res) {
             res.status(200).json({
                 success: true,
                 message: `User status updated to ${updatedUser.is_active ? "active" : "inactive"}`,
-                data: updatedUser,
+                data: formatUserAvatar(updatedUser),
             });
         }
         catch (error) {

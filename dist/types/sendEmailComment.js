@@ -22,6 +22,7 @@ const prisma = new client_1.PrismaClient();
 class EmailService {
     constructor(logInst = 1) {
         this.transporter = null;
+        this.transportKey = null;
         this.cachedConfig = null;
         this.configFetchedAt = 0;
         this.logInst = logInst;
@@ -48,6 +49,17 @@ class EmailService {
                     : isGmailService
                         ? 465
                         : 587;
+                const nextTransportKey = `${emailConfiguration.smtp_server}:${smtpPort}:${emailConfiguration.username}:${emailConfiguration.password}`;
+                if (this.transporter && this.transportKey === nextTransportKey) {
+                    return;
+                }
+                if (this.transporter) {
+                    try {
+                        this.transporter.close();
+                    }
+                    catch (_c) { }
+                }
+                this.transportKey = nextTransportKey;
                 if (isGmailService) {
                     // ✅ Gmail-specific configuration - use direct SSL 465 when available for faster handshake
                     this.transporter = nodemailer_1.default.createTransport({
@@ -152,10 +164,20 @@ class EmailService {
             }
         });
     }
-    // ✅ Ensure transporter is ready before sending with proper null checks
+    // ✅ Ensure transporter is ready and synced with refreshed DB config
     ensureTransporter() {
         return __awaiter(this, void 0, void 0, function* () {
-            if (!this.transporter) {
+            var _a, _b;
+            const config = yield this.loadEmailConfiguration();
+            const isGmailService = ((_a = config.smtp_server) === null || _a === void 0 ? void 0 : _a.includes("gmail.com")) ||
+                ((_b = config.username) === null || _b === void 0 ? void 0 : _b.includes("@gmail.com"));
+            const smtpPort = config.smtp_port && config.smtp_port !== 993 && config.smtp_port !== 143
+                ? config.smtp_port
+                : isGmailService
+                    ? 465
+                    : 587;
+            const expectedKey = `${config.smtp_server}:${smtpPort}:${config.username}:${config.password}`;
+            if (!this.transporter || this.transportKey !== expectedKey) {
                 yield this.initializeTransporter();
             }
             if (!this.transporter) {
@@ -185,11 +207,10 @@ class EmailService {
             var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
             try {
                 const isSeparatedEmail = typeof comment === "string";
-                const isInternal = isSeparatedEmail
-                    ? true
-                    : (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === true ||
-                        (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === "true" ||
-                        ((comment === null || comment === void 0 ? void 0 : comment.mailInternal) === undefined && (comment === null || comment === void 0 ? void 0 : comment.is_internal) === true);
+                const isInternal = isSeparatedEmail ||
+                    (comment === null || comment === void 0 ? void 0 : comment.is_internal) === true ||
+                    (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === true ||
+                    (comment === null || comment === void 0 ? void 0 : comment.mailInternal) === "true";
                 const disableCustomerEmails = process.env.DISABLE_CUSTOMER_EMAILS === "true";
                 const assignedEmail = (_a = ticket === null || ticket === void 0 ? void 0 : ticket.agents_user) === null || _a === void 0 ? void 0 : _a.email;
                 const { userCcEmails, externalCcEmails } = this.partitionTicketCCs((ticket === null || ticket === void 0 ? void 0 : ticket.cc_of_ticket) || []);
@@ -228,7 +249,7 @@ class EmailService {
                 }
                 const config = yield this.loadEmailConfiguration();
                 const fromEmail = config.from_email || config.username || process.env.SMTP_USERNAME || "";
-                const fromName = config.from_name || "Doubleclick Consulting Limited";
+                const fromName = (config.from_name || "Doubleclick Consulting Limited").replace(/[\r\n"]+/g, "");
                 const domain = fromEmail.includes("@")
                     ? fromEmail.split("@")[1]
                     : "dcctz.com";
@@ -263,17 +284,42 @@ class EmailService {
                 const referencesHeader = referenceIds.length > 0
                     ? referenceIds.join(" ")
                     : parentMessageId;
-                const getImageMimeType = (fileName) => {
-                    const extension = fileName.toLowerCase().split(".").pop();
+                const getAttachmentMimeType = (fileName) => {
+                    const cleanName = fileName.split("?")[0].split("#")[0];
+                    const extension = cleanName.toLowerCase().split(".").pop();
                     const mimeTypes = {
                         jpg: "image/jpeg",
                         jpeg: "image/jpeg",
                         png: "image/png",
                         gif: "image/gif",
                         webp: "image/webp",
-                        svg: "image/svg+xml",
+                        pdf: "application/pdf",
+                        doc: "application/msword",
+                        docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        xls: "application/vnd.ms-excel",
+                        xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        ppt: "application/vnd.ms-powerpoint",
+                        pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                        txt: "text/plain",
+                        csv: "text/csv",
+                        zip: "application/zip",
                     };
-                    return mimeTypes[extension || "jpg"] || "image/jpeg";
+                    return mimeTypes[extension || ""] || "application/octet-stream";
+                };
+                const isAllowedAttachmentUrl = (rawUrl) => {
+                    try {
+                        const parsed = new URL(rawUrl);
+                        if (parsed.protocol !== "https:")
+                            return false;
+                        const bucketUrl = (process.env.BACKBLAZE_BUCKET_URL || "").trim();
+                        if (bucketUrl) {
+                            return parsed.origin === new URL(bucketUrl).origin;
+                        }
+                        return parsed.hostname.endsWith(".backblazeb2.com");
+                    }
+                    catch (_a) {
+                        return false;
+                    }
                 };
                 const imageUrls = Array.isArray(comment === null || comment === void 0 ? void 0 : comment.imageUrls)
                     ? comment.imageUrls
@@ -304,23 +350,39 @@ class EmailService {
                     })
                     : null;
                 const companyFooterHtml = (0, userSignature_1.formatCompanyFooterHtml)(companyFooter);
+                const MAX_OUTBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024;
                 const [downloadedAttachments, customerHtml, internalHtml] = yield Promise.all([
                     Promise.all(imageUrls.map((imageUrl, i) => __awaiter(this, void 0, void 0, function* () {
                         try {
-                            const response = yield fetch(imageUrl);
+                            if (!isAllowedAttachmentUrl(imageUrl)) {
+                                console.warn("⏭️ Skipping untrusted attachment URL:", imageUrl);
+                                return null;
+                            }
+                            const response = yield fetch(imageUrl, {
+                                signal: AbortSignal.timeout(15000),
+                            });
                             if (!response.ok)
                                 return null;
+                            const contentLength = Number(response.headers.get("content-length") || 0);
+                            if (contentLength > MAX_OUTBOUND_ATTACHMENT_BYTES) {
+                                console.warn("⏭️ Skipping oversized attachment:", imageUrl);
+                                return null;
+                            }
                             const buffer = Buffer.from(yield response.arrayBuffer());
-                            const fileName = imageUrl.split("/").pop() || `ticket_${ticket.id}_${i + 1}.jpg`;
+                            if (buffer.length > MAX_OUTBOUND_ATTACHMENT_BYTES)
+                                return null;
+                            const rawName = imageUrl.split("?")[0].split("#")[0].split("/").pop() ||
+                                `ticket_${ticket.id}_${i + 1}`;
+                            const fileName = decodeURIComponent(rawName).replace(/[\r\n"]/g, "_");
                             return {
                                 filename: fileName,
                                 content: buffer,
-                                contentType: getImageMimeType(fileName),
+                                contentType: getAttachmentMimeType(fileName),
                                 disposition: "attachment",
                             };
                         }
                         catch (err) {
-                            console.error("❌ Image download failed:", imageUrl, err);
+                            console.error("❌ Attachment download failed:", imageUrl, err);
                             return null;
                         }
                     }))),

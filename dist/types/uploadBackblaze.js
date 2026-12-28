@@ -110,11 +110,23 @@ exports.uploadToBackblaze = uploadToBackblaze;
 /**
  * Upload BASE64 image (from email)
  */
+const ALLOWED_INLINE_IMAGE_EXT = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+};
 const uploadBase64Image = (base64, mimeType, ticketNumber) => __awaiter(void 0, void 0, void 0, function* () {
+    const normalizedMime = (mimeType || "").trim().toLowerCase();
+    const ext = ALLOWED_INLINE_IMAGE_EXT[normalizedMime];
+    if (!ext) {
+        throw new Error(`Unsupported inline image type: ${mimeType}`);
+    }
+    const safeTicketFolder = (ticketNumber || "general").replace(/[^a-zA-Z0-9._-]/g, "_");
     const buffer = Buffer.from(base64, "base64");
-    const ext = mimeType.split("/")[1] || "png";
-    return (0, exports.uploadToBackblaze)(buffer, `email-image.${ext}`, mimeType, {
-        folder: `email-inline/${ticketNumber}`,
+    return (0, exports.uploadToBackblaze)(buffer, `email-image.${ext}`, normalizedMime, {
+        folder: `email-inline/${safeTicketFolder}`,
         processImage: false, // ❗ IMPORTANT: DO NOT crop email images
     });
 });

@@ -32,7 +32,11 @@ export function authenticateToken(
     return;
   }
 
-  const JWT_SECRET = process.env.JWT_SECRET || "SUPPORT_SECRET_KEY";
+  const JWT_SECRET = process.env.JWT_SECRET;
+  if (!JWT_SECRET) {
+    res.status(500).json({ error: "jwt_secret_not_configured" });
+    return;
+  }
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET) as JWTPayload;
@@ -50,15 +54,16 @@ export function authenticateToken(
 }
 
 async function getEffectiveRoleName(user: JWTPayload): Promise<string> {
-  const tokenRole = (user.role || user.role_name || "").trim();
-  if (tokenRole) return tokenRole;
   if (!user.id) return "";
   try {
     const dbUser = await prisma.users.findUnique({
-      where: { id: user.id },
-      select: { user_role: { select: { name: true } } },
+      where: { id: Number(user.id) },
+      select: { is_active: true, user_role: { select: { name: true } } },
     });
-    return (dbUser?.user_role?.name || "").trim();
+    if (!dbUser || dbUser.is_active === false) {
+      return "";
+    }
+    return (dbUser.user_role?.name || "").trim();
   } catch {
     return "";
   }
@@ -119,20 +124,20 @@ export function authorizeDepartment(...allowedDepartments: string[]) {
   };
 }
 
-export function requireAdmin(
+export async function requireAdmin(
   req: AuthRequest,
   res: Response,
   next: NextFunction
-): void {
-  authorizeRoles("admin")(req, res, next);
+): Promise<void> {
+  await authorizeRoles("admin")(req, res, next);
 }
 
-export function requireManagerOrAdmin(
+export async function requireManagerOrAdmin(
   req: AuthRequest,
   res: Response,
   next: NextFunction
-): void {
-  authorizeRoles("manager", "admin")(req, res, next);
+): Promise<void> {
+  await authorizeRoles("manager", "admin")(req, res, next);
 }
 
 export async function requireSelfOrAdmin(

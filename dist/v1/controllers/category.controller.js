@@ -74,6 +74,7 @@ exports.categoryController = {
                 });
                 if (!category) {
                     res.error("Category not found", 404);
+                    return;
                 }
                 res.success("Category fetched successfully", serializeCategory(category));
             }

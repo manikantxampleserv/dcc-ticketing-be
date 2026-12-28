@@ -25,13 +25,20 @@ const serializeCompany = (
   is_active: company.is_active ? "Y" : "N",
   ...(includeCreatedAt && { created_at: company.created_at }),
   ...(includeUpdatedAt && { updated_at: company.updated_at }),
-  customers: company.customers
-    ? {
-        id: company.customers.id,
-        first_name: company.customers.first_name,
-        last_name: company.customers.domain,
-      }
-    : undefined,
+  customers: Array.isArray(company.customers)
+    ? company.customers.map((c: any) => ({
+        id: c.id,
+        first_name: c.first_name,
+        last_name: c.last_name,
+        email: c.email,
+      }))
+    : company.customers
+      ? {
+          id: company.customers.id,
+          first_name: company.customers.first_name,
+          last_name: company.customers.last_name,
+        }
+      : undefined,
 });
 
 export const companyController = {

@@ -106,7 +106,7 @@ class SimpleEmailTicketSystem {
                     authTimeout: 20000,
                     tls: imapPort === 993,
                     keepalive: {
-                        interval: 500,
+                        interval: 10000,
                         idleInterval: 120000,
                         forceNoop: false,
                     },
@@ -574,11 +574,12 @@ class SimpleEmailTicketSystem {
                                         return;
                                     }
                                     const results = yield Promise.all(messagePromises);
+                                    const missingUidFailures = results.filter((r) => r.uid === null && !r.ok);
                                     const sorted = results
                                         .filter((r) => r.uid !== null)
                                         .sort((a, b) => a.uid - b.uid);
                                     let newLastUid = this.lastUid;
-                                    let allSucceeded = true;
+                                    let allSucceeded = missingUidFailures.length === 0;
                                     for (const r of sorted) {
                                         const uid = r.uid;
                                         if (r.ok) {
@@ -1080,17 +1081,33 @@ class SimpleEmailTicketSystem {
                     console.log(`📎 Processing ${email.attachments.length} attachment(s)`);
                     const maxSize = parseInt(process.env.MAX_ATTACHMENT_SIZE || "10485760", 10);
                     yield Promise.all(email.attachments.map((attachment) => attachmentUploadLimit(() => __awaiter(this, void 0, void 0, function* () {
-                        var _a;
+                        var _a, _b;
                         try {
                             const isInlineCid = Boolean(attachment.cid) &&
                                 attachment.contentDisposition === "inline";
-                            if (!isInlineCid &&
-                                !this.isAllowedFileType(attachment.filename || "", attachment.contentType || "")) {
+                            const mimeLower = (attachment.contentType || "")
+                                .trim()
+                                .toLowerCase();
+                            const allowedInlineMimes = new Set([
+                                "image/jpeg",
+                                "image/jpg",
+                                "image/png",
+                                "image/gif",
+                                "image/webp",
+                            ]);
+                            if (isInlineCid) {
+                                if (!allowedInlineMimes.has(mimeLower)) {
+                                    console.warn(`❌ Skipping disallowed inline attachment type: ${attachment.filename} (${mimeLower})`);
+                                    return;
+                                }
+                            }
+                            else if (!this.isAllowedFileType(attachment.filename || "", attachment.contentType || "")) {
                                 console.warn(`❌ Skipping disallowed file type: ${attachment.filename}`);
                                 return;
                             }
-                            if (attachment.size && attachment.size > maxSize) {
-                                console.warn(`❌ Skipping oversized file: ${attachment.filename} (${attachment.size} bytes)`);
+                            const actualSize = Math.max(Number(attachment.size) || 0, ((_a = attachment.content) === null || _a === void 0 ? void 0 : _a.length) || 0);
+                            if (actualSize > maxSize) {
+                                console.warn(`❌ Skipping oversized file: ${attachment.filename} (${actualSize} bytes)`);
                                 return;
                             }
                             const timestamp = Date.now();
@@ -1108,7 +1125,7 @@ class SimpleEmailTicketSystem {
                                 fileName,
                                 fileUrl,
                                 mimeType: attachment.contentType || "application/octet-stream",
-                                size: attachment.size || ((_a = attachment.content) === null || _a === void 0 ? void 0 : _a.length) || 0,
+                                size: attachment.size || ((_b = attachment.content) === null || _b === void 0 ? void 0 : _b.length) || 0,
                                 uploadedAt: new Date(),
                             });
                         }
@@ -1213,7 +1230,7 @@ class SimpleEmailTicketSystem {
                     originalMessageId: emailMessageId,
                 })
                     .then((systemMessageId) => __awaiter(this, void 0, void 0, function* () {
-                    if (systemMessageId) {
+                    if (systemMessageId && !createdTicket.email_thread_id) {
                         yield postCreatePromise;
                         yield prisma.tickets.update({
                             where: { id: createdTicket.id },
@@ -1332,8 +1349,12 @@ class SimpleEmailTicketSystem {
             "text/csv",
         ];
         const extension = path_1.default.extname(filename).toLowerCase();
-        return (allowedExtensions.includes(extension) ||
-            allowedMimeTypes.includes(mimeType));
+        const normalizedMime = (mimeType || "").trim().toLowerCase();
+        const extAllowed = allowedExtensions.includes(extension);
+        const mimeAllowed = allowedMimeTypes.includes(normalizedMime) ||
+            normalizedMime === "application/octet-stream" ||
+            normalizedMime === "";
+        return extAllowed && mimeAllowed;
     }
     cleanSubject(subject) {
         return (subject
@@ -1352,6 +1373,8 @@ class SimpleEmailTicketSystem {
                         email: true,
                         first_name: true,
                         last_name: true,
+                        company_id: true,
+                        support_type: true,
                     },
                 });
             }

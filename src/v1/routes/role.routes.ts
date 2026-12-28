@@ -1,4 +1,4 @@
-import { authenticateToken } from "../../middlewares/auth";
+import { authenticateToken, requireAdmin } from "../../middlewares/auth";
 import { roleController } from "../controllers/role.controller";
 import { Router } from "express";
 import { validate } from "../../middlewares/validate";
@@ -12,6 +12,7 @@ const router = Router();
 router.post(
   "/role",
   authenticateToken,
+  requireAdmin,
   createRoleValidation,
   validate,
   roleController.createRole
@@ -24,16 +25,23 @@ router.get("/role", authenticateToken, roleController.getAllRole);
 router.put(
   "/role/:id",
   authenticateToken,
+  requireAdmin,
   updateRoleValidation,
   validate,
   roleController.updateRole
 );
 
-router.delete("/role/:id", authenticateToken, roleController.deleteRole);
+router.delete(
+  "/role/:id",
+  authenticateToken,
+  requireAdmin,
+  roleController.deleteRole
+);
 
 router.get(
   "/role-permissions",
   authenticateToken,
+  requireAdmin,
   roleController.getRolePermissions
 );
 
@@ -46,6 +54,7 @@ router.get(
 router.put(
   "/role-permissions/:roleId",
   authenticateToken,
+  requireAdmin,
   roleController.updateRolePermissions
 );
 

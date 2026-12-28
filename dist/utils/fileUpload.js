@@ -8,7 +8,7 @@ exports.handleUploadErrors = exports.uploadMixedFields = exports.uploadMultipleF
 const multer_1 = __importDefault(require("multer"));
 const path_1 = __importDefault(require("path"));
 const allowedFileTypes = {
-    images: [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"],
+    images: [".jpg", ".jpeg", ".png", ".gif", ".webp"],
     documents: [
         ".pdf",
         ".doc",
@@ -38,7 +38,9 @@ const multerConfig = (0, multer_1.default)({
     fileFilter: (req, file, cb) => {
         // Get allowed types from request params or default to 'all'
         const fileType = req.params.fileType || "all";
-        const allowedExtensions = allowedFileTypes[fileType] || allowedFileTypes.all;
+        const allowedExtensions = Object.prototype.hasOwnProperty.call(allowedFileTypes, fileType)
+            ? allowedFileTypes[fileType]
+            : allowedFileTypes.all;
         const fileExtension = path_1.default.extname(file.originalname).toLowerCase();
         if (allowedExtensions.length === 0 ||
             allowedExtensions.includes(fileExtension)) {
@@ -72,7 +74,7 @@ const handleUploadErrors = (error, req, res, next) => {
         let message = "File upload error";
         switch (error.code) {
             case "LIMIT_FILE_SIZE":
-                message = "File too large. Maximum size is 50MB";
+                message = "File too large. Maximum size is 5MB";
                 break;
             case "LIMIT_FILE_COUNT":
                 message = "Too many files. Maximum is 10 files";
@@ -89,7 +91,7 @@ const handleUploadErrors = (error, req, res, next) => {
             code: error.code,
         });
     }
-    else if (error.code === "INVALID_FILE_TYPE") {
+    else if ((error === null || error === void 0 ? void 0 : error.code) === "INVALID_FILE_TYPE") {
         return res.status(400).json({
             success: false,
             message: error.message,

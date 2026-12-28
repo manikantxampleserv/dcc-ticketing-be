@@ -1,15 +1,24 @@
 import { Request, Response } from "express";
-import { PrismaClient } from "@prisma/client";
+import prisma from "../../utils/prisma.config";
 import { isPrivilegedRoleName } from "../../utils/rolePermissions";
-
-const prisma = new PrismaClient();
 
 /** Helpers */
 function parseDateRange(query: Record<string, any>) {
-  const to = query.to ? new Date(String(query.to)) : new Date();
-  const from = query.from
+  const rawTo = query.to ? new Date(String(query.to)) : new Date();
+  const to = isNaN(rawTo.getTime()) ? new Date() : rawTo;
+  const rawFrom = query.from
     ? new Date(String(query.from))
     : new Date(to.getTime() - 1000 * 60 * 60 * 24 * 30); // default 30 days
+  let from = isNaN(rawFrom.getTime())
+    ? new Date(to.getTime() - 1000 * 60 * 60 * 24 * 30)
+    : rawFrom;
+  if (from > to) {
+    from = new Date(to.getTime() - 1000 * 60 * 60 * 24 * 30);
+  }
+  const maxSpanMs = 1000 * 60 * 60 * 24 * 366 * 2;
+  if (to.getTime() - from.getTime() > maxSpanMs) {
+    from = new Date(to.getTime() - maxSpanMs);
+  }
   // normalize to start/end of day (UTC)
   from.setUTCHours(0, 0, 0, 0);
   to.setUTCHours(23, 59, 59, 999);
@@ -73,10 +82,36 @@ function isoDateKey(d: Date, interval: IntervalKey) {
  *  - isAdmin: boolean
  */
 async function getUserScope(req: Request) {
-  // 1) explicit query param overrides
+  const authUser = (req as any).user;
+  const authUserId = Number(authUser?.id);
+  if (!Number.isInteger(authUserId) || authUserId <= 0) {
+    return {
+      filter: null,
+      requestingUserId: null,
+      isAdmin: false,
+      error: "Authentication required",
+    };
+  }
+
+  const currentUser = await prisma.users.findUnique({
+    where: { id: authUserId },
+    include: { user_role: true },
+  });
+  if (!currentUser || currentUser.is_active === false) {
+    return {
+      filter: null,
+      requestingUserId: null,
+      isAdmin: false,
+      error: "Authenticated user not found",
+    };
+  }
+
+  const callerIsAdmin = isPrivilegedRoleName(currentUser.user_role?.name);
+
+  // Only privileged callers may inspect another user's dashboard via ?user_id=
   if (req.query.user_id) {
-    const userId = Number(req.query.user_id);
-    if (isNaN(userId)) {
+    const requestedId = Number(req.query.user_id);
+    if (!Number.isInteger(requestedId) || requestedId <= 0) {
       return {
         filter: null,
         requestingUserId: null,
@@ -84,44 +119,48 @@ async function getUserScope(req: Request) {
         error: "Invalid user_id",
       };
     }
-    const user = await prisma.users.findUnique({
-      where: { id: userId },
-      include: { user_role: true },
-    });
-    if (!user)
+
+    if (!callerIsAdmin && requestedId !== currentUser.id) {
+      return {
+        filter: { assigned_agent_id: currentUser.id },
+        requestingUserId: currentUser.id,
+        isAdmin: false,
+        error: null,
+      };
+    }
+
+    const targetUser =
+      requestedId === currentUser.id
+        ? currentUser
+        : await prisma.users.findUnique({
+            where: { id: requestedId },
+            include: { user_role: true },
+          });
+    if (!targetUser) {
       return {
         filter: null,
         requestingUserId: null,
         isAdmin: false,
         error: "User not found",
       };
-    const isAdmin = isPrivilegedRoleName(user.user_role?.name);
-    const filter = isAdmin ? {} : { assigned_agent_id: user.id };
-    return { filter, requestingUserId: user.id, isAdmin, error: null };
+    }
+    const targetIsAdmin = isPrivilegedRoleName(targetUser.user_role?.name);
+    const filter = targetIsAdmin ? {} : { assigned_agent_id: targetUser.id };
+    return {
+      filter,
+      requestingUserId: targetUser.id,
+      isAdmin: targetIsAdmin,
+      error: null,
+    };
   }
 
-  // 2) try req.user (populated by auth middleware)
-  // @ts-ignore - allow custom user on Request
-  const authUser = (req as any).user;
-  if (authUser && authUser.id) {
-    const user = await prisma.users.findUnique({
-      where: { id: Number(authUser.id) },
-      include: { user_role: true },
-    });
-    if (!user)
-      return {
-        filter: null,
-        requestingUserId: null,
-        isAdmin: false,
-        error: "Authenticated user not found",
-      };
-    const isAdmin = isPrivilegedRoleName(user.user_role?.name);
-    const filter = isAdmin ? {} : { assigned_agent_id: user.id };
-    return { filter, requestingUserId: user.id, isAdmin, error: null };
-  }
-
-  // 3) no user info => treat as global/admin access (safe fallback)
-  return { filter: {}, requestingUserId: null, isAdmin: true, error: null };
+  const filter = callerIsAdmin ? {} : { assigned_agent_id: currentUser.id };
+  return {
+    filter,
+    requestingUserId: currentUser.id,
+    isAdmin: callerIsAdmin,
+    error: null,
+  };
 }
 
 export const dashboardController = {

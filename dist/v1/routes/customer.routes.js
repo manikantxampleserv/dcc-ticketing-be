@@ -10,7 +10,19 @@ const multer_1 = __importDefault(require("multer"));
 const validate_1 = require("../../middlewares/validate");
 const customer_validator_1 = require("../validators/customer.validator");
 const router = (0, express_1.Router)();
-const excelUpload = (0, multer_1.default)({ storage: multer_1.default.memoryStorage() });
+const excelUpload = (0, multer_1.default)({
+    storage: multer_1.default.memoryStorage(),
+    limits: { fileSize: 10 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+        const allowedExt = /\.(xlsx|xls|csv)$/i;
+        if (allowedExt.test(file.originalname || "")) {
+            cb(null, true);
+        }
+        else {
+            cb(new Error("Only .xlsx, .xls, and .csv files are allowed"));
+        }
+    },
+});
 router.post("/customers", auth_1.authenticateToken, customer_validator_1.createCustomerValidation, validate_1.validate, customer_controller_1.customerController.createCustomer);
 router.get("/customers/:id/report", auth_1.authenticateToken, customer_controller_1.customerController.getCustomerReport);
 router.get("/customers/:id/tickets", auth_1.authenticateToken, customer_controller_1.customerController.getCustomerTickets);

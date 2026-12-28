@@ -175,7 +175,7 @@ class SimpleEmailTicketSystem {
         authTimeout: 20000,
         tls: imapPort === 993,
         keepalive: {
-          interval: 500,
+          interval: 10000,
           idleInterval: 120000,
           forceNoop: false,
         },
@@ -760,12 +760,15 @@ class SimpleEmailTicketSystem {
                 }
 
                 const results = await Promise.all(messagePromises);
+                const missingUidFailures = results.filter(
+                  (r) => r.uid === null && !r.ok,
+                );
                 const sorted = results
                   .filter((r) => r.uid !== null)
                   .sort((a, b) => (a.uid as number) - (b.uid as number));
 
                 let newLastUid = this.lastUid;
-                let allSucceeded = true;
+                let allSucceeded = missingUidFailures.length === 0;
 
                 for (const r of sorted) {
                   const uid = r.uid as number;
@@ -1468,9 +1471,25 @@ class SimpleEmailTicketSystem {
                 const isInlineCid =
                   Boolean(attachment.cid) &&
                   attachment.contentDisposition === "inline";
+                const mimeLower = (attachment.contentType || "")
+                  .trim()
+                  .toLowerCase();
+                const allowedInlineMimes = new Set([
+                  "image/jpeg",
+                  "image/jpg",
+                  "image/png",
+                  "image/gif",
+                  "image/webp",
+                ]);
 
-                if (
-                  !isInlineCid &&
+                if (isInlineCid) {
+                  if (!allowedInlineMimes.has(mimeLower)) {
+                    console.warn(
+                      `❌ Skipping disallowed inline attachment type: ${attachment.filename} (${mimeLower})`,
+                    );
+                    return;
+                  }
+                } else if (
                   !this.isAllowedFileType(
                     attachment.filename || "",
                     attachment.contentType || "",
@@ -1482,9 +1501,13 @@ class SimpleEmailTicketSystem {
                   return;
                 }
 
-                if (attachment.size && attachment.size > maxSize) {
+                const actualSize = Math.max(
+                  Number(attachment.size) || 0,
+                  attachment.content?.length || 0,
+                );
+                if (actualSize > maxSize) {
                   console.warn(
-                    `❌ Skipping oversized file: ${attachment.filename} (${attachment.size} bytes)`,
+                    `❌ Skipping oversized file: ${attachment.filename} (${actualSize} bytes)`,
                   );
                   return;
                 }
@@ -1662,7 +1685,7 @@ class SimpleEmailTicketSystem {
         originalMessageId: emailMessageId,
       })
         .then(async (systemMessageId) => {
-          if (systemMessageId) {
+          if (systemMessageId && !createdTicket.email_thread_id) {
             await postCreatePromise;
             await prisma.tickets.update({
               where: { id: createdTicket.id },
@@ -1807,10 +1830,13 @@ class SimpleEmailTicketSystem {
     ];
 
     const extension = path.extname(filename).toLowerCase();
-    return (
-      allowedExtensions.includes(extension) ||
-      allowedMimeTypes.includes(mimeType)
-    );
+    const normalizedMime = (mimeType || "").trim().toLowerCase();
+    const extAllowed = allowedExtensions.includes(extension);
+    const mimeAllowed =
+      allowedMimeTypes.includes(normalizedMime) ||
+      normalizedMime === "application/octet-stream" ||
+      normalizedMime === "";
+    return extAllowed && mimeAllowed;
   }
 
   private cleanSubject(subject: string): string {
@@ -1832,6 +1858,8 @@ class SimpleEmailTicketSystem {
           email: true,
           first_name: true,
           last_name: true,
+          company_id: true,
+          support_type: true,
         },
       });
     } catch (error) {

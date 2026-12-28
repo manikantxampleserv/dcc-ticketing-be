@@ -119,16 +119,29 @@ export const uploadToBackblaze = async (
 /**
  * Upload BASE64 image (from email)
  */
+const ALLOWED_INLINE_IMAGE_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
+
 export const uploadBase64Image = async (
   base64: string,
   mimeType: string,
   ticketNumber: string
 ): Promise<string> => {
+  const normalizedMime = (mimeType || "").trim().toLowerCase();
+  const ext = ALLOWED_INLINE_IMAGE_EXT[normalizedMime];
+  if (!ext) {
+    throw new Error(`Unsupported inline image type: ${mimeType}`);
+  }
+  const safeTicketFolder = (ticketNumber || "general").replace(/[^a-zA-Z0-9._-]/g, "_");
   const buffer = Buffer.from(base64, "base64");
-  const ext = mimeType.split("/")[1] || "png";
 
-  return uploadToBackblaze(buffer, `email-image.${ext}`, mimeType, {
-    folder: `email-inline/${ticketNumber}`,
+  return uploadToBackblaze(buffer, `email-image.${ext}`, normalizedMime, {
+    folder: `email-inline/${safeTicketFolder}`,
     processImage: false, // ❗ IMPORTANT: DO NOT crop email images
   });
 };

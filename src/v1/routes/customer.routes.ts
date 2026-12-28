@@ -9,7 +9,18 @@ import {
 } from "../../v1/validators/customer.validator";
 
 const router = Router();
-const excelUpload = multer({ storage: multer.memoryStorage() });
+const excelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    const allowedExt = /\.(xlsx|xls|csv)$/i;
+    if (allowedExt.test(file.originalname || "")) {
+      cb(null, true);
+    } else {
+      cb(new Error("Only .xlsx, .xls, and .csv files are allowed"));
+    }
+  },
+});
 
 router.post(
   "/customers",

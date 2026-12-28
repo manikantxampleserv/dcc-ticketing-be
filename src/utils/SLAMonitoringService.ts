@@ -13,26 +13,55 @@ const prisma = new PrismaClient();
 export class BusinessHoursAwareSLAMonitoringService {
   // Prevent duplicate notifications per SLA event
   private static sentNotifications = new Set<string>();
+  private static started = false;
+  private static runningAll = false;
+  private static runningBusiness = false;
+  private static runningCritical = false;
 
   // 1. Start monitoring
   static startMonitoring() {
+    if (this.started) return;
+    this.started = true;
+
     // All tickets every 5 minutes
-    cron.schedule("*/5 * * * *", () => this.monitorAllActiveTickets());
+    cron.schedule("*/5 * * * *", async () => {
+      if (this.runningAll) return;
+      this.runningAll = true;
+      try {
+        await this.monitorAllActiveTickets();
+      } catch (err) {
+        console.error("❌ monitorAllActiveTickets failed:", err);
+      } finally {
+        this.runningAll = false;
+      }
+    });
 
     // Business‐hours only every 2 minutes
     cron.schedule("*/2 * * * *", async () => {
-      if (await this.isCurrentlyBusinessHours()) {
-        await this.monitorBusinessHoursSLAs();
+      if (this.runningBusiness) return;
+      this.runningBusiness = true;
+      try {
+        if (await this.isCurrentlyBusinessHours()) {
+          await this.monitorBusinessHoursSLAs();
+        }
+      } catch (err) {
+        console.error("❌ monitorBusinessHoursSLAs failed:", err);
+      } finally {
+        this.runningBusiness = false;
       }
     });
-    //     cron.schedule("*/10 * * * *", async () => {
-    //   console.log("Running Zendesk Import Cron");
-    // await ZendeskTicketImportService.importTickets();
-    // });
 
     // Critical tickets every minute in business hours (or 24/7 if configured)
     cron.schedule("* * * * *", async () => {
-      await this.monitorCriticalTickets();
+      if (this.runningCritical) return;
+      this.runningCritical = true;
+      try {
+        await this.monitorCriticalTickets();
+      } catch (err) {
+        console.error("❌ monitorCriticalTickets failed:", err);
+      } finally {
+        this.runningCritical = false;
+      }
     });
 
     // Prevent unbounded growth of in-memory notification dedup set
@@ -698,14 +727,24 @@ export class BusinessHoursAwareSLAMonitoringService {
         ) * 3600
       : Math.max(0, (now.getTime() - startFrom.getTime()) / 1000);
 
+    const pausedClaim = await prisma.tickets.updateMany({
+      where: {
+        id: ticketId,
+        sla_status: { not: "Paused" },
+      },
+      data: {
+        sla_status: "Paused",
+        sla_paused_at: now,
+      },
+    });
+    if (pausedClaim.count === 0) return;
+
     await prisma.$transaction([
       prisma.tickets.update({
         where: { id: ticketId },
         data: {
-          sla_status: "Paused",
           sla_taken_time_sec:
             (ticket.sla_taken_time_sec || 0) + Math.floor(usedSeconds),
-          sla_paused_at: now,
         },
       }),
       prisma.sla_history.updateMany({
@@ -731,22 +770,26 @@ export class BusinessHoursAwareSLAMonitoringService {
   static async resumeTicketSLA(ticketId: number) {
     const now = new Date();
 
+    const resumeClaim = await prisma.tickets.updateMany({
+      where: { id: ticketId, sla_status: "Paused" },
+      data: { sla_status: "Within" },
+    });
+    if (resumeClaim.count === 0) return;
+
     const ticket = await prisma.tickets.findUnique({
       where: { id: ticketId },
       include: {
-        ticket_sla_history: {
-          where: { status: "Pending" },
-        },
+        ticket_sla_history: true,
         sla_priority: true,
       },
     });
 
-    if (!ticket || ticket.sla_status !== "Paused") return;
+    if (!ticket) return;
 
     const pr = ticket.sla_priority;
     let updatedResolutionDeadline: Date | undefined;
 
-    for (const sla of ticket.ticket_sla_history) {
+    for (const sla of ticket.ticket_sla_history.filter((s) => s.status === "Pending")) {
       const pauseStart = sla.paused_at || ticket.sla_paused_at;
       if (!pauseStart) continue;
 
@@ -771,7 +814,7 @@ export class BusinessHoursAwareSLAMonitoringService {
 
       const newTarget = new Date(sla.target_time.getTime() + extensionMs);
 
-      if (sla.sla_type === "Resolution") {
+      if (String(sla.sla_type || "").toLowerCase() === "resolution") {
         updatedResolutionDeadline = newTarget;
       }
 
@@ -784,10 +827,14 @@ export class BusinessHoursAwareSLAMonitoringService {
       });
     }
 
+    const hasBreached = ticket.ticket_sla_history.some(
+      (s) => String(s.status || "").toLowerCase() === "breached",
+    );
+
     await prisma.tickets.update({
       where: { id: ticketId },
       data: {
-        sla_status: "Within",
+        sla_status: hasBreached ? "Breached" : "Within",
         sla_paused_at: null,
         ...(updatedResolutionDeadline
           ? { sla_deadline: updatedResolutionDeadline }

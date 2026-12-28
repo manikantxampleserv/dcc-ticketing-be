@@ -21,7 +21,7 @@ const sanitizeName = (str) => str.replace(/\s+/g, "_");
 // Test direct authentication function
 const testDirectAuth = () => __awaiter(void 0, void 0, void 0, function* () {
     const credentials = Buffer.from(`${process.env.BACKBLAZE_B2_KEY_ID}:${process.env.BACKBLAZE_B2_APPLICATION_KEY}`).toString("base64");
-    console.log("Testing direct auth with credentials:", process.env.BACKBLAZE_B2_APPLICATION_KEY);
+    console.log("Testing direct auth (key configured):", Boolean(process.env.BACKBLAZE_B2_KEY_ID && process.env.BACKBLAZE_B2_APPLICATION_KEY));
     try {
         const res = yield axios_1.default.get("https://api.backblazeb2.com/b2api/v2/b2_authorize_account", {
             headers: {

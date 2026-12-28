@@ -44,7 +44,7 @@ function getFeedback(req, res) {
                 res.status(400).send("Feedback link expired or invalid.");
                 return;
             }
-            if ((payload === null || payload === void 0 ? void 0 : payload.purpose) && payload.purpose !== "ticket_feedback") {
+            if ((payload === null || payload === void 0 ? void 0 : payload.purpose) !== "ticket_feedback") {
                 res.status(400).send("Invalid feedback link.");
                 return;
             }
@@ -517,10 +517,10 @@ function getFeedback(req, res) {
             console.error(err);
             const status = Number(err === null || err === void 0 ? void 0 : err.status) ||
                 (/Ticket not found/i.test(err === null || err === void 0 ? void 0 : err.message) ? 400 : 500);
-            const msg = (err === null || err === void 0 ? void 0 : err.message) && typeof err.message === "string"
+            const msg = status < 500 && (err === null || err === void 0 ? void 0 : err.message) && typeof err.message === "string"
                 ? err.message
                 : "Something went wrong.";
-            res.status(status).send(msg);
+            res.status(status).type("text/plain").send(msg);
         }
     });
 }

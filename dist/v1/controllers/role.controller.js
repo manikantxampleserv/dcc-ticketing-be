@@ -26,7 +26,9 @@ const pagination_1 = require("../../utils/pagination");
 const express_validator_1 = require("express-validator");
 const rolePermissions_1 = require("../../utils/rolePermissions");
 const prisma = new client_1.PrismaClient();
-const serializeRole = (role, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign({ id: role.id, name: role.name, is_active: Boolean(role.is_active) }, (includeCreatedAt && { created_at: role.created_at })), (includeUpdatedAt && { updated_at: role.updated_at })));
+const serializeRole = (role, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign({ id: role.id, name: role.name, is_active: role.is_active === true ||
+        String(role.is_active || "").trim().toUpperCase() === "Y" ||
+        String(role.is_active || "").trim().toLowerCase() === "true" }, (includeCreatedAt && { created_at: role.created_at })), (includeUpdatedAt && { updated_at: role.updated_at })));
 exports.roleController = {
     createRole(req, res) {
         return __awaiter(this, void 0, void 0, function* () {

@@ -36,7 +36,7 @@ router.get(
 router.get(
   "/notifications/user/:userId/unread-count",
   authenticateToken,
-  notificationController.updateNotificationSettings
+  notificationController.getUnreadCount
 );
 
 export default router;

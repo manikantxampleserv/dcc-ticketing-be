@@ -28,7 +28,11 @@ function authenticateToken(req, res, next) {
         res.status(401).json({ error: "access_token_missing" });
         return;
     }
-    const JWT_SECRET = process.env.JWT_SECRET || "SUPPORT_SECRET_KEY";
+    const JWT_SECRET = process.env.JWT_SECRET;
+    if (!JWT_SECRET) {
+        res.status(500).json({ error: "jwt_secret_not_configured" });
+        return;
+    }
     try {
         const decoded = jsonwebtoken_1.default.verify(token, JWT_SECRET);
         req.user = decoded;
@@ -49,17 +53,17 @@ function authenticateToken(req, res, next) {
 function getEffectiveRoleName(user) {
     return __awaiter(this, void 0, void 0, function* () {
         var _a;
-        const tokenRole = (user.role || user.role_name || "").trim();
-        if (tokenRole)
-            return tokenRole;
         if (!user.id)
             return "";
         try {
             const dbUser = yield prisma_config_1.default.users.findUnique({
-                where: { id: user.id },
-                select: { user_role: { select: { name: true } } },
+                where: { id: Number(user.id) },
+                select: { is_active: true, user_role: { select: { name: true } } },
             });
-            return (((_a = dbUser === null || dbUser === void 0 ? void 0 : dbUser.user_role) === null || _a === void 0 ? void 0 : _a.name) || "").trim();
+            if (!dbUser || dbUser.is_active === false) {
+                return "";
+            }
+            return (((_a = dbUser.user_role) === null || _a === void 0 ? void 0 : _a.name) || "").trim();
         }
         catch (_b) {
             return "";
@@ -107,10 +111,14 @@ function authorizeDepartment(...allowedDepartments) {
     };
 }
 function requireAdmin(req, res, next) {
-    authorizeRoles("admin")(req, res, next);
+    return __awaiter(this, void 0, void 0, function* () {
+        yield authorizeRoles("admin")(req, res, next);
+    });
 }
 function requireManagerOrAdmin(req, res, next) {
-    authorizeRoles("manager", "admin")(req, res, next);
+    return __awaiter(this, void 0, void 0, function* () {
+        yield authorizeRoles("manager", "admin")(req, res, next);
+    });
 }
 function requireSelfOrAdmin(req, res, next) {
     return __awaiter(this, void 0, void 0, function* () {

@@ -12,7 +12,7 @@ interface FileTypeConfig {
 }
 
 const allowedFileTypes: FileTypeConfig = {
-  images: [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"],
+  images: [".jpg", ".jpeg", ".png", ".gif", ".webp"],
   documents: [
     ".pdf",
     ".doc",
@@ -48,8 +48,12 @@ const multerConfig = multer({
   ) => {
     // Get allowed types from request params or default to 'all'
     const fileType = (req.params.fileType as keyof FileTypeConfig) || "all";
-    const allowedExtensions =
-      allowedFileTypes[fileType] || allowedFileTypes.all;
+    const allowedExtensions = Object.prototype.hasOwnProperty.call(
+      allowedFileTypes,
+      fileType
+    )
+      ? allowedFileTypes[fileType]
+      : allowedFileTypes.all;
 
     const fileExtension = path.extname(file.originalname).toLowerCase();
 
@@ -100,7 +104,7 @@ export const handleUploadErrors = (
 
     switch (error.code) {
       case "LIMIT_FILE_SIZE":
-        message = "File too large. Maximum size is 50MB";
+        message = "File too large. Maximum size is 5MB";
         break;
       case "LIMIT_FILE_COUNT":
         message = "Too many files. Maximum is 10 files";
@@ -117,7 +121,7 @@ export const handleUploadErrors = (
       message,
       code: error.code,
     });
-  } else if (error.code === "INVALID_FILE_TYPE") {
+  } else if (error?.code === "INVALID_FILE_TYPE") {
     return res.status(400).json({
       success: false,
       message: error.message,

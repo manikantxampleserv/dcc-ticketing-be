@@ -81,7 +81,7 @@ function ensureCompanyFooterColumn() {
  */
 function resolveCompanyField(field_1, _a) {
     return __awaiter(this, arguments, void 0, function* (field, { companyId, requesterEmail, }) {
-        var _b, _c, _d, _e, _f, _g, _h, _j;
+        var _b, _c, _d, _e, _f, _g;
         if (field === "signature") {
             yield ensureCompanySignatureColumn();
         }
@@ -145,25 +145,8 @@ function resolveCompanyField(field_1, _a) {
                         return domainVal;
                 }
             }
-            const defaultRows = field === "signature"
-                ? yield prisma_config_1.default.$queryRaw `
-            SELECT TOP 1 signature AS val
-            FROM companies
-            WHERE (is_active = 1 OR is_active IS NULL)
-              AND signature IS NOT NULL
-              AND LTRIM(RTRIM(CAST(signature AS NVARCHAR(MAX)))) <> ''
-            ORDER BY id ASC
-          `
-                : yield prisma_config_1.default.$queryRaw `
-            SELECT TOP 1 footer AS val
-            FROM companies
-            WHERE (is_active = 1 OR is_active IS NULL)
-              AND footer IS NOT NULL
-              AND LTRIM(RTRIM(CAST(footer AS NVARCHAR(MAX)))) <> ''
-            ORDER BY id ASC
-          `;
-            const defaultVal = (_j = (_h = defaultRows === null || defaultRows === void 0 ? void 0 : defaultRows[0]) === null || _h === void 0 ? void 0 : _h.val) === null || _j === void 0 ? void 0 : _j.trim();
-            return defaultVal || null;
+            // Do not fall back to another unrelated company's branding when no match exists
+            return null;
         }
         catch (err) {
             console.warn(`⚠️ Failed to load company ${field}:`, err);

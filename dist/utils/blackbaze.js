@@ -78,6 +78,14 @@ function uploadFile(fileBuffer, fileName, mimeType) {
         return `${process.env.BACKBLAZE_BUCKET_URL}/${fileName}`;
     });
 }
+function safeDecodeUriComponent(value) {
+    try {
+        return decodeURIComponent(value);
+    }
+    catch (_a) {
+        return value;
+    }
+}
 function extractBackblazeFileName(filePathOrUrl) {
     if (!filePathOrUrl || typeof filePathOrUrl !== "string")
         return null;
@@ -86,7 +94,7 @@ function extractBackblazeFileName(filePathOrUrl) {
         return null;
     const bucketUrl = (process.env.BACKBLAZE_BUCKET_URL || "").replace(/\/+$/, "");
     if (bucketUrl && trimmed.startsWith(`${bucketUrl}/`)) {
-        return decodeURIComponent(trimmed.slice(bucketUrl.length + 1));
+        return safeDecodeUriComponent(trimmed.slice(bucketUrl.length + 1));
     }
     if (/^https?:\/\//i.test(trimmed)) {
         try {
@@ -107,13 +115,13 @@ function extractBackblazeFileName(filePathOrUrl) {
             else if (bucketName && pathname.startsWith(`${bucketName}/`)) {
                 pathname = pathname.slice(`${bucketName}/`.length);
             }
-            return pathname ? decodeURIComponent(pathname) : null;
+            return pathname ? safeDecodeUriComponent(pathname) : null;
         }
         catch (_a) {
             return null;
         }
     }
-    return decodeURIComponent(trimmed.replace(/^\/+/, ""));
+    return safeDecodeUriComponent(trimmed.replace(/^\/+/, ""));
 }
 function extractAttachmentUrls(raw) {
     if (!raw || typeof raw !== "string")

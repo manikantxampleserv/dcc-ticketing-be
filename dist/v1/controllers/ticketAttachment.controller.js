@@ -134,28 +134,15 @@ exports.ticketAttachmentController = {
         return __awaiter(this, void 0, void 0, function* () {
             try {
                 const id = Number(req.params.id);
-                const attachment = yield prisma.tickets.findUnique({
+                if (!Number.isInteger(id) || id <= 0) {
+                    res.error("Invalid attachment ID", 400);
+                    return;
+                }
+                const attachment = yield prisma.ticket_attachments.findUnique({
                     where: { id },
-                    select: {
-                        ticket_attachments: {
-                            select: {
-                                ticket_id: true,
-                                response_id: true,
-                                file_name: true,
-                                original_file_name: true,
-                                file_path: true,
-                                file_size: true,
-                                content_type: true,
-                                file_hash: true,
-                                uploaded_by: true,
-                                uploaded_by_type: true,
-                                is_public: true,
-                                virus_scanned: true,
-                                scan_result: true,
-                                created_at: true,
-                                users: true,
-                            },
-                        },
+                    include: {
+                        tickets: true,
+                        users: true,
                     },
                 });
                 if (!attachment) {

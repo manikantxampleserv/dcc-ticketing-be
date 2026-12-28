@@ -264,6 +264,7 @@
 // // Start the server
 // startServer();
 
+import jwt from "jsonwebtoken";
 import { createServer } from "http";
 import { Server as SocketIOServer } from "socket.io";
 import { main } from "./types/email";
@@ -272,7 +273,6 @@ loadEnv();
 
 import { createApp } from "./app";
 import logger from "./config/logger";
-import slaMonitor from "../src/types/slaMonitorService";
 import notificationService from "./v1/services/notification";
 import { setSocketIO } from "./utils/realtime";
 // import { SimpleEmailTicketSystem } from "../src/types/email";
@@ -316,19 +316,51 @@ export const startServer = async () => {
       pingInterval: 25000,
     });
 
-    io.on("connection", (socket) => {
-      logger.info(`✅ Socket client connected: ${socket.id}`);
+    io.use((socket, next) => {
+      const secret = process.env.JWT_SECRET;
+      if (!secret) {
+        next(new Error("Authentication not configured"));
+        return;
+      }
+      const authHeader = socket.handshake.headers?.authorization;
+      const rawToken =
+        (typeof socket.handshake.auth?.token === "string"
+          ? socket.handshake.auth.token
+          : "") ||
+        (typeof authHeader === "string"
+          ? authHeader.replace(/^Bearer\s+/i, "")
+          : "");
+      if (!rawToken) {
+        next(new Error("Authentication required"));
+        return;
+      }
+      try {
+        const decoded = jwt.verify(rawToken, secret) as { id?: number | string };
+        const userId = Number(decoded?.id);
+        if (!Number.isInteger(userId) || userId <= 0) {
+          next(new Error("Invalid token"));
+          return;
+        }
+        socket.data.userId = userId;
+        next();
+      } catch {
+        next(new Error("Invalid or expired token"));
+      }
+    });
 
-      socket.on("join", (userId: number) => {
-        if (!userId) return;
-        const room = `user_${userId}`;
-        socket.join(room);
-        socket.emit("joined", { userId, room, socketId: socket.id });
+    io.on("connection", (socket) => {
+      const authUserId = Number(socket.data.userId);
+      const ownRoom = `user_${authUserId}`;
+      socket.join(ownRoom);
+      logger.info(`✅ Socket client connected: ${socket.id} (user ${authUserId})`);
+
+      socket.on("join", () => {
+        socket.join(ownRoom);
+        socket.emit("joined", { userId: authUserId, room: ownRoom, socketId: socket.id });
       });
 
-      socket.on("leave", (userId: number) => {
-        if (!userId) return;
-        socket.leave(`user_${userId}`);
+      socket.on("leave", () => {
+        socket.leave(ownRoom);
       });
 
       socket.on("disconnect", (reason) => {

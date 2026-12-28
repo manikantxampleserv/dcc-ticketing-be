@@ -2,6 +2,8 @@
 import cookieParser from "cookie-parser";
 import cors from "cors";
 import express, { Application } from "express";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
 import routes from "./routes";
 import { responseHandler } from "./middlewares/responseHandler";
 import { BusinessHoursAwareSLAMonitoringService } from "./utils/SLAMonitoringService";
@@ -9,6 +11,26 @@ import { BusinessHoursAwareSLAMonitoringService } from "./utils/SLAMonitoringSer
 export const createApp = (): Application => {
   // Create Express application
   const app = express();
+
+  // Security headers (CSP disabled because API serves JSON & styled feedback page)
+  app.use(
+    helmet({
+      contentSecurityPolicy: false,
+      crossOriginResourcePolicy: { policy: "cross-origin" },
+    })
+  );
+
+  // Rate limit authentication and password-reset endpoints against brute force
+  const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, message: "Too many attempts. Please try again later." },
+  });
+  app.use("/api/v1/auth/login", authLimiter);
+  app.use("/api/v1/forgot-password", authLimiter);
+  app.use("/api/v1/reset-password", authLimiter);
 
   // Middleware to parse JSON bodies
   app.use(express.json({ limit: "10mb" }));

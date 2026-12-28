@@ -39,8 +39,8 @@ const testDirectAuth = async (): Promise<void> => {
     `${process.env.BACKBLAZE_B2_KEY_ID}:${process.env.BACKBLAZE_B2_APPLICATION_KEY}`
   ).toString("base64");
   console.log(
-    "Testing direct auth with credentials:",
-    process.env.BACKBLAZE_B2_APPLICATION_KEY
+    "Testing direct auth (key configured):",
+    Boolean(process.env.BACKBLAZE_B2_KEY_ID && process.env.BACKBLAZE_B2_APPLICATION_KEY)
   );
   try {
     const res = await axios.get(

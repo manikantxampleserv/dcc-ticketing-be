@@ -6,8 +6,11 @@ import dotenv from "dotenv";
  * Loads environment variables from `.env`, checking cwd and project root
  * so IIS/iisnode runs work even when cwd differs from the app root.
  */
+let envLoaded = false;
+
 export function loadEnv(): void {
-  if (process.env.DATABASE_URL) return;
+  if (envLoaded) return;
+  envLoaded = true;
 
   const candidates = [
     path.resolve(process.cwd(), ".env"),

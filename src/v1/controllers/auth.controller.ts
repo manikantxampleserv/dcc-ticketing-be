@@ -31,7 +31,6 @@ export async function register(req: Request, res: Response): Promise<void> {
       password,
       first_name,
       last_name,
-      role_id = "Agent",
       department_id,
       phone,
     } = req.body;
@@ -41,6 +40,12 @@ export async function register(req: Request, res: Response): Promise<void> {
         error: "Missing required fields",
         required: ["username", "email", "password", "first_name", "last_name"],
       });
+      return;
+    }
+
+    const JWT_SECRET = process.env.JWT_SECRET;
+    if (!JWT_SECRET) {
+      res.status(500).json({ error: "Server auth configuration missing" });
       return;
     }
 
@@ -60,6 +65,22 @@ export async function register(req: Request, res: Response): Promise<void> {
       return;
     }
 
+    // Never trust client-supplied role_id on public registration; always resolve Agent role server-side
+    const defaultRole = await prisma.role.findFirst({
+      where: { name: "Agent" },
+      select: { id: true },
+    });
+    if (!defaultRole) {
+      res.status(500).json({ error: "Default Agent role is not configured" });
+      return;
+    }
+
+    const parsedDepartmentId = Number(department_id);
+    if (!Number.isInteger(parsedDepartmentId) || parsedDepartmentId <= 0) {
+      res.status(400).json({ error: "A valid department_id is required" });
+      return;
+    }
+
     const hashedPassword = await bcryptjs.hash(password, 10);
 
     const user = await prisma.users.create({
@@ -69,8 +90,8 @@ export async function register(req: Request, res: Response): Promise<void> {
         password_hash: hashedPassword,
         first_name,
         last_name,
-        role_id,
-        department_id,
+        role_id: defaultRole.id,
+        department_id: parsedDepartmentId,
         phone,
       },
       select: {
@@ -87,14 +108,14 @@ export async function register(req: Request, res: Response): Promise<void> {
       },
     });
 
-    const JWT_SECRET = process.env.JWT_SECRET || "SUPPORT_SECRET_KEY";
     const payload = {
       id: user.id,
       username: user.username,
       email: user.email,
       first_name: user.first_name,
       last_name: user.last_name,
-      role_id: user.role_id,
+      role_id_id: user.role_id,
+      role_name: "Agent",
       department_id: user.department_id,
     };
 
@@ -244,7 +265,14 @@ export async function login(req: Request, res: Response): Promise<void> {
       data: { last_login_at: new Date() },
     });
 
-    const JWT_SECRET = process.env.JWT_SECRET || "SUPPORT_SECRET_KEY";
+    const JWT_SECRET = process.env.JWT_SECRET;
+    if (!JWT_SECRET) {
+      res.status(500).json({
+        success: false,
+        message: "Server auth configuration missing.",
+      });
+      return;
+    }
     const jwtPayload = {
       id: user.id,
       username: user.username,

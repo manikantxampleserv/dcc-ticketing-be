@@ -70,6 +70,14 @@ export async function uploadFile(
   return `${process.env.BACKBLAZE_BUCKET_URL}/${fileName}`;
 }
 
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 export function extractBackblazeFileName(
   filePathOrUrl?: string | null,
 ): string | null {
@@ -83,7 +91,7 @@ export function extractBackblazeFileName(
     "",
   );
   if (bucketUrl && trimmed.startsWith(`${bucketUrl}/`)) {
-    return decodeURIComponent(trimmed.slice(bucketUrl.length + 1));
+    return safeDecodeUriComponent(trimmed.slice(bucketUrl.length + 1));
   }
 
   if (/^https?:\/\//i.test(trimmed)) {
@@ -105,13 +113,13 @@ export function extractBackblazeFileName(
       } else if (bucketName && pathname.startsWith(`${bucketName}/`)) {
         pathname = pathname.slice(`${bucketName}/`.length);
       }
-      return pathname ? decodeURIComponent(pathname) : null;
+      return pathname ? safeDecodeUriComponent(pathname) : null;
     } catch {
       return null;
     }
   }
 
-  return decodeURIComponent(trimmed.replace(/^\/+/, ""));
+  return safeDecodeUriComponent(trimmed.replace(/^\/+/, ""));
 }
 
 export function extractAttachmentUrls(raw?: string | null): string[] {

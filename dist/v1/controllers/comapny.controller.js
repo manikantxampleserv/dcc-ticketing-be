@@ -26,13 +26,20 @@ const pagination_1 = require("../../utils/pagination");
 const express_validator_1 = require("express-validator");
 const userSignature_1 = require("../../utils/userSignature");
 const prisma = new client_1.PrismaClient();
-const serializeCompany = (company, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign(Object.assign({ id: company.id, company_name: company.company_name, domain: company.domain, contact_email: company.contact_email, contact_phone: company.contact_phone, address: company.address, signature: company.signature || "", footer: company.footer || "", is_active: company.is_active ? "Y" : "N" }, (includeCreatedAt && { created_at: company.created_at })), (includeUpdatedAt && { updated_at: company.updated_at })), { customers: company.customers
-        ? {
-            id: company.customers.id,
-            first_name: company.customers.first_name,
-            last_name: company.customers.domain,
-        }
-        : undefined }));
+const serializeCompany = (company, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign(Object.assign({ id: company.id, company_name: company.company_name, domain: company.domain, contact_email: company.contact_email, contact_phone: company.contact_phone, address: company.address, signature: company.signature || "", footer: company.footer || "", is_active: company.is_active ? "Y" : "N" }, (includeCreatedAt && { created_at: company.created_at })), (includeUpdatedAt && { updated_at: company.updated_at })), { customers: Array.isArray(company.customers)
+        ? company.customers.map((c) => ({
+            id: c.id,
+            first_name: c.first_name,
+            last_name: c.last_name,
+            email: c.email,
+        }))
+        : company.customers
+            ? {
+                id: company.customers.id,
+                first_name: company.customers.first_name,
+                last_name: company.customers.last_name,
+            }
+            : undefined }));
 exports.companyController = {
     createCompany(req, res) {
         return __awaiter(this, void 0, void 0, function* () {

@@ -25,7 +25,9 @@ const client_1 = require("@prisma/client");
 const pagination_1 = require("../../utils/pagination");
 const express_validator_1 = require("express-validator");
 const prisma = new client_1.PrismaClient();
-const serializeDepartment = (department, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign({ id: department.id, department_name: department.department_name, is_active: Boolean(department.is_active) }, (includeCreatedAt && { created_at: department.created_at })), (includeUpdatedAt && { updated_at: department.updated_at })));
+const serializeDepartment = (department, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign({ id: department.id, department_name: department.department_name, is_active: department.is_active === true ||
+        String(department.is_active || "").trim().toUpperCase() === "Y" ||
+        String(department.is_active || "").trim().toLowerCase() === "true" }, (includeCreatedAt && { created_at: department.created_at })), (includeUpdatedAt && { updated_at: department.updated_at })));
 exports.departmentController = {
     createDepartment(req, res) {
         return __awaiter(this, void 0, void 0, function* () {

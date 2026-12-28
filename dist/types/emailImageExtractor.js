@@ -11,8 +11,8 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.replaceBase64ImagesWithUrls = void 0;
 const uploadBackblaze_1 = require("./uploadBackblaze");
-const BASE64_IMG_REGEX = /<img\b[^>]*\bsrc\s*=\s*["']data:(image\/[^;]+);base64,([^"']+)["'][^>]*>/gi;
-const DATA_SRC_ATTR_REGEX = /\bsrc\s*=\s*(["'])data:image\/[^;]+;base64,[^"']+\1/i;
+const BASE64_IMG_REGEX = /<img\b[^>]*\bsrc\s*=\s*["']data:(image\/(?:png|jpe?g|gif|webp));base64,([^"']+)["'][^>]*>/gi;
+const DATA_SRC_ATTR_REGEX = /\bsrc\s*=\s*(["'])data:image\/(?:png|jpe?g|gif|webp);base64,[^"']+\1/i;
 const replaceBase64ImagesWithUrls = (html, ticketNumber) => __awaiter(void 0, void 0, void 0, function* () {
     const matches = Array.from(html.matchAll(BASE64_IMG_REGEX));
     if (matches.length === 0) {

@@ -8,6 +8,9 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
         step((generator = generator.apply(thisArg, _arguments || [])).next());
     });
 };
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const auth_1 = require("../../middlewares/auth");
@@ -16,8 +19,7 @@ const fileUpload_1 = require("../../utils/fileUpload");
 const ticketController_controller_1 = require("../controllers/ticketController.controller");
 const ZendeskTicketImportService_1 = require("../../utils/ZendeskTicketImportService");
 const blackbaze_1 = require("../../utils/blackbaze");
-const client_1 = require("@prisma/client");
-const prisma = new client_1.PrismaClient();
+const prisma_config_1 = __importDefault(require("../../utils/prisma.config"));
 const router = (0, express_1.Router)();
 ((0, fileUpload_1.uploadSingleFile)("attachment"),
     router.post("/ticket", auth_1.authenticateToken, (0, fileUpload_1.uploadSingleFile)("attachment_urls"), ticketController_controller_1.ticketController.createTicket));
@@ -35,8 +37,8 @@ router.get("/ticket", auth_1.authenticateToken, ticketController_controller_1.ti
 router.get("/ticket-for-customer", auth_1.authenticateToken, ticketController_controller_1.ticketController.getAllTicketForCutomer);
 router.get("/ticket-list", auth_1.authenticateToken, ticketController_controller_1.ticketController.getListTicket);
 router.get("/ticket-unsolved-by-user", auth_1.authenticateToken, ticketController_controller_1.ticketController.getUnsolvedTicketsByUser);
-router.delete("/ticket", validate_1.validate, ticketController_controller_1.ticketController.deleteTicket);
-router.get("/remove-duplicate", (req, res) => __awaiter(void 0, void 0, void 0, function* () {
+router.delete("/ticket", auth_1.authenticateToken, auth_1.requireAdmin, validate_1.validate, ticketController_controller_1.ticketController.deleteTicket);
+router.post("/remove-duplicate", auth_1.authenticateToken, auth_1.requireAdmin, (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {
         yield cleanDuplicateTickets();
         res.json({
@@ -103,8 +105,11 @@ router.get("/import-zendesk-tickets/status", auth_1.authenticateToken, auth_1.re
     });
 }));
 const cleanDuplicateTickets = () => __awaiter(void 0, void 0, void 0, function* () {
-    const duplicates = yield prisma.tickets.groupBy({
+    const duplicates = yield prisma_config_1.default.tickets.groupBy({
         by: ["zendesk_ticket_id"],
+        where: {
+            zendesk_ticket_id: { not: null },
+        },
         _count: { zendesk_ticket_id: true },
         having: {
             zendesk_ticket_id: {
@@ -113,7 +118,9 @@ const cleanDuplicateTickets = () => __awaiter(void 0, void 0, void 0, function* 
         },
     });
     for (const group of duplicates) {
-        const tickets = yield prisma.tickets.findMany({
+        if (!group.zendesk_ticket_id)
+            continue;
+        const tickets = yield prisma_config_1.default.tickets.findMany({
             where: {
                 zendesk_ticket_id: group.zendesk_ticket_id,
             },
@@ -140,7 +147,7 @@ const cleanDuplicateTickets = () => __awaiter(void 0, void 0, void 0, function* 
         const toDelete = tickets.filter((t) => t.id !== ticketToKeep.id);
         // console.log("Total ticket ", toDelete);
         for (const t of toDelete) {
-            const fullTicket = yield prisma.tickets.findUnique({
+            const fullTicket = yield prisma_config_1.default.tickets.findUnique({
                 where: { id: t.id },
                 select: {
                     attachment_urls: true,
@@ -154,7 +161,7 @@ const cleanDuplicateTickets = () => __awaiter(void 0, void 0, void 0, function* 
             const filesToDelete = fullTicket
                 ? (0, blackbaze_1.collectTicketFilesFromRecords)([fullTicket])
                 : [];
-            yield prisma.tickets.delete({
+            yield prisma_config_1.default.tickets.delete({
                 where: { id: t.id },
             });
             yield (0, blackbaze_1.deleteFilesFromBackblaze)(filesToDelete);

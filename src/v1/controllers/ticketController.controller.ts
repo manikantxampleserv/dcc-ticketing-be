@@ -794,10 +794,11 @@ export const ticketController = {
         if (existing?.start_timer_at) {
           const now = new Date();
           const elapsedMs = now.getTime() - existing.start_timer_at.getTime();
-          elapsedSec = Math.floor(elapsedMs / 1000);
+          elapsedSec = Math.max(0, Math.floor(elapsedMs / 1000));
 
           dataToUpdate.time_spent_minutes =
-            (existing.time_spent_minutes || 0) + elapsedSec;
+            (Number(existing.time_spent_minutes) || 0) +
+            Math.round(elapsedSec / 60);
           dataToUpdate.start_timer_at = null;
         }
       }
@@ -971,11 +972,14 @@ export const ticketController = {
         ticket?.customers?.l1_support_applicable == "true" &&
         ticket?.support_level_id == "L1"
       ) {
-        const existingHours = Number(
-          ticket?.customers?.l1_support_used_hours || 0,
+        const parsedExistingHours = Number(
+          ticket?.customers?.l1_support_used_hours,
         );
+        const existingHours = Number.isFinite(parsedExistingHours)
+          ? parsedExistingHours
+          : 0;
 
-        const spentSeconds = Number(elapsedSec || 0);
+        const spentSeconds = Math.max(0, Number(elapsedSec) || 0);
 
         const spentHours = spentSeconds / 3600;
         await prisma.customers.update({
@@ -1284,38 +1288,67 @@ export const ticketController = {
     // Determine system comment text
     let commentText = "Ticket updated.";
     let message = "Ticket updated.";
+    const escHtml = (v: unknown) =>
+      String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
     if (action === "ReOpen") {
-      commentText = `Ticket reopened. ${reason ? "Reason: " + reason : ""}`;
+      commentText = `Ticket reopened. ${reason ? "Reason: " + escHtml(reason) : ""}`;
       message = `Ticket reopened successfully. `;
       dataToUpdate.status = "Open";
-      dataToUpdate.reopen_count = (existing.reopen_count || 0) + 1;
+      dataToUpdate.reopen_count = (Number(existing.reopen_count) || 0) + 1;
       dataToUpdate.last_reopened_at = new Date();
     } else if (action === "Allocate") {
       const agentId = Number(req.body.assigned_agent_id);
+      if (!Number.isInteger(agentId) || agentId <= 0) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid assigned_agent_id.",
+        });
+        return;
+      }
       const existingAgent = await prisma.users.findUnique({
-        where: { id: Number(req.body.assigned_agent_id) },
+        where: { id: agentId },
       });
       agentDetails = existingAgent;
       if (!existingAgent) {
         res.status(404).json({
           success: false,
-          message: `Agent with id ${req.body.assigned_agent_id} not found.`,
+          message: `Agent with id ${agentId} not found.`,
         });
         return;
       }
-      message = `Ticket allocated to agent  ${
-        existingAgent?.first_name + " " + existingAgent?.last_name
-      } successfully `;
-      commentText = `Ticket allocated to agent  <strong>${
-        existingAgent?.first_name + " " + existingAgent?.last_name
-      }</strong>.${reason ? "Reason: " + reason : ""}`;
+      const safeAgentName = `${existingAgent?.first_name || ""} ${existingAgent?.last_name || ""}`.trim();
+      message = `Ticket allocated to agent ${safeAgentName} successfully`;
+      commentText = `Ticket allocated to agent <strong>${escHtml(safeAgentName)}</strong>.${reason ? " Reason: " + escHtml(reason) : ""}`;
       dataToUpdate.status = dataToUpdate.status || "Open";
       dataToUpdate.assigned_by = userId;
     } else if (action === "Merge") {
       const parentId = Number(req.body.merged_into_ticket_id);
-      commentText = `Ticket merged into parent ticket number  <strong>${
-        existing.ticket_number
-      } </strong>, "${existing.subject ? "Subject: " + existing.subject : ""}"`;
+      if (!Number.isInteger(parentId) || parentId <= 0 || parentId === ticketId) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid parent ticket ID.",
+        });
+        return;
+      }
+      const parentTicket = await prisma.tickets.findUnique({
+        where: { id: parentId },
+        select: { id: true, ticket_number: true, subject: true },
+      });
+      if (!parentTicket) {
+        res.status(404).json({
+          success: false,
+          message: "Parent ticket not found.",
+        });
+        return;
+      }
+      commentText = `Ticket merged into parent ticket number <strong>${escHtml(
+        parentTicket.ticket_number,
+      )}</strong>${parentTicket.subject ? `, Subject: "${escHtml(parentTicket.subject)}"` : ""}`;
       dataToUpdate.is_merged = true;
       dataToUpdate.merged_into_ticket_id = parentId;
       dataToUpdate.status = "Merged";
@@ -1470,20 +1503,30 @@ export const ticketController = {
     const ticketId = Number(req.params.id);
     const userId = req.user?.id;
     const parentId = Number(req.body.parent_id);
-    const existing = await prisma.tickets.findUnique({
-      where: { id: Number(parentId) },
-    });
-    if (!existing) {
-      return res.error("Parent Ticket not found", 404);
+    if (!Number.isInteger(ticketId) || ticketId <= 0) {
+      res.status(400).json({ success: false, message: "Invalid ticket ID." });
+      return;
     }
-    if (isNaN(parentId)) {
+    if (!Number.isInteger(parentId) || parentId <= 0) {
       res
         .status(400)
         .json({ success: false, message: "Invalid parent ticket ID." });
       return;
     }
+    if (ticketId === parentId) {
+      res
+        .status(400)
+        .json({ success: false, message: "Cannot merge a ticket into itself." });
+      return;
+    }
 
     try {
+      const existing = await prisma.tickets.findUnique({
+        where: { id: parentId },
+      });
+      if (!existing) {
+        return res.error("Parent Ticket not found", 404);
+      }
       // Start transaction so update + comment + email send atomically
       const [updatedTicket, comment] = await prisma.$transaction([
         // 1) Mark this ticket as merged
@@ -3444,7 +3487,7 @@ export const ticketController = {
         res.error("Ticket not found", 404);
         return;
       }
-      if (comment_text.includes("data:image")) {
+      if (typeof comment_text === "string" && comment_text.includes("data:image")) {
         const result = await replaceBase64ImagesWithUrls(
           comment_text,
           ticket?.ticket_number,
@@ -3468,7 +3511,19 @@ export const ticketController = {
             : "public";
 
       let validatedMentionedUsers: number[] = [];
-      const mentionedUser = mentioned_users && JSON.parse(mentioned_users);
+      let mentionedUser: any[] = [];
+      if (Array.isArray(mentioned_users)) {
+        mentionedUser = mentioned_users;
+      } else if (typeof mentioned_users === "string" && mentioned_users.trim()) {
+        try {
+          const parsedMentions = JSON.parse(mentioned_users);
+          if (Array.isArray(parsedMentions)) {
+            mentionedUser = parsedMentions;
+          }
+        } catch {
+          mentionedUser = [];
+        }
+      }
       if (mentionedUser?.length > 0) {
         try {
           const userIds = mentionedUser

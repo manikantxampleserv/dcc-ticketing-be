@@ -656,9 +656,10 @@ exports.ticketController = {
                     if (existing === null || existing === void 0 ? void 0 : existing.start_timer_at) {
                         const now = new Date();
                         const elapsedMs = now.getTime() - existing.start_timer_at.getTime();
-                        elapsedSec = Math.floor(elapsedMs / 1000);
+                        elapsedSec = Math.max(0, Math.floor(elapsedMs / 1000));
                         dataToUpdate.time_spent_minutes =
-                            (existing.time_spent_minutes || 0) + elapsedSec;
+                            (Number(existing.time_spent_minutes) || 0) +
+                                Math.round(elapsedSec / 60);
                         dataToUpdate.start_timer_at = null;
                     }
                 }
@@ -807,8 +808,11 @@ exports.ticketController = {
                 if ((ticket === null || ticket === void 0 ? void 0 : ticket.customers) &&
                     ((_k = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _k === void 0 ? void 0 : _k.l1_support_applicable) == "true" &&
                     (ticket === null || ticket === void 0 ? void 0 : ticket.support_level_id) == "L1") {
-                    const existingHours = Number(((_l = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _l === void 0 ? void 0 : _l.l1_support_used_hours) || 0);
-                    const spentSeconds = Number(elapsedSec || 0);
+                    const parsedExistingHours = Number((_l = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _l === void 0 ? void 0 : _l.l1_support_used_hours);
+                    const existingHours = Number.isFinite(parsedExistingHours)
+                        ? parsedExistingHours
+                        : 0;
+                    const spentSeconds = Math.max(0, Number(elapsedSec) || 0);
                     const spentHours = spentSeconds / 3600;
                     yield prisma.customers.update({
                         where: { id: (_m = ticket === null || ticket === void 0 ? void 0 : ticket.customers) === null || _m === void 0 ? void 0 : _m.id },
@@ -1073,34 +1077,65 @@ exports.ticketController = {
             // Determine system comment text
             let commentText = "Ticket updated.";
             let message = "Ticket updated.";
+            const escHtml = (v) => String(v !== null && v !== void 0 ? v : "")
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;")
+                .replace(/"/g, "&quot;");
             if (action === "ReOpen") {
-                commentText = `Ticket reopened. ${reason ? "Reason: " + reason : ""}`;
+                commentText = `Ticket reopened. ${reason ? "Reason: " + escHtml(reason) : ""}`;
                 message = `Ticket reopened successfully. `;
                 dataToUpdate.status = "Open";
-                dataToUpdate.reopen_count = (existing.reopen_count || 0) + 1;
+                dataToUpdate.reopen_count = (Number(existing.reopen_count) || 0) + 1;
                 dataToUpdate.last_reopened_at = new Date();
             }
             else if (action === "Allocate") {
                 const agentId = Number(req.body.assigned_agent_id);
+                if (!Number.isInteger(agentId) || agentId <= 0) {
+                    res.status(400).json({
+                        success: false,
+                        message: "Invalid assigned_agent_id.",
+                    });
+                    return;
+                }
                 const existingAgent = yield prisma.users.findUnique({
-                    where: { id: Number(req.body.assigned_agent_id) },
+                    where: { id: agentId },
                 });
                 agentDetails = existingAgent;
                 if (!existingAgent) {
                     res.status(404).json({
                         success: false,
-                        message: `Agent with id ${req.body.assigned_agent_id} not found.`,
+                        message: `Agent with id ${agentId} not found.`,
                     });
                     return;
                 }
-                message = `Ticket allocated to agent  ${(existingAgent === null || existingAgent === void 0 ? void 0 : existingAgent.first_name) + " " + (existingAgent === null || existingAgent === void 0 ? void 0 : existingAgent.last_name)} successfully `;
-                commentText = `Ticket allocated to agent  <strong>${(existingAgent === null || existingAgent === void 0 ? void 0 : existingAgent.first_name) + " " + (existingAgent === null || existingAgent === void 0 ? void 0 : existingAgent.last_name)}</strong>.${reason ? "Reason: " + reason : ""}`;
+                const safeAgentName = `${(existingAgent === null || existingAgent === void 0 ? void 0 : existingAgent.first_name) || ""} ${(existingAgent === null || existingAgent === void 0 ? void 0 : existingAgent.last_name) || ""}`.trim();
+                message = `Ticket allocated to agent ${safeAgentName} successfully`;
+                commentText = `Ticket allocated to agent <strong>${escHtml(safeAgentName)}</strong>.${reason ? " Reason: " + escHtml(reason) : ""}`;
                 dataToUpdate.status = dataToUpdate.status || "Open";
                 dataToUpdate.assigned_by = userId;
             }
             else if (action === "Merge") {
                 const parentId = Number(req.body.merged_into_ticket_id);
-                commentText = `Ticket merged into parent ticket number  <strong>${existing.ticket_number} </strong>, "${existing.subject ? "Subject: " + existing.subject : ""}"`;
+                if (!Number.isInteger(parentId) || parentId <= 0 || parentId === ticketId) {
+                    res.status(400).json({
+                        success: false,
+                        message: "Invalid parent ticket ID.",
+                    });
+                    return;
+                }
+                const parentTicket = yield prisma.tickets.findUnique({
+                    where: { id: parentId },
+                    select: { id: true, ticket_number: true, subject: true },
+                });
+                if (!parentTicket) {
+                    res.status(404).json({
+                        success: false,
+                        message: "Parent ticket not found.",
+                    });
+                    return;
+                }
+                commentText = `Ticket merged into parent ticket number <strong>${escHtml(parentTicket.ticket_number)}</strong>${parentTicket.subject ? `, Subject: "${escHtml(parentTicket.subject)}"` : ""}`;
                 dataToUpdate.is_merged = true;
                 dataToUpdate.merged_into_ticket_id = parentId;
                 dataToUpdate.status = "Merged";
@@ -1247,19 +1282,29 @@ exports.ticketController = {
             const ticketId = Number(req.params.id);
             const userId = (_a = req.user) === null || _a === void 0 ? void 0 : _a.id;
             const parentId = Number(req.body.parent_id);
-            const existing = yield prisma.tickets.findUnique({
-                where: { id: Number(parentId) },
-            });
-            if (!existing) {
-                return res.error("Parent Ticket not found", 404);
+            if (!Number.isInteger(ticketId) || ticketId <= 0) {
+                res.status(400).json({ success: false, message: "Invalid ticket ID." });
+                return;
             }
-            if (isNaN(parentId)) {
+            if (!Number.isInteger(parentId) || parentId <= 0) {
                 res
                     .status(400)
                     .json({ success: false, message: "Invalid parent ticket ID." });
                 return;
             }
+            if (ticketId === parentId) {
+                res
+                    .status(400)
+                    .json({ success: false, message: "Cannot merge a ticket into itself." });
+                return;
+            }
             try {
+                const existing = yield prisma.tickets.findUnique({
+                    where: { id: parentId },
+                });
+                if (!existing) {
+                    return res.error("Parent Ticket not found", 404);
+                }
                 // Start transaction so update + comment + email send atomically
                 const [updatedTicket, comment] = yield prisma.$transaction([
                     // 1) Mark this ticket as merged
@@ -3020,7 +3065,7 @@ exports.ticketController = {
                     res.error("Ticket not found", 404);
                     return;
                 }
-                if (comment_text.includes("data:image")) {
+                if (typeof comment_text === "string" && comment_text.includes("data:image")) {
                     const result = yield (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(comment_text, ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number);
                     new_comment_text = result.html;
                 }
@@ -3037,7 +3082,21 @@ exports.ticketController = {
                         ? "internal"
                         : "public";
                 let validatedMentionedUsers = [];
-                const mentionedUser = mentioned_users && JSON.parse(mentioned_users);
+                let mentionedUser = [];
+                if (Array.isArray(mentioned_users)) {
+                    mentionedUser = mentioned_users;
+                }
+                else if (typeof mentioned_users === "string" && mentioned_users.trim()) {
+                    try {
+                        const parsedMentions = JSON.parse(mentioned_users);
+                        if (Array.isArray(parsedMentions)) {
+                            mentionedUser = parsedMentions;
+                        }
+                    }
+                    catch (_b) {
+                        mentionedUser = [];
+                    }
+                }
                 if ((mentionedUser === null || mentionedUser === void 0 ? void 0 : mentionedUser.length) > 0) {
                     try {
                         const userIds = mentionedUser === null || mentionedUser === void 0 ? void 0 : mentionedUser.map((userId) => Number(userId)).filter(Boolean);

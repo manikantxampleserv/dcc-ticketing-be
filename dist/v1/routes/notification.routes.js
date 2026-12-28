@@ -9,7 +9,7 @@ router.put("/notifications/ticket/:ticketId/read", auth_1.authenticateToken, not
 router.put("/notifications/:id/read", auth_1.authenticateToken, notification_controller_1.notificationController.markNotificationRead);
 router.put("/notifications/user/:userId/read-all", auth_1.authenticateToken, notification_controller_1.notificationController.markAllNotificationRead);
 router.get("/notifications/settings/:userId", auth_1.authenticateToken, notification_controller_1.notificationController.getNotificationSettings);
-router.get("/notifications/user/:userId/unread-count", auth_1.authenticateToken, notification_controller_1.notificationController.updateNotificationSettings);
+router.get("/notifications/user/:userId/unread-count", auth_1.authenticateToken, notification_controller_1.notificationController.getUnreadCount);
 exports.default = router;
 // import express from "express";
 // import { PrismaClient } from "@prisma/client";

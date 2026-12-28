@@ -10,16 +10,16 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.paginate = paginate;
-const client_1 = require("@prisma/client");
-const prisma = new client_1.PrismaClient();
 function paginate(_a) {
     return __awaiter(this, arguments, void 0, function* ({ model, filters = {}, page = 1, limit = 10, select, include, orderBy = { id: "desc" }, }) {
-        const skip = (page - 1) * limit;
+        const safePage = Math.max(1, Number.isFinite(Number(page)) ? Math.trunc(Number(page)) : 1);
+        const safeLimit = Math.min(200, Math.max(1, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 10));
+        const skip = (safePage - 1) * safeLimit;
         const total_count = yield model.count({ where: filters });
         const data = yield model.findMany({
             where: filters,
             skip,
-            take: limit,
+            take: safeLimit,
             select,
             include,
             orderBy,
@@ -27,11 +27,11 @@ function paginate(_a) {
         return {
             data,
             pagination: {
-                current_page: page,
-                total_pages: Math.ceil(total_count / limit),
+                current_page: safePage,
+                total_pages: Math.ceil(total_count / safeLimit),
                 total_count,
-                has_next: page * limit < total_count,
-                has_previous: page > 1,
+                has_next: safePage * safeLimit < total_count,
+                has_previous: safePage > 1,
             },
         };
     });

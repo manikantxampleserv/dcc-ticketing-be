@@ -40,6 +40,7 @@ interface EmailConfigurationRecord {
 
 class EmailService {
   private transporter: nodemailer.Transporter | null = null;
+  private transportKey: string | null = null;
   private cachedConfig: EmailConfigurationRecord | null = null;
   private configFetchedAt = 0;
   private static readonly CONFIG_TTL_MS = 5 * 60 * 1000;
@@ -75,6 +76,16 @@ class EmailService {
           : isGmailService
             ? 465
             : 587;
+      const nextTransportKey = `${emailConfiguration.smtp_server}:${smtpPort}:${emailConfiguration.username}:${emailConfiguration.password}`;
+      if (this.transporter && this.transportKey === nextTransportKey) {
+        return;
+      }
+      if (this.transporter) {
+        try {
+          this.transporter.close();
+        } catch {}
+      }
+      this.transportKey = nextTransportKey;
 
       if (isGmailService) {
         // ✅ Gmail-specific configuration - use direct SSL 465 when available for faster handshake
@@ -196,9 +207,20 @@ class EmailService {
     }
   }
 
-  // ✅ Ensure transporter is ready before sending with proper null checks
+  // ✅ Ensure transporter is ready and synced with refreshed DB config
   private async ensureTransporter(): Promise<void> {
-    if (!this.transporter) {
+    const config = await this.loadEmailConfiguration();
+    const isGmailService =
+      config.smtp_server?.includes("gmail.com") ||
+      config.username?.includes("@gmail.com");
+    const smtpPort =
+      config.smtp_port && config.smtp_port !== 993 && config.smtp_port !== 143
+        ? config.smtp_port
+        : isGmailService
+          ? 465
+          : 587;
+    const expectedKey = `${config.smtp_server}:${smtpPort}:${config.username}:${config.password}`;
+    if (!this.transporter || this.transportKey !== expectedKey) {
       await this.initializeTransporter();
     }
 
@@ -234,11 +256,11 @@ class EmailService {
   ): Promise<any> {
     try {
       const isSeparatedEmail = typeof comment === "string";
-      const isInternal = isSeparatedEmail
-        ? true
-        : comment?.mailInternal === true ||
-          comment?.mailInternal === "true" ||
-          (comment?.mailInternal === undefined && comment?.is_internal === true);
+      const isInternal =
+        isSeparatedEmail ||
+        comment?.is_internal === true ||
+        comment?.mailInternal === true ||
+        comment?.mailInternal === "true";
 
       const disableCustomerEmails =
         process.env.DISABLE_CUSTOMER_EMAILS === "true";
@@ -293,7 +315,9 @@ class EmailService {
       const config = await this.loadEmailConfiguration();
       const fromEmail =
         config.from_email || config.username || process.env.SMTP_USERNAME || "";
-      const fromName = config.from_name || "Doubleclick Consulting Limited";
+      const fromName = (
+        config.from_name || "Doubleclick Consulting Limited"
+      ).replace(/[\r\n"]+/g, "");
       const domain = fromEmail.includes("@")
         ? fromEmail.split("@")[1]
         : "dcctz.com";
@@ -344,17 +368,41 @@ class EmailService {
           ? referenceIds.join(" ")
           : parentMessageId;
 
-      const getImageMimeType = (fileName: string): string => {
-        const extension = fileName.toLowerCase().split(".").pop();
+      const getAttachmentMimeType = (fileName: string): string => {
+        const cleanName = fileName.split("?")[0].split("#")[0];
+        const extension = cleanName.toLowerCase().split(".").pop();
         const mimeTypes: { [key: string]: string } = {
           jpg: "image/jpeg",
           jpeg: "image/jpeg",
           png: "image/png",
           gif: "image/gif",
           webp: "image/webp",
-          svg: "image/svg+xml",
+          pdf: "application/pdf",
+          doc: "application/msword",
+          docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          xls: "application/vnd.ms-excel",
+          xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          ppt: "application/vnd.ms-powerpoint",
+          pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          txt: "text/plain",
+          csv: "text/csv",
+          zip: "application/zip",
         };
-        return mimeTypes[extension || "jpg"] || "image/jpeg";
+        return mimeTypes[extension || ""] || "application/octet-stream";
+      };
+
+      const isAllowedAttachmentUrl = (rawUrl: string): boolean => {
+        try {
+          const parsed = new URL(rawUrl);
+          if (parsed.protocol !== "https:") return false;
+          const bucketUrl = (process.env.BACKBLAZE_BUCKET_URL || "").trim();
+          if (bucketUrl) {
+            return parsed.origin === new URL(bucketUrl).origin;
+          }
+          return parsed.hostname.endsWith(".backblazeb2.com");
+        } catch {
+          return false;
+        }
       };
 
       const imageUrls: string[] = Array.isArray(comment?.imageUrls)
@@ -402,24 +450,44 @@ class EmailService {
         : null;
       const companyFooterHtml = formatCompanyFooterHtml(companyFooter);
 
+      const MAX_OUTBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024;
       const [downloadedAttachments, customerHtml, internalHtml] =
         await Promise.all([
           Promise.all(
             imageUrls.map(async (imageUrl, i) => {
               try {
-                const response = await fetch(imageUrl);
+                if (!isAllowedAttachmentUrl(imageUrl)) {
+                  console.warn("⏭️ Skipping untrusted attachment URL:", imageUrl);
+                  return null;
+                }
+                const response = await fetch(imageUrl, {
+                  signal: AbortSignal.timeout(15000),
+                });
                 if (!response.ok) return null;
+                const contentLength = Number(
+                  response.headers.get("content-length") || 0,
+                );
+                if (contentLength > MAX_OUTBOUND_ATTACHMENT_BYTES) {
+                  console.warn("⏭️ Skipping oversized attachment:", imageUrl);
+                  return null;
+                }
                 const buffer = Buffer.from(await response.arrayBuffer());
-                const fileName =
-                  imageUrl.split("/").pop() || `ticket_${ticket.id}_${i + 1}.jpg`;
+                if (buffer.length > MAX_OUTBOUND_ATTACHMENT_BYTES) return null;
+                const rawName =
+                  imageUrl.split("?")[0].split("#")[0].split("/").pop() ||
+                  `ticket_${ticket.id}_${i + 1}`;
+                const fileName = decodeURIComponent(rawName).replace(
+                  /[\r\n"]/g,
+                  "_",
+                );
                 return {
                   filename: fileName,
                   content: buffer,
-                  contentType: getImageMimeType(fileName),
+                  contentType: getAttachmentMimeType(fileName),
                   disposition: "attachment",
                 };
               } catch (err) {
-                console.error("❌ Image download failed:", imageUrl, err);
+                console.error("❌ Attachment download failed:", imageUrl, err);
                 return null;
               }
             }),

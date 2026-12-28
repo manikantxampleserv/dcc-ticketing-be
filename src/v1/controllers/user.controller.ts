@@ -7,15 +7,22 @@ import {
   processSignatureHtml,
 } from "../../utils/userSignature";
 import { buildTicketReportAnalytics } from "../../utils/ticketReport";
+import { isPrivilegedRoleName } from "../../utils/rolePermissions";
 
 const formatUserAvatar = (users: any) => {
   if (!users) return null;
-  const { password_hash, ...user } = users;
+  const {
+    password_hash,
+    reset_otp,
+    reset_otp_expiry,
+    reset_otp_attempts,
+    ...user
+  } = users;
 
   if (user.avatar && !/^https?:\/\//.test(user.avatar)) {
     return {
       ...user,
-      avatar: `${process.env.BACKBLAZE_BUCKET_URL}/${user.avatar}`,
+      avatar: `${(process.env.BACKBLAZE_BUCKET_URL || "").replace(/\/+$/, "")}/${user.avatar.replace(/^\/+/, "")}`,
     };
   }
   return user;
@@ -471,19 +478,30 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       }
     }
 
+    const actorId = Number((req as any).user?.id);
+    const actorRecord = Number.isInteger(actorId) && actorId > 0
+      ? await prisma.users.findUnique({
+          where: { id: actorId },
+          select: { is_active: true, user_role: { select: { name: true } } },
+        })
+      : null;
+    const isActorAdmin =
+      Boolean(actorRecord && actorRecord.is_active !== false) &&
+      isPrivilegedRoleName(actorRecord?.user_role?.name || "");
+
     const update_data: any = {};
     if (username) update_data.username = username;
     if (email) update_data.email = email;
     if (first_name) update_data.first_name = first_name;
     if (last_name) update_data.last_name = last_name;
-    if (role_id !== undefined && role_id !== "" && !Number.isNaN(Number(role_id)) && Number(role_id) > 0) {
+    if (isActorAdmin && role_id !== undefined && role_id !== "" && !Number.isNaN(Number(role_id)) && Number(role_id) > 0) {
       update_data.role_id = Number(role_id);
     }
     if (department_id !== undefined && department_id !== "" && !Number.isNaN(Number(department_id)) && Number(department_id) > 0) {
       update_data.department_id = Number(department_id);
     }
     if (phone !== undefined) update_data.phone = phone;
-    if (manager_id !== undefined) {
+    if (isActorAdmin && manager_id !== undefined) {
       const parsedManagerId = Number(manager_id);
       if (manager_id === "" || manager_id === null || manager_id === "null") {
         update_data.manager_id = null;
@@ -491,7 +509,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         update_data.manager_id = parsedManagerId;
       }
     }
-    if (is_active !== undefined && is_active !== "") {
+    if (isActorAdmin && is_active !== undefined && is_active !== "") {
       update_data.is_active =
         is_active === true || String(is_active).toLowerCase() === "true";
     }
@@ -511,7 +529,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
           `${process.env.BACKBLAZE_BUCKET_URL}/`,
           "",
         );
-        await deleteFile(filePath);
+        await deleteFile(filePath).catch(() => {});
       }
       const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
       const avatarUrl = await uploadFile(
@@ -729,7 +747,7 @@ export async function updateUserStatus(
       message: `User status updated to ${
         updatedUser.is_active ? "active" : "inactive"
       }`,
-      data: updatedUser,
+      data: formatUserAvatar(updatedUser),
     });
   } catch (error: any) {
     res.status(500).json({ success: false, error: error.message });

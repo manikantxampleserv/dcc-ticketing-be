@@ -1,7 +1,3 @@
-import { Prisma, PrismaClient } from "@prisma/client";
-
-const prisma = new PrismaClient();
-
 interface PaginationParams {
   model: any;
   filters?: any;
@@ -29,14 +25,19 @@ export async function paginate<T>({
     has_previous: boolean;
   };
 }> {
-  const skip = (page - 1) * limit;
+  const safePage = Math.max(1, Number.isFinite(Number(page)) ? Math.trunc(Number(page)) : 1);
+  const safeLimit = Math.min(
+    200,
+    Math.max(1, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 10),
+  );
+  const skip = (safePage - 1) * safeLimit;
 
   const total_count = await model.count({ where: filters });
 
   const data = await model.findMany({
     where: filters,
     skip,
-    take: limit,
+    take: safeLimit,
     select,
     include,
     orderBy,
@@ -45,11 +46,11 @@ export async function paginate<T>({
   return {
     data,
     pagination: {
-      current_page: page,
-      total_pages: Math.ceil(total_count / limit),
+      current_page: safePage,
+      total_pages: Math.ceil(total_count / safeLimit),
       total_count,
-      has_next: page * limit < total_count,
-      has_previous: page > 1,
+      has_next: safePage * safeLimit < total_count,
+      has_previous: safePage > 1,
     },
   };
 }

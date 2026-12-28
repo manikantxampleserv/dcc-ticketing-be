@@ -1,9 +1,9 @@
 import { uploadBase64Image } from "./uploadBackblaze";
 
 const BASE64_IMG_REGEX =
-  /<img\b[^>]*\bsrc\s*=\s*["']data:(image\/[^;]+);base64,([^"']+)["'][^>]*>/gi;
+  /<img\b[^>]*\bsrc\s*=\s*["']data:(image\/(?:png|jpe?g|gif|webp));base64,([^"']+)["'][^>]*>/gi;
 const DATA_SRC_ATTR_REGEX =
-  /\bsrc\s*=\s*(["'])data:image\/[^;]+;base64,[^"']+\1/i;
+  /\bsrc\s*=\s*(["'])data:image\/(?:png|jpe?g|gif|webp);base64,[^"']+\1/i;
 
 export const replaceBase64ImagesWithUrls = async (
   html: string,

@@ -19,7 +19,10 @@ const serializeRole = (
 ) => ({
   id: role.id,
   name: role.name,
-  is_active: Boolean(role.is_active),
+  is_active:
+    role.is_active === true ||
+    String(role.is_active || "").trim().toUpperCase() === "Y" ||
+    String(role.is_active || "").trim().toLowerCase() === "true",
   ...(includeCreatedAt && { created_at: role.created_at }),
   ...(includeUpdatedAt && { updated_at: role.updated_at }),
 });

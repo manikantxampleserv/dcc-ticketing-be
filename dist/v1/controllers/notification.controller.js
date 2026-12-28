@@ -189,8 +189,18 @@ exports.notificationController = {
     // Get notification settings
     getNotificationSettings(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             try {
-                const userId = parseInt(req.params.userId);
+                const userId = Number(req.params.userId);
+                const authUserId = Number((_a = req.user) === null || _a === void 0 ? void 0 : _a.id);
+                if (!Number.isInteger(userId) || userId <= 0) {
+                    res.status(400).json({ success: false, error: "Invalid user ID" });
+                    return;
+                }
+                if (!Number.isInteger(authUserId) || authUserId !== userId) {
+                    res.status(403).json({ success: false, error: "Access denied" });
+                    return;
+                }
                 let settings = yield prisma.notification_settings.findFirst({
                     where: { agent_id: userId },
                 });
@@ -220,37 +230,21 @@ exports.notificationController = {
             }
         });
     },
-    // Update notification settings
-    // router.put('/settings/:userId', async (req, res) => {
-    //   try {
-    //     const userId = parseInt(req.params.userId);
-    //     const settings = await prisma.notification_settings.upsert({
-    //       where: { agent_id: Number(userId) },
-    //       update: {
-    //         ...req.body,
-    //         updated_at: new Date()
-    //       },
-    //       create: {
-    //         agent_id: userId,
-    //         ...req.body
-    //       }
-    //     });
-    //     res.json({
-    //       success: true,
-    //       data: settings
-    //     });
-    //   } catch (error: any) {
-    //     res.status(500).json({
-    //       success: false,
-    //       error: error.message
-    //     });
-    //   }
-    // });
     // Get unread count
-    updateNotificationSettings(req, res) {
+    getUnreadCount(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             try {
-                const userId = parseInt(req.params.userId);
+                const userId = Number(req.params.userId);
+                const authUserId = Number((_a = req.user) === null || _a === void 0 ? void 0 : _a.id);
+                if (!Number.isInteger(userId) || userId <= 0) {
+                    res.status(400).json({ success: false, error: "Invalid user ID" });
+                    return;
+                }
+                if (!Number.isInteger(authUserId) || authUserId !== userId) {
+                    res.status(403).json({ success: false, error: "Access denied" });
+                    return;
+                }
                 const count = yield notification_1.default.getUnreadCount(userId);
                 res.json({
                     success: true,

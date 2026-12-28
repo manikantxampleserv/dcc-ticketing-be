@@ -1,7 +1,6 @@
 import { Request, Response } from "express";
-import { PrismaClient } from "@prisma/client";
+import prisma from "../../utils/prisma.config";
 import { paginate } from "../../utils/pagination";
-const prisma = new PrismaClient();
 
 const serializeEmailConfiguration = (
   email: any,
@@ -12,11 +11,12 @@ const serializeEmailConfiguration = (
   smtp_server: email.smtp_server,
   smtp_port: Number(email.smtp_port),
   username: email.username,
-  password: email.password,
+  has_password: Boolean(email.password),
   enable_tls: Boolean(email.enable_tls),
   from_email: email.from_email,
   from_name: email.from_name,
   auto_reply_enabled: Boolean(email.auto_reply_enabled),
+  auto_reply_message: email.auto_reply_message ?? null,
   is_active: email.is_active,
   ...(includeCreatedAt && { created_at: email.created_at }),
   ...(includeUpdatedAt && { updated_at: email.updated_at }),
@@ -109,15 +109,46 @@ export const emailConfigurationController = {
 
   async updateEmailConfiguration(req: Request, res: Response): Promise<void> {
     try {
-      const { id, created_at, updated_at, ...emailConfigurationData } =
-        req.body;
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.error("Invalid email configuration ID", 400);
+        return;
+      }
+
+      const {
+        smtp_server,
+        smtp_port,
+        username,
+        password,
+        enable_tls,
+        from_email,
+        from_name,
+        is_active,
+        auto_reply_enabled,
+        auto_reply_message,
+      } = req.body;
+
+      const updateData: Record<string, any> = { updated_at: new Date() };
+      if (smtp_server !== undefined) updateData.smtp_server = smtp_server;
+      if (smtp_port !== undefined) updateData.smtp_port = Number(smtp_port);
+      if (username !== undefined) updateData.username = username;
+      if (typeof password === "string" && password.trim() !== "") {
+        updateData.password = password;
+      }
+      if (enable_tls !== undefined) updateData.enable_tls = Boolean(enable_tls);
+      if (from_email !== undefined) updateData.from_email = from_email;
+      if (from_name !== undefined) updateData.from_name = from_name;
+      if (is_active !== undefined) updateData.is_active = Boolean(is_active);
+      if (auto_reply_enabled !== undefined) {
+        updateData.auto_reply_enabled = Boolean(auto_reply_enabled);
+      }
+      if (auto_reply_message !== undefined) {
+        updateData.auto_reply_message = auto_reply_message;
+      }
 
       const emailConfiguration = await prisma.email_configurations.update({
-        where: { id: Number(req.params.id) },
-        data: {
-          ...emailConfigurationData,
-          updated_at: new Date(),
-        },
+        where: { id },
+        data: updateData,
       });
 
       res.success(
@@ -146,24 +177,28 @@ export const emailConfigurationController = {
         auto_reply_message,
       } = req.body;
 
+      const updateData: Record<string, any> = {
+        smtp_server,
+        smtp_port: smtp_port !== undefined ? Number(smtp_port) : undefined,
+        username,
+        enable_tls,
+        from_email,
+        from_name,
+        is_active,
+        auto_reply_enabled,
+        auto_reply_message,
+        updated_at: new Date(),
+      };
+      if (typeof password === "string" && password.trim() !== "") {
+        updateData.password = password;
+      }
+
       const emailConfiguration = await prisma.email_configurations.upsert({
         where: { id: id ?? 0 }, // if no id is passed, prisma won't find a match
-        update: {
-          smtp_server,
-          smtp_port,
-          username,
-          password,
-          enable_tls,
-          from_email,
-          from_name,
-          is_active,
-          auto_reply_enabled,
-          auto_reply_message,
-          updated_at: new Date(),
-        },
+        update: updateData,
         create: {
           smtp_server,
-          smtp_port,
+          smtp_port: Number(smtp_port),
           username,
           password,
           enable_tls,
@@ -190,12 +225,22 @@ export const emailConfigurationController = {
 
   async deleteEmailConfiguration(req: Request, res: Response): Promise<void> {
     try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.error("Invalid email configuration ID", 400);
+        return;
+      }
       await prisma.email_configurations.delete({
-        where: { id: Number(req.params.id) },
+        where: { id },
       });
       res.success("Email Configuration deleted successfully", null, 200);
     } catch (error: any) {
-      console.error(error);
+      console.error("Error in deleteEmailConfiguration:", error);
+      const status = error?.code === "P2025" ? 404 : 500;
+      res.error(
+        status === 404 ? "Email Configuration not found" : error.message,
+        status
+      );
     }
   },
 

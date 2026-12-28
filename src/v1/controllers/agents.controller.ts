@@ -1,9 +1,7 @@
 import { Request, Response } from "express";
-import { PrismaClient } from "@prisma/client";
+import prisma from "../../utils/prisma.config";
 import { paginate } from "../../utils/pagination";
 import { validationResult } from "express-validator";
-
-const prisma = new PrismaClient();
 const serializeAgents = (
   agent: any,
   includeCreatedAt = false,
@@ -128,29 +126,31 @@ export const agentsController = {
       }
 
       const id = Number(req.params.id);
-      if (isNaN(id)) {
-        res.status(400).json({ success: false, error: "Invalid customer ID" });
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ success: false, error: "Invalid agent ID" });
         return;
       }
 
-      const customer = await prisma.customers.findUnique({
+      const agent = await prisma.agents.findUnique({
         where: { id },
         include: {
-          companies: true,
+          users: true,
+          agent_role: true,
+          agent_department: true,
           support_ticket_responses: true,
           tickets: true,
         },
       });
 
-      if (!customer) {
-        res.status(404).json({ success: false, message: "Customer not found" });
+      if (!agent) {
+        res.status(404).json({ success: false, message: "Agent not found" });
         return;
       }
 
       res.status(200).json({
         success: true,
-        message: "Customer retrieved successfully",
-        data: serializeAgents(customer, true, true),
+        message: "Agent retrieved successfully",
+        data: serializeAgents(agent, true, true),
       });
     } catch (error: any) {
       res.status(500).json({
@@ -170,21 +170,43 @@ export const agentsController = {
       }
 
       const id = Number(req.params.id);
-      if (isNaN(id)) {
-        res.status(400).json({ success: false, error: "Invalid customer ID" });
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ success: false, error: "Invalid agent ID" });
         return;
       }
 
-      const { created_at, updated_at, ...updateData } = req.body;
+      const {
+        first_name,
+        last_name,
+        role,
+        department,
+        hire_date,
+        avatar,
+        email,
+        phone,
+        user_id,
+        is_active,
+      } = req.body;
 
-      const updatedCustomer = await prisma.customers.update({
+      const updateData: Record<string, any> = { updated_at: new Date() };
+      if (first_name !== undefined) updateData.first_name = first_name;
+      if (last_name !== undefined) updateData.last_name = last_name;
+      if (role !== undefined) updateData.role = role;
+      if (department !== undefined) updateData.department = department;
+      if (hire_date !== undefined) updateData.hire_date = hire_date ? new Date(hire_date) : null;
+      if (avatar !== undefined) updateData.avatar = avatar;
+      if (email !== undefined) updateData.email = email;
+      if (phone !== undefined) updateData.phone = phone;
+      if (user_id !== undefined) updateData.user_id = user_id === null || user_id === "" ? null : Number(user_id);
+      if (is_active !== undefined) updateData.is_active = Boolean(is_active);
+
+      const updatedAgent = await prisma.agents.update({
         where: { id },
-        data: {
-          ...updateData,
-          updated_at: new Date(),
-        },
+        data: updateData,
         include: {
-          companies: true,
+          users: true,
+          agent_role: true,
+          agent_department: true,
           support_ticket_responses: true,
           tickets: true,
         },
@@ -192,13 +214,13 @@ export const agentsController = {
 
       res.status(200).json({
         success: true,
-        message: "Customer updated successfully",
-        data: serializeAgents(updatedCustomer, true, true),
+        message: "Agent updated successfully",
+        data: serializeAgents(updatedAgent, true, true),
       });
     } catch (error: any) {
       console.error(error);
       if (error.code === "P2025") {
-        res.status(404).json({ success: false, message: "Customer not found" });
+        res.status(404).json({ success: false, message: "Agent not found" });
       } else {
         res.status(500).json({
           success: false,
@@ -209,60 +231,49 @@ export const agentsController = {
   },
 
   async deleteAgent(req: Request, res: Response): Promise<void> {
-    // try {
-    //   const id = Number(req.params.id);
-    //   if (isNaN(id)) {
-    //     res.status(400).json({ success: false, error: "Invalid customer ID" });
-    //     return;
-    //   }
-
-    //   await prisma.customers.delete({ where: { id } });
-
-    //   res.status(200).json({
-    //     success: true,
-    //     message: "Customer deleted successfully",
-    //   });
-    // } catch (error: any) {
-    //   console.error(error);
-    //   if (error.code === "P2025") {
-    //     res.status(404).json({ success: false, message: "Customer not found" });
-    //   } else {
-    //     res
-    //       .status(500)
-    //       .json({ success: false, error: "Internal Server Error" });
-    //   }
-    // }
-
     try {
       const { id } = req.params;
-      const { ids } = req.body;
+      const { ids } = req.body || {};
 
-      if (id && !isNaN(Number(id))) {
-        const customer = await prisma.customers.findUnique({
-          where: { id: Number(id) },
+      if (id !== undefined) {
+        const numericId = Number(id);
+        if (!Number.isInteger(numericId) || numericId <= 0) {
+          res.error("Invalid agent ID", 400);
+          return;
+        }
+        const agent = await prisma.agents.findUnique({
+          where: { id: numericId },
         });
 
-        if (!customer) {
-          res.error("Customer not found", 404);
+        if (!agent) {
+          res.error("Agent not found", 404);
           return;
         }
 
-        await prisma.customers.delete({ where: { id: Number(id) } });
-        res.success(`Customer with ID ${id} deleted successfully`, 200);
+        await prisma.agents.delete({ where: { id: numericId } });
+        res.success(`Agent with ID ${numericId} deleted successfully`, null, 200);
         return;
       }
 
       if (Array.isArray(ids) && ids.length > 0) {
-        const deletedCustomer = await prisma.customers.deleteMany({
-          where: { id: { in: ids } },
+        const validIds = ids
+          .map((val) => Number(val))
+          .filter((n) => Number.isInteger(n) && n > 0);
+        if (validIds.length === 0) {
+          res.error("No valid agent IDs provided", 400);
+          return;
+        }
+        const deletedAgents = await prisma.agents.deleteMany({
+          where: { id: { in: validIds } },
         });
 
-        if (deletedCustomer.count === 0) {
-          res.error("No customers found for deletion", 404);
+        if (deletedAgents.count === 0) {
+          res.error("No agents found for deletion", 404);
           return;
         }
         res.success(
-          `${deletedCustomer.count} customers deleted successfully`,
+          `${deletedAgents.count} agents deleted successfully`,
+          null,
           200
         );
         return;

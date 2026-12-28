@@ -12,8 +12,7 @@ import {
   collectTicketFilesFromRecords,
   deleteFilesFromBackblaze,
 } from "../../utils/blackbaze";
-import { PrismaClient } from "@prisma/client";
-const prisma = new PrismaClient();
+import prisma from "../../utils/prisma.config";
 
 const router = Router();
 
@@ -72,8 +71,18 @@ router.get(
   ticketController.getUnsolvedTicketsByUser,
 );
 
-router.delete("/ticket", validate, ticketController.deleteTicket);
-router.get("/remove-duplicate", async (req, res) => {
+router.delete(
+  "/ticket",
+  authenticateToken,
+  requireAdmin,
+  validate,
+  ticketController.deleteTicket,
+);
+router.post(
+  "/remove-duplicate",
+  authenticateToken,
+  requireAdmin,
+  async (req, res) => {
   try {
     await cleanDuplicateTickets();
 
@@ -164,6 +173,9 @@ router.get(
 const cleanDuplicateTickets = async () => {
   const duplicates = await prisma.tickets.groupBy({
     by: ["zendesk_ticket_id"],
+    where: {
+      zendesk_ticket_id: { not: null },
+    },
     _count: { zendesk_ticket_id: true },
     having: {
       zendesk_ticket_id: {
@@ -173,6 +185,7 @@ const cleanDuplicateTickets = async () => {
   });
 
   for (const group of duplicates) {
+    if (!group.zendesk_ticket_id) continue;
     const tickets = await prisma.tickets.findMany({
       where: {
         zendesk_ticket_id: group.zendesk_ticket_id,

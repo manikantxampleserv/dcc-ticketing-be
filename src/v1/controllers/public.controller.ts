@@ -31,7 +31,7 @@ export async function getFeedback(req: any, res: any): Promise<void> {
       return;
     }
 
-    if (payload?.purpose && payload.purpose !== "ticket_feedback") {
+    if (payload?.purpose !== "ticket_feedback") {
       res.status(400).send("Invalid feedback link.");
       return;
     }
@@ -538,10 +538,10 @@ export async function getFeedback(req: any, res: any): Promise<void> {
       Number(err?.status) ||
       (/Ticket not found/i.test(err?.message) ? 400 : 500);
     const msg =
-      err?.message && typeof err.message === "string"
+      status < 500 && err?.message && typeof err.message === "string"
         ? err.message
         : "Something went wrong.";
-    res.status(status).send(msg);
+    res.status(status).type("text/plain").send(msg);
   }
 }
 

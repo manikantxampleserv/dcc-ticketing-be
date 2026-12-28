@@ -714,6 +714,9 @@ function gatherTicketingContext(question, userId, previousUserQuestion) {
             entitySearchTerms.length > 0;
         if (shouldSearchCustomers) {
             const custWhere = { is_active: true };
+            if (!isPrivileged) {
+                custWhere.tickets = { some: { assigned_agent_id: userId } };
+            }
             if (entitySearchTerms.length > 0 &&
                 !qLower.includes("top customer") &&
                 !qLower.includes("most ticket")) {

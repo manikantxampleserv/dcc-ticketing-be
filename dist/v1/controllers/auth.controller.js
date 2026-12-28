@@ -34,12 +34,17 @@ function sendError(res, status, code, message, extra = {}) {
 function register(req, res) {
     return __awaiter(this, void 0, void 0, function* () {
         try {
-            const { username, email, password, first_name, last_name, role_id = "Agent", department_id, phone, } = req.body;
+            const { username, email, password, first_name, last_name, department_id, phone, } = req.body;
             if (!username || !email || !password || !first_name || !last_name) {
                 res.status(400).json({
                     error: "Missing required fields",
                     required: ["username", "email", "password", "first_name", "last_name"],
                 });
+                return;
+            }
+            const JWT_SECRET = process.env.JWT_SECRET;
+            if (!JWT_SECRET) {
+                res.status(500).json({ error: "Server auth configuration missing" });
                 return;
             }
             const existingUserByEmail = yield prisma_config_1.default.users.findUnique({
@@ -56,6 +61,20 @@ function register(req, res) {
                 res.status(409).json({ error: "User with this username already exists" });
                 return;
             }
+            // Never trust client-supplied role_id on public registration; always resolve Agent role server-side
+            const defaultRole = yield prisma_config_1.default.role.findFirst({
+                where: { name: "Agent" },
+                select: { id: true },
+            });
+            if (!defaultRole) {
+                res.status(500).json({ error: "Default Agent role is not configured" });
+                return;
+            }
+            const parsedDepartmentId = Number(department_id);
+            if (!Number.isInteger(parsedDepartmentId) || parsedDepartmentId <= 0) {
+                res.status(400).json({ error: "A valid department_id is required" });
+                return;
+            }
             const hashedPassword = yield bcryptjs_1.default.hash(password, 10);
             const user = yield prisma_config_1.default.users.create({
                 data: {
@@ -64,8 +83,8 @@ function register(req, res) {
                     password_hash: hashedPassword,
                     first_name,
                     last_name,
-                    role_id,
-                    department_id,
+                    role_id: defaultRole.id,
+                    department_id: parsedDepartmentId,
                     phone,
                 },
                 select: {
@@ -81,14 +100,14 @@ function register(req, res) {
                     updated_at: true,
                 },
             });
-            const JWT_SECRET = process.env.JWT_SECRET || "SUPPORT_SECRET_KEY";
             const payload = {
                 id: user.id,
                 username: user.username,
                 email: user.email,
                 first_name: user.first_name,
                 last_name: user.last_name,
-                role_id: user.role_id,
+                role_id_id: user.role_id,
+                role_name: "Agent",
                 department_id: user.department_id,
             };
             const token = jsonwebtoken_1.default.sign(payload, JWT_SECRET, { expiresIn: "24h" });
@@ -217,7 +236,14 @@ function login(req, res) {
                 where: { id: user.id },
                 data: { last_login_at: new Date() },
             });
-            const JWT_SECRET = process.env.JWT_SECRET || "SUPPORT_SECRET_KEY";
+            const JWT_SECRET = process.env.JWT_SECRET;
+            if (!JWT_SECRET) {
+                res.status(500).json({
+                    success: false,
+                    message: "Server auth configuration missing.",
+                });
+                return;
+            }
             const jwtPayload = {
                 id: user.id,
                 username: user.username,

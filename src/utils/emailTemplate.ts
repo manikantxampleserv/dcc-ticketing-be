@@ -257,11 +257,15 @@ export function formatEmailFragmentHtml(
 
   let html = input;
 
-  // Strip document wrappers and embedded style/script tags from incoming emails
+  // Strip document wrappers, active content, inline event handlers, and dangerous URL schemes
   html = html
     .replace(/<script[\s\S]*?<\/script>/gi, "")
     .replace(/<style[\s\S]*?<\/style>/gi, "")
     .replace(/<head[\s\S]*?<\/head>/gi, "")
+    .replace(/<(iframe|object|embed|svg|form|textarea|button|input|select|noscript)\b[\s\S]*?<\/\1>/gi, "")
+    .replace(/<(iframe|object|embed|svg|form|input|meta|link)\b[^>]*\/?>/gi, "")
+    .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\b(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^"']*\2/gi, '$1=$2#$2')
     .replace(/<!DOCTYPE[^>]*>/gi, "")
     .replace(/<\/?(?:html|body)[^>]*>/gi, "")
     .replace(/<(?:meta|link)[^>]*>/gi, "")

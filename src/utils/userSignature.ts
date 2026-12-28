@@ -131,26 +131,8 @@ async function resolveCompanyField(
       }
     }
 
-    const defaultRows =
-      field === "signature"
-        ? await prisma.$queryRaw<Array<{ val: string | null }>>`
-            SELECT TOP 1 signature AS val
-            FROM companies
-            WHERE (is_active = 1 OR is_active IS NULL)
-              AND signature IS NOT NULL
-              AND LTRIM(RTRIM(CAST(signature AS NVARCHAR(MAX)))) <> ''
-            ORDER BY id ASC
-          `
-        : await prisma.$queryRaw<Array<{ val: string | null }>>`
-            SELECT TOP 1 footer AS val
-            FROM companies
-            WHERE (is_active = 1 OR is_active IS NULL)
-              AND footer IS NOT NULL
-              AND LTRIM(RTRIM(CAST(footer AS NVARCHAR(MAX)))) <> ''
-            ORDER BY id ASC
-          `;
-    const defaultVal = defaultRows?.[0]?.val?.trim();
-    return defaultVal || null;
+    // Do not fall back to another unrelated company's branding when no match exists
+    return null;
   } catch (err) {
     console.warn(`⚠️ Failed to load company ${field}:`, err);
     return null;

@@ -8,17 +8,30 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
         step((generator = generator.apply(thisArg, _arguments || [])).next());
     });
 };
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.dashboardController = void 0;
-const client_1 = require("@prisma/client");
+const prisma_config_1 = __importDefault(require("../../utils/prisma.config"));
 const rolePermissions_1 = require("../../utils/rolePermissions");
-const prisma = new client_1.PrismaClient();
 /** Helpers */
 function parseDateRange(query) {
-    const to = query.to ? new Date(String(query.to)) : new Date();
-    const from = query.from
+    const rawTo = query.to ? new Date(String(query.to)) : new Date();
+    const to = isNaN(rawTo.getTime()) ? new Date() : rawTo;
+    const rawFrom = query.from
         ? new Date(String(query.from))
         : new Date(to.getTime() - 1000 * 60 * 60 * 24 * 30); // default 30 days
+    let from = isNaN(rawFrom.getTime())
+        ? new Date(to.getTime() - 1000 * 60 * 60 * 24 * 30)
+        : rawFrom;
+    if (from > to) {
+        from = new Date(to.getTime() - 1000 * 60 * 60 * 24 * 30);
+    }
+    const maxSpanMs = 1000 * 60 * 60 * 24 * 366 * 2;
+    if (to.getTime() - from.getTime() > maxSpanMs) {
+        from = new Date(to.getTime() - maxSpanMs);
+    }
     // normalize to start/end of day (UTC)
     from.setUTCHours(0, 0, 0, 0);
     to.setUTCHours(23, 59, 59, 999);
@@ -73,10 +86,33 @@ function isoDateKey(d, interval) {
 function getUserScope(req) {
     return __awaiter(this, void 0, void 0, function* () {
         var _a, _b;
-        // 1) explicit query param overrides
+        const authUser = req.user;
+        const authUserId = Number(authUser === null || authUser === void 0 ? void 0 : authUser.id);
+        if (!Number.isInteger(authUserId) || authUserId <= 0) {
+            return {
+                filter: null,
+                requestingUserId: null,
+                isAdmin: false,
+                error: "Authentication required",
+            };
+        }
+        const currentUser = yield prisma_config_1.default.users.findUnique({
+            where: { id: authUserId },
+            include: { user_role: true },
+        });
+        if (!currentUser || currentUser.is_active === false) {
+            return {
+                filter: null,
+                requestingUserId: null,
+                isAdmin: false,
+                error: "Authenticated user not found",
+            };
+        }
+        const callerIsAdmin = (0, rolePermissions_1.isPrivilegedRoleName)((_a = currentUser.user_role) === null || _a === void 0 ? void 0 : _a.name);
+        // Only privileged callers may inspect another user's dashboard via ?user_id=
         if (req.query.user_id) {
-            const userId = Number(req.query.user_id);
-            if (isNaN(userId)) {
+            const requestedId = Number(req.query.user_id);
+            if (!Number.isInteger(requestedId) || requestedId <= 0) {
                 return {
                     filter: null,
                     requestingUserId: null,
@@ -84,42 +120,44 @@ function getUserScope(req) {
                     error: "Invalid user_id",
                 };
             }
-            const user = yield prisma.users.findUnique({
-                where: { id: userId },
-                include: { user_role: true },
-            });
-            if (!user)
+            if (!callerIsAdmin && requestedId !== currentUser.id) {
+                return {
+                    filter: { assigned_agent_id: currentUser.id },
+                    requestingUserId: currentUser.id,
+                    isAdmin: false,
+                    error: null,
+                };
+            }
+            const targetUser = requestedId === currentUser.id
+                ? currentUser
+                : yield prisma_config_1.default.users.findUnique({
+                    where: { id: requestedId },
+                    include: { user_role: true },
+                });
+            if (!targetUser) {
                 return {
                     filter: null,
                     requestingUserId: null,
                     isAdmin: false,
                     error: "User not found",
                 };
-            const isAdmin = (0, rolePermissions_1.isPrivilegedRoleName)((_a = user.user_role) === null || _a === void 0 ? void 0 : _a.name);
-            const filter = isAdmin ? {} : { assigned_agent_id: user.id };
-            return { filter, requestingUserId: user.id, isAdmin, error: null };
+            }
+            const targetIsAdmin = (0, rolePermissions_1.isPrivilegedRoleName)((_b = targetUser.user_role) === null || _b === void 0 ? void 0 : _b.name);
+            const filter = targetIsAdmin ? {} : { assigned_agent_id: targetUser.id };
+            return {
+                filter,
+                requestingUserId: targetUser.id,
+                isAdmin: targetIsAdmin,
+                error: null,
+            };
         }
-        // 2) try req.user (populated by auth middleware)
-        // @ts-ignore - allow custom user on Request
-        const authUser = req.user;
-        if (authUser && authUser.id) {
-            const user = yield prisma.users.findUnique({
-                where: { id: Number(authUser.id) },
-                include: { user_role: true },
-            });
-            if (!user)
-                return {
-                    filter: null,
-                    requestingUserId: null,
-                    isAdmin: false,
-                    error: "Authenticated user not found",
-                };
-            const isAdmin = (0, rolePermissions_1.isPrivilegedRoleName)((_b = user.user_role) === null || _b === void 0 ? void 0 : _b.name);
-            const filter = isAdmin ? {} : { assigned_agent_id: user.id };
-            return { filter, requestingUserId: user.id, isAdmin, error: null };
-        }
-        // 3) no user info => treat as global/admin access (safe fallback)
-        return { filter: {}, requestingUserId: null, isAdmin: true, error: null };
+        const filter = callerIsAdmin ? {} : { assigned_agent_id: currentUser.id };
+        return {
+            filter,
+            requestingUserId: currentUser.id,
+            isAdmin: callerIsAdmin,
+            error: null,
+        };
     });
 }
 exports.dashboardController = {
@@ -134,19 +172,19 @@ exports.dashboardController = {
                 }
                 const filter = (_a = scope.filter) !== null && _a !== void 0 ? _a : {};
                 // Count all tickets (scoped)
-                const totalTickets = yield prisma.tickets.count({
+                const totalTickets = yield prisma_config_1.default.tickets.count({
                     where: filter,
                 });
-                const openTickets = yield prisma.tickets.count({
+                const openTickets = yield prisma_config_1.default.tickets.count({
                     where: Object.assign(Object.assign({}, filter), { status: { in: ["New", "Open"] } }),
                 });
-                const progressTickets = yield prisma.tickets.count({
+                const progressTickets = yield prisma_config_1.default.tickets.count({
                     where: Object.assign(Object.assign({}, filter), { status: "In Progress" }),
                 });
-                const breachedTickets = yield prisma.tickets.count({
+                const breachedTickets = yield prisma_config_1.default.tickets.count({
                     where: Object.assign(Object.assign({}, filter), { sla_status: "Breached" }),
                 });
-                const reOpenedTickets = yield prisma.tickets.count({
+                const reOpenedTickets = yield prisma_config_1.default.tickets.count({
                     where: Object.assign(Object.assign({}, filter), { reopen_count: {
                             not: null,
                             gt: 0,
@@ -156,15 +194,15 @@ exports.dashboardController = {
                 today.setUTCHours(0, 0, 0, 0);
                 const tomorrow = new Date(today);
                 tomorrow.setUTCDate(today.getUTCDate() + 1);
-                const resolvedToday = yield prisma.tickets.count({
+                const resolvedToday = yield prisma_config_1.default.tickets.count({
                     where: Object.assign(Object.assign({}, filter), { status: "Resolved", 
                         // optionally limit by resolved_at within today:
                         resolved_at: { gte: today, lt: tomorrow } }),
                 });
-                const totalResolved = yield prisma.tickets.count({
+                const totalResolved = yield prisma_config_1.default.tickets.count({
                     where: Object.assign(Object.assign({}, filter), { status: "Resolved" }),
                 });
-                const totalUnAssigned = yield prisma.tickets.count({
+                const totalUnAssigned = yield prisma_config_1.default.tickets.count({
                     where: Object.assign(Object.assign({}, filter), { status: {
                             notIn: ["Resolved", "Closed"],
                         }, assigned_agent_id: null }),
@@ -197,7 +235,7 @@ exports.dashboardController = {
                 }
                 const filter = (_a = scope.filter) !== null && _a !== void 0 ? _a : {};
                 // include created_at in filter, plus scope filter
-                const tickets = yield prisma.tickets.findMany({
+                const tickets = yield prisma_config_1.default.tickets.findMany({
                     where: {
                         AND: [filter, { created_at: { gte: from, lte: to } }],
                     },
@@ -372,7 +410,7 @@ exports.dashboardController = {
                 }
                 const filter = (_a = scope.filter) !== null && _a !== void 0 ? _a : {};
                 // use groupBy with combined filter
-                const counts = yield prisma.tickets.groupBy({
+                const counts = yield prisma_config_1.default.tickets.groupBy({
                     by: ["priority"],
                     where: {
                         AND: [filter, { created_at: { gte: from, lte: to } }],
@@ -386,7 +424,7 @@ exports.dashboardController = {
                         },
                     },
                 });
-                const slaPriorities = yield prisma.sla_configurations.findMany({
+                const slaPriorities = yield prisma_config_1.default.sla_configurations.findMany({
                     where: {
                         id: { in: counts.map((c) => c.priority) },
                     },
@@ -429,7 +467,7 @@ exports.dashboardController = {
                 }
                 const filter = (_a = scope.filter) !== null && _a !== void 0 ? _a : {};
                 // fetch needed fields from DB for date range + scope
-                const tickets = yield prisma.tickets.findMany({
+                const tickets = yield prisma_config_1.default.tickets.findMany({
                     where: {
                         AND: [filter, { created_at: { gte: from, lte: to } }],
                     },
@@ -546,7 +584,7 @@ exports.dashboardController = {
                 }
                 const filter = (_a = scope.filter) !== null && _a !== void 0 ? _a : {};
                 // fetch only created_at for tickets in range + scope
-                const tickets = yield prisma.tickets.findMany({
+                const tickets = yield prisma_config_1.default.tickets.findMany({
                     where: {
                         AND: [filter, { created_at: { gte: from, lte: to } }],
                     },
@@ -592,7 +630,7 @@ exports.dashboardController = {
                 }
                 const filter = (_a = scope.filter) !== null && _a !== void 0 ? _a : {};
                 // 1) fetch tickets in range that have an assigned agent (and respect scope)
-                const tickets = yield prisma.tickets.findMany({
+                const tickets = yield prisma_config_1.default.tickets.findMany({
                     where: {
                         AND: [
                             filter,
@@ -679,7 +717,7 @@ exports.dashboardController = {
                 const agentIds = Array.from(map.keys());
                 const [users, commentCounts] = agentIds.length
                     ? yield Promise.all([
-                        prisma.users.findMany({
+                        prisma_config_1.default.users.findMany({
                             where: { id: { in: agentIds } },
                             select: {
                                 id: true,
@@ -691,7 +729,7 @@ exports.dashboardController = {
                                 user_department: { select: { department_name: true } },
                             },
                         }),
-                        prisma.ticket_comments.groupBy({
+                        prisma_config_1.default.ticket_comments.groupBy({
                             by: ["user_id"],
                             where: {
                                 user_id: { in: agentIds },

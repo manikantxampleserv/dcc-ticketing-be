@@ -8,12 +8,30 @@ exports.createApp = void 0;
 const cookie_parser_1 = __importDefault(require("cookie-parser"));
 const cors_1 = __importDefault(require("cors"));
 const express_1 = __importDefault(require("express"));
+const helmet_1 = __importDefault(require("helmet"));
+const express_rate_limit_1 = __importDefault(require("express-rate-limit"));
 const routes_1 = __importDefault(require("./routes"));
 const responseHandler_1 = require("./middlewares/responseHandler");
 const SLAMonitoringService_1 = require("./utils/SLAMonitoringService");
 const createApp = () => {
     // Create Express application
     const app = (0, express_1.default)();
+    // Security headers (CSP disabled because API serves JSON & styled feedback page)
+    app.use((0, helmet_1.default)({
+        contentSecurityPolicy: false,
+        crossOriginResourcePolicy: { policy: "cross-origin" },
+    }));
+    // Rate limit authentication and password-reset endpoints against brute force
+    const authLimiter = (0, express_rate_limit_1.default)({
+        windowMs: 15 * 60 * 1000,
+        max: 60,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: { success: false, message: "Too many attempts. Please try again later." },
+    });
+    app.use("/api/v1/auth/login", authLimiter);
+    app.use("/api/v1/forgot-password", authLimiter);
+    app.use("/api/v1/reset-password", authLimiter);
     // Middleware to parse JSON bodies
     app.use(express_1.default.json({ limit: "10mb" }));
     app.use(express_1.default.urlencoded({ limit: "10mb", extended: true }));
