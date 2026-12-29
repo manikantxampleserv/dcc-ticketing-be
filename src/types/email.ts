@@ -6,7 +6,11 @@ import { simpleParser } from "mailparser";
 import { PrismaClient } from "@prisma/client";
 import pLimit from "p-limit";
 import { generateTicketNumber } from "../utils/GenerateTicket";
-import { uploadFile } from "../utils/blackbaze";
+import {
+  buildBackblazeFolder,
+  sanitizeStorageSegment,
+  uploadFile,
+} from "../utils/blackbaze";
 import slaMonitor from "../types/slaMonitorService";
 import { generateSLAHistory } from "v1/controllers/ticketController.controller";
 import { replaceBase64ImagesWithUrls } from "./emailImageExtractor";
@@ -35,12 +39,12 @@ interface EmailConfig {
   tls: boolean;
   authTimeout: number;
   keepalive?:
-    | boolean
-    | {
-        interval?: number;
-        idleInterval?: number;
-        forceNoop?: boolean;
-      };
+  | boolean
+  | {
+    interval?: number;
+    idleInterval?: number;
+    forceNoop?: boolean;
+  };
   tlsOptions: {
     rejectUnauthorized: boolean;
     debug?: (msg: string) => void;
@@ -217,7 +221,7 @@ class SimpleEmailTicketSystem {
 
     if (this.imap) {
       this.imap.removeAllListeners();
-      this.imap.on("error", () => {});
+      this.imap.on("error", () => { });
       try {
         this.imap.destroy();
       } catch (destroyErr) {
@@ -442,11 +446,11 @@ class SimpleEmailTicketSystem {
         );
         const rows = this.configId
           ? await prisma.$queryRaw<
-              Array<{ id: number; last_uid: number | null; uid_validity: bigint | number | null }>
-            >`SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE id = ${this.configId}`
+            Array<{ id: number; last_uid: number | null; uid_validity: bigint | number | null }>
+          >`SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE id = ${this.configId}`
           : await prisma.$queryRaw<
-              Array<{ id: number; last_uid: number | null; uid_validity: bigint | number | null }>
-            >`SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE log_inst = ${this.logInst} AND (is_active IS NULL OR is_active = 1)`;
+            Array<{ id: number; last_uid: number | null; uid_validity: bigint | number | null }>
+          >`SELECT TOP 1 id, last_uid, uid_validity FROM email_configurations WHERE log_inst = ${this.logInst} AND (is_active IS NULL OR is_active = 1)`;
         configRecord = rows?.[0] || null;
       }
 
@@ -1251,14 +1255,40 @@ class SimpleEmailTicketSystem {
       let attachments: any[] = [];
 
       if (hasBase64Images || hasRawAttachments) {
-        const tempRef = `${generateTicketNumber(Date.now())}-${crypto.randomBytes(3).toString("hex")}`;
+        const dateKey = new Date().toISOString().slice(0, 10);
+        const senderSlug = sanitizeStorageSegment(
+          senderEmail.split("@")[0],
+          "sender",
+        ).slice(0, 40);
+        const inboundRef = `${dateKey}_${senderSlug}_${crypto.randomBytes(4).toString("hex")}`;
+        const attachmentFolder = existingTicket?.ticket_number
+          ? buildBackblazeFolder(
+            "ticket-comment-attachment",
+            existingTicket.ticket_number,
+          )
+          : buildBackblazeFolder("email-inbound-attachment", inboundRef);
+        const inlineFolder = existingTicket?.ticket_number
+          ? buildBackblazeFolder(
+            "ticket-comment-inline-image",
+            existingTicket.ticket_number,
+          )
+          : buildBackblazeFolder("email-inbound-inline-image", inboundRef);
+
         const [base64Result, attachmentResult] = await Promise.all([
           hasBase64Images
-            ? replaceBase64ImagesWithUrls(body, tempRef)
-            : Promise.resolve(null),
+              ? replaceBase64ImagesWithUrls(
+                body,
+                existingTicket?.ticket_number || inboundRef,
+                inlineFolder,
+              )
+              : Promise.resolve(null),
           hasRawAttachments
-            ? this.processEmailAttachments(email)
-            : Promise.resolve({ attachments: [], cidUrlMap: {} }),
+              ? this.processEmailAttachments(
+                email,
+                existingTicket?.ticket_number,
+                { attachmentFolder, inlineFolder },
+              )
+              : Promise.resolve({ attachments: [], cidUrlMap: {} }),
         ]);
 
         if (base64Result) {
@@ -1379,11 +1409,11 @@ class SimpleEmailTicketSystem {
             byNumber.customers?.email?.toLowerCase() === normalizedSender;
           const isTicketCc = Array.isArray(byNumber.cc_of_ticket)
             ? byNumber.cc_of_ticket.some(
-                (cc: any) =>
-                  cc?.others_of_ticket_cc?.toLowerCase() === normalizedSender ||
-                  cc?.user_of_ticket_cc?.email?.toLowerCase() ===
-                    normalizedSender,
-              )
+              (cc: any) =>
+                cc?.others_of_ticket_cc?.toLowerCase() === normalizedSender ||
+                cc?.user_of_ticket_cc?.email?.toLowerCase() ===
+                normalizedSender,
+            )
             : false;
 
           if (isTicketOwner || isTicketCc) {
@@ -1588,6 +1618,7 @@ class SimpleEmailTicketSystem {
   private async processEmailAttachments(
     email: ParsedEmail,
     ticketNumber?: string,
+    folders?: { attachmentFolder?: string; inlineFolder?: string },
   ): Promise<{ attachments: any[]; cidUrlMap: Record<string, string> }> {
     const attachments: any[] = [];
     const cidUrlMap: Record<string, string> = {};
@@ -1649,14 +1680,27 @@ class SimpleEmailTicketSystem {
                   return;
                 }
 
-                const timestamp = Date.now();
+                const uniquePrefix = `${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
                 const sanitizedName = (
                   attachment.filename || "unknown"
                 ).replace(/[^a-zA-Z0-9.-]/g, "_");
 
-                const fileName = ticketNumber
-                  ? `email-attachments/${ticketNumber}/${timestamp}_${sanitizedName}`
-                  : `email-attachments/temp/${timestamp}_${sanitizedName}`;
+                const targetFolder = isInlineCid
+                  ? folders?.inlineFolder ||
+                  (ticketNumber
+                    ? buildBackblazeFolder("ticket-inline-image", ticketNumber)
+                    : buildBackblazeFolder(
+                      "email-inbound-inline-image",
+                      "general",
+                    ))
+                  : folders?.attachmentFolder ||
+                  (ticketNumber
+                    ? buildBackblazeFolder("ticket-attachment", ticketNumber)
+                    : buildBackblazeFolder(
+                      "email-inbound-attachment",
+                      "general",
+                    ));
+                const fileName = `${targetFolder}/${uniquePrefix}_${sanitizedName}`;
 
                 const fileUrl = await uploadFile(
                   attachment.content,

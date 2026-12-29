@@ -12,6 +12,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.sanitizeStorageSegment = sanitizeStorageSegment;
+exports.sanitizeStorageFileName = sanitizeStorageFileName;
+exports.buildBackblazeFolder = buildBackblazeFolder;
+exports.buildBackblazeFilePath = buildBackblazeFilePath;
 exports.authorizeB2 = authorizeB2;
 exports.uploadFile = uploadFile;
 exports.extractBackblazeFileName = extractBackblazeFileName;
@@ -57,6 +61,52 @@ const testDirectAuth = () => __awaiter(void 0, void 0, void 0, function* () {
         throw err;
     }
 });
+function sanitizeStorageSegment(value, fallback = "general") {
+    const cleaned = String(value !== null && value !== void 0 ? value : "")
+        .trim()
+        .replace(/[^a-zA-Z0-9._-]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+    return cleaned || fallback;
+}
+function sanitizeStorageFileName(originalName, fallback = "file") {
+    const raw = String(originalName !== null && originalName !== void 0 ? originalName : "").trim();
+    if (!raw)
+        return fallback;
+    const cleaned = raw
+        .replace(/[^a-zA-Z0-9._-]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+    return cleaned || fallback;
+}
+function buildBackblazeFolder(category, identifier) {
+    const idSegment = sanitizeStorageSegment(identifier, "general");
+    switch (category) {
+        case "ticket-attachment":
+            return `tickets/${idSegment}/attachments`;
+        case "ticket-inline-image":
+            return `tickets/${idSegment}/inline-images`;
+        case "ticket-comment-attachment":
+            return `tickets/${idSegment}/comments/attachments`;
+        case "ticket-comment-inline-image":
+            return `tickets/${idSegment}/comments/inline-images`;
+        case "email-inbound-attachment":
+            return `emails/inbound/${idSegment}/attachments`;
+        case "email-inbound-inline-image":
+            return `emails/inbound/${idSegment}/inline-images`;
+        case "user-avatar":
+            return `users/${idSegment}/avatars`;
+        case "user-signature":
+            return `users/${idSegment}/signatures`;
+        case "company-signature":
+            return `companies/${idSegment}/signatures`;
+        case "company-footer":
+            return `companies/${idSegment}/footers`;
+    }
+}
+function buildBackblazeFilePath(category, identifier, originalName, uniquePrefix = Date.now()) {
+    const folder = buildBackblazeFolder(category, identifier);
+    const safeFile = sanitizeStorageFileName(originalName, "file");
+    return `${folder}/${uniquePrefix}_${safeFile}`;
+}
 function authorizeB2() {
     return __awaiter(this, void 0, void 0, function* () {
         yield b2.authorize();

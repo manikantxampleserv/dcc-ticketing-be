@@ -24,6 +24,7 @@ exports.companyController = void 0;
 const client_1 = require("@prisma/client");
 const pagination_1 = require("../../utils/pagination");
 const express_validator_1 = require("express-validator");
+const blackbaze_1 = require("../../utils/blackbaze");
 const userSignature_1 = require("../../utils/userSignature");
 const prisma = new client_1.PrismaClient();
 const serializeCompany = (company, includeCreatedAt = false, includeUpdatedAt = false) => (Object.assign(Object.assign(Object.assign({ id: company.id, company_name: company.company_name, domain: company.domain, contact_email: company.contact_email, contact_phone: company.contact_phone, address: company.address, signature: company.signature || "", footer: company.footer || "", is_active: company.is_active ? "Y" : "N" }, (includeCreatedAt && { created_at: company.created_at })), (includeUpdatedAt && { updated_at: company.updated_at })), { customers: Array.isArray(company.customers)
@@ -55,25 +56,48 @@ exports.companyController = {
                     (0, userSignature_1.ensureCompanySignatureColumn)(),
                     (0, userSignature_1.ensureCompanyFooterColumn)(),
                 ]);
-                const [processedSignature, processedFooter] = yield Promise.all([
-                    (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${Date.now()}`),
-                    (0, userSignature_1.processSignatureHtml)(footer, `company-footer-${Date.now()}`),
+                const signatureHasBase64 = typeof signature === "string" && signature.includes("data:image");
+                const footerHasBase64 = typeof footer === "string" && footer.includes("data:image");
+                const [initialSignature, initialFooter] = yield Promise.all([
+                    signatureHasBase64 ? Promise.resolve(null) : (0, userSignature_1.processSignatureHtml)(signature),
+                    footerHasBase64 ? Promise.resolve(null) : (0, userSignature_1.processSignatureHtml)(footer),
                 ]);
-                const company = yield prisma.companies.create({
+                let company = yield prisma.companies.create({
                     data: {
                         company_name,
                         domain,
                         contact_email,
                         contact_phone,
                         address,
-                        signature: processedSignature,
-                        footer: processedFooter,
+                        signature: initialSignature,
+                        footer: initialFooter,
                         is_active,
                     },
                     include: {
                         customers: true,
                     },
                 });
+                if (signatureHasBase64 || footerHasBase64) {
+                    const [processedSignature, processedFooter] = yield Promise.all([
+                        signatureHasBase64
+                            ? (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${company.id}`, (0, blackbaze_1.buildBackblazeFolder)("company-signature", company.id))
+                            : Promise.resolve(undefined),
+                        footerHasBase64
+                            ? (0, userSignature_1.processSignatureHtml)(footer, `company-footer-${company.id}`, (0, blackbaze_1.buildBackblazeFolder)("company-footer", company.id))
+                            : Promise.resolve(undefined),
+                    ]);
+                    company = yield prisma.companies.update({
+                        where: { id: company.id },
+                        data: Object.assign(Object.assign({}, (processedSignature !== undefined
+                            ? { signature: processedSignature }
+                            : {})), (processedFooter !== undefined
+                            ? { footer: processedFooter }
+                            : {})),
+                        include: {
+                            customers: true,
+                        },
+                    });
+                }
                 res.success("Company created successfully", serializeCompany(company), 201);
             }
             catch (error) {
@@ -124,10 +148,10 @@ exports.companyController = {
                         companyData.is_active === true || companyData.is_active === "true";
                 }
                 if (signature !== undefined) {
-                    companyData.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${req.params.id}`);
+                    companyData.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `company-sig-${req.params.id}`, (0, blackbaze_1.buildBackblazeFolder)("company-signature", req.params.id));
                 }
                 if (footer !== undefined) {
-                    companyData.footer = yield (0, userSignature_1.processSignatureHtml)(footer, `company-footer-${req.params.id}`);
+                    companyData.footer = yield (0, userSignature_1.processSignatureHtml)(footer, `company-footer-${req.params.id}`, (0, blackbaze_1.buildBackblazeFolder)("company-footer", req.params.id));
                 }
                 const company = yield prisma.companies.update({
                     where: { id: Number(req.params.id) },

@@ -956,13 +956,21 @@ class SimpleEmailTicketSystem {
                 const hasRawAttachments = Boolean((_k = email.attachments) === null || _k === void 0 ? void 0 : _k.length);
                 let attachments = [];
                 if (hasBase64Images || hasRawAttachments) {
-                    const tempRef = `${(0, GenerateTicket_1.generateTicketNumber)(Date.now())}-${crypto_1.default.randomBytes(3).toString("hex")}`;
+                    const dateKey = new Date().toISOString().slice(0, 10);
+                    const senderSlug = (0, blackbaze_1.sanitizeStorageSegment)(senderEmail.split("@")[0], "sender").slice(0, 40);
+                    const inboundRef = `${dateKey}_${senderSlug}_${crypto_1.default.randomBytes(4).toString("hex")}`;
+                    const attachmentFolder = (existingTicket === null || existingTicket === void 0 ? void 0 : existingTicket.ticket_number)
+                        ? (0, blackbaze_1.buildBackblazeFolder)("ticket-comment-attachment", existingTicket.ticket_number)
+                        : (0, blackbaze_1.buildBackblazeFolder)("email-inbound-attachment", inboundRef);
+                    const inlineFolder = (existingTicket === null || existingTicket === void 0 ? void 0 : existingTicket.ticket_number)
+                        ? (0, blackbaze_1.buildBackblazeFolder)("ticket-comment-inline-image", existingTicket.ticket_number)
+                        : (0, blackbaze_1.buildBackblazeFolder)("email-inbound-inline-image", inboundRef);
                     const [base64Result, attachmentResult] = yield Promise.all([
                         hasBase64Images
-                            ? (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(body, tempRef)
+                            ? (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(body, (existingTicket === null || existingTicket === void 0 ? void 0 : existingTicket.ticket_number) || inboundRef, inlineFolder)
                             : Promise.resolve(null),
                         hasRawAttachments
-                            ? this.processEmailAttachments(email)
+                            ? this.processEmailAttachments(email, existingTicket === null || existingTicket === void 0 ? void 0 : existingTicket.ticket_number, { attachmentFolder, inlineFolder })
                             : Promise.resolve({ attachments: [], cidUrlMap: {} }),
                     ]);
                     if (base64Result) {
@@ -1194,7 +1202,7 @@ class SimpleEmailTicketSystem {
             }
         });
     }
-    processEmailAttachments(email, ticketNumber) {
+    processEmailAttachments(email, ticketNumber, folders) {
         return __awaiter(this, void 0, void 0, function* () {
             const attachments = [];
             const cidUrlMap = {};
@@ -1232,11 +1240,18 @@ class SimpleEmailTicketSystem {
                                 console.warn(`❌ Skipping oversized file: ${attachment.filename} (${actualSize} bytes)`);
                                 return;
                             }
-                            const timestamp = Date.now();
+                            const uniquePrefix = `${Date.now()}_${crypto_1.default.randomBytes(3).toString("hex")}`;
                             const sanitizedName = (attachment.filename || "unknown").replace(/[^a-zA-Z0-9.-]/g, "_");
-                            const fileName = ticketNumber
-                                ? `email-attachments/${ticketNumber}/${timestamp}_${sanitizedName}`
-                                : `email-attachments/temp/${timestamp}_${sanitizedName}`;
+                            const targetFolder = isInlineCid
+                                ? (folders === null || folders === void 0 ? void 0 : folders.inlineFolder) ||
+                                    (ticketNumber
+                                        ? (0, blackbaze_1.buildBackblazeFolder)("ticket-inline-image", ticketNumber)
+                                        : (0, blackbaze_1.buildBackblazeFolder)("email-inbound-inline-image", "general"))
+                                : (folders === null || folders === void 0 ? void 0 : folders.attachmentFolder) ||
+                                    (ticketNumber
+                                        ? (0, blackbaze_1.buildBackblazeFolder)("ticket-attachment", ticketNumber)
+                                        : (0, blackbaze_1.buildBackblazeFolder)("email-inbound-attachment", "general"));
+                            const fileName = `${targetFolder}/${uniquePrefix}_${sanitizedName}`;
                             const fileUrl = yield (0, blackbaze_1.uploadFile)(attachment.content, fileName, attachment.contentType || "application/octet-stream");
                             if (isInlineCid && attachment.cid) {
                                 cidUrlMap[attachment.cid] = fileUrl;

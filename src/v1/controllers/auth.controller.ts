@@ -9,7 +9,12 @@ import {
   ensureUserSignatureColumn,
   processSignatureHtml,
 } from "../../utils/userSignature";
-import { deleteFile, uploadFile } from "../../utils/blackbaze";
+import {
+  buildBackblazeFilePath,
+  buildBackblazeFolder,
+  deleteFile,
+  uploadFile,
+} from "../../utils/blackbaze";
 
 export function sendError(
   res: Response,
@@ -553,6 +558,7 @@ export async function updateProfile(
       updateData.signature = await processSignatureHtml(
         signature,
         `user-sig-${userId}`,
+        buildBackblazeFolder("user-signature", userId),
       );
     }
     if (req.file) {
@@ -563,7 +569,11 @@ export async function updateProfile(
         );
         await deleteFile(filePath).catch(() => {});
       }
-      const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
+      const fileName = buildBackblazeFilePath(
+        "user-avatar",
+        userId,
+        req.file.originalname,
+      );
       updateData.avatar = await uploadFile(
         req.file.buffer,
         fileName,

@@ -468,14 +468,14 @@ function updateProfile(req, res) {
                 updateData.department_id = Number(department_id);
             }
             if (signature !== undefined) {
-                updateData.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${userId}`);
+                updateData.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${userId}`, (0, blackbaze_1.buildBackblazeFolder)("user-signature", userId));
             }
             if (req.file) {
                 if (existingUser.avatar) {
                     const filePath = existingUser.avatar.replace(`${process.env.BACKBLAZE_BUCKET_URL}/`, "");
                     yield (0, blackbaze_1.deleteFile)(filePath).catch(() => { });
                 }
-                const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
+                const fileName = (0, blackbaze_1.buildBackblazeFilePath)("user-avatar", userId, req.file.originalname);
                 updateData.avatar = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
             }
             else if (typeof avatar === "string" && avatar.trim()) {

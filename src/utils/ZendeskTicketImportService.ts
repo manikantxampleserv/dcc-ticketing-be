@@ -1,7 +1,7 @@
 import axios from "axios";
 import pLimit from "p-limit";
 import prisma from "./prisma.config";
-import { uploadFile } from "./blackbaze";
+import { buildBackblazeFilePath, uploadFile } from "./blackbaze";
 import { generateZendeskTicketNumber } from "./GenerateTicket";
 import { BusinessHoursSLACalculator } from "./BussinessHoursSLACalculation";
 import { getMailer } from "../types/sendCreatedResponse";
@@ -953,7 +953,11 @@ export class ZendeskTicketImportService {
               Number(a.size) || undefined,
             );
             const cleanName = sanitizeFileName(a.file_name);
-            const storageKey = `ticket-comment-attachments/ZEN-${zendeskTicketId}/${Date.now()}-${cleanName}`;
+            const storageKey = buildBackblazeFilePath(
+              "ticket-comment-attachment",
+              `ZEN-${zendeskTicketId}`,
+              cleanName,
+            );
             const uploadedUrl = await uploadFile(
               buffer,
               storageKey,

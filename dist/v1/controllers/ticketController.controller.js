@@ -251,12 +251,6 @@ exports.ticketController = {
                 const assigned_by = Number((_a = req === null || req === void 0 ? void 0 : req.user) === null || _a === void 0 ? void 0 : _a.id);
                 const ticket_number = `${Date.now()}`;
                 // const ticket_number = `TCKT-${Date.now()}`;
-                let avatarUrl = null;
-                if (req.file) {
-                    const fileName = `${ticket_number}/${Date.now()}_${req.file.originalname}`;
-                    avatarUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
-                }
-                const attachment_urls = avatarUrl ? JSON.stringify([avatarUrl]) : "";
                 const createdTicket = yield prisma.tickets.create({
                     data: {
                         ticket_number,
@@ -274,7 +268,7 @@ exports.ticketController = {
                         resolved_at,
                         closed_at,
                         assigned_by,
-                        attachment_urls,
+                        attachment_urls: "",
                         is_merged: is_merged !== null && is_merged !== void 0 ? is_merged : false,
                         reopen_count: reopen_count !== null && reopen_count !== void 0 ? reopen_count : 0,
                         time_spent_minutes: time_spent_minutes !== null && time_spent_minutes !== void 0 ? time_spent_minutes : 0,
@@ -290,12 +284,19 @@ exports.ticketController = {
                         created_at: true,
                     },
                 });
+                const finalTicketNumber = (0, GenerateTicket_1.generateTicketNumber)(createdTicket.id);
+                let uploadedAttachmentUrls;
+                if (req.file) {
+                    const fileName = (0, blackbaze_1.buildBackblazeFilePath)("ticket-attachment", finalTicketNumber, req.file.originalname);
+                    const uploadedUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
+                    uploadedAttachmentUrls = JSON.stringify([uploadedUrl]);
+                }
                 const [ticket] = yield Promise.all([
                     prisma.tickets.update({
                         where: { id: createdTicket.id },
-                        data: {
-                            ticket_number: (0, GenerateTicket_1.generateTicketNumber)(createdTicket.id),
-                        },
+                        data: Object.assign({ ticket_number: finalTicketNumber }, (uploadedAttachmentUrls !== undefined
+                            ? { attachment_urls: uploadedAttachmentUrls }
+                            : {})),
                         include: {
                             users: true,
                             other_tickets: true,
@@ -625,7 +626,7 @@ exports.ticketController = {
                 }
                 // Handle newly uploaded attachment file on ticket edit
                 if (req.file) {
-                    const fileName = `${existing.ticket_number}/${Date.now()}_${req.file.originalname}`;
+                    const fileName = (0, blackbaze_1.buildBackblazeFilePath)("ticket-attachment", existing.ticket_number || existing.id, req.file.originalname);
                     const uploadedUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
                     let existingUrls = [];
                     if (existing.attachment_urls) {
@@ -3028,11 +3029,6 @@ exports.ticketController = {
                 //   }
                 // }
                 console.log("Getting File s : ", req.files, req.file);
-                const imageUrls = yield Promise.all((req.files || []).map((file) => {
-                    const fileName = `ticket-${ticket_id}-comment/${Date.now()}_${file.originalname}`;
-                    return (0, blackbaze_1.uploadFile)(file.buffer, fileName, file.mimetype);
-                }));
-                console.log("Image Urls : ", imageUrls);
                 // Validate ticket exists
                 const ticket = yield prisma.tickets.findUnique({
                     where: { id: Number(ticket_id) },
@@ -3080,8 +3076,14 @@ exports.ticketController = {
                     res.error("Ticket not found", 404);
                     return;
                 }
+                const ticketStorageRef = ticket.ticket_number || `id-${ticket.id}`;
+                const imageUrls = yield Promise.all((req.files || []).map((file, idx) => {
+                    const fileName = (0, blackbaze_1.buildBackblazeFilePath)("ticket-comment-attachment", ticketStorageRef, file.originalname, `${Date.now()}_${idx}`);
+                    return (0, blackbaze_1.uploadFile)(file.buffer, fileName, file.mimetype);
+                }));
+                console.log("Image Urls : ", imageUrls);
                 if (typeof comment_text === "string" && comment_text.includes("data:image")) {
-                    const result = yield (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(comment_text, ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number);
+                    const result = yield (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(comment_text, ticketStorageRef, (0, blackbaze_1.buildBackblazeFolder)("ticket-comment-inline-image", ticketStorageRef));
                     new_comment_text = result.html;
                 }
                 let additionalEmails = [];

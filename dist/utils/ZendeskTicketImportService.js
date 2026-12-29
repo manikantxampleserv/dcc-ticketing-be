@@ -664,7 +664,7 @@ class ZendeskTicketImportService {
                         return null;
                     const buffer = yield downloadZendeskAttachment(a.content_url, Number(a.size) || undefined);
                     const cleanName = sanitizeFileName(a.file_name);
-                    const storageKey = `ticket-comment-attachments/ZEN-${zendeskTicketId}/${Date.now()}-${cleanName}`;
+                    const storageKey = (0, blackbaze_1.buildBackblazeFilePath)("ticket-comment-attachment", `ZEN-${zendeskTicketId}`, cleanName);
                     const uploadedUrl = yield (0, blackbaze_1.uploadFile)(buffer, storageKey, a.content_type || "application/octet-stream");
                     summaryStats.uploaded += 1;
                     return uploadedUrl;

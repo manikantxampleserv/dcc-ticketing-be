@@ -326,11 +326,6 @@ function createUser(req, res) {
             yield (0, userSignature_1.ensureUserSignatureColumn)();
             const created_by = req.user ? Number(req.user.id) : null;
             console.log("Creating user by:", created_by, req.body, req.file);
-            let avatarUrl = null;
-            if (req.file) {
-                const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
-                avatarUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
-            }
             const existing_email = yield prisma_config_1.default.users.findUnique({ where: { email } });
             console.log("Existing email check:", existing_email);
             if (existing_email) {
@@ -345,11 +340,30 @@ function createUser(req, res) {
             //   return;
             // }
             const hashed_password = yield bcryptjs_1.default.hash(password_hash, 10);
-            const processedSignature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${Date.now()}`);
+            const signatureHasBase64 = typeof signature === "string" && signature.includes("data:image");
+            const initialSignature = signatureHasBase64
+                ? null
+                : yield (0, userSignature_1.processSignatureHtml)(signature);
             const parsedRoleId = Number(role_id);
             const parsedDeptId = Number(department_id);
             const parsedManagerId = Number(manager_id);
-            const user = yield prisma_config_1.default.users.create({
+            const userInclude = {
+                user_role: { select: { id: true, name: true } },
+                user_department: { select: { id: true, department_name: true } },
+                tickets: true,
+                manager: {
+                    select: {
+                        id: true,
+                        username: true,
+                        email: true,
+                        first_name: true,
+                        last_name: true,
+                        phone: true,
+                        avatar: true,
+                    },
+                },
+            };
+            let user = yield prisma_config_1.default.users.create({
                 data: {
                     username: email === null || email === void 0 ? void 0 : email.split("@")[0],
                     email,
@@ -360,27 +374,27 @@ function createUser(req, res) {
                     department_id: parsedDeptId,
                     phone,
                     manager_id: parsedManagerId > 0 ? parsedManagerId : null,
-                    avatar: avatarUrl,
-                    signature: processedSignature,
+                    avatar: null,
+                    signature: initialSignature,
                     created_by,
                 },
-                include: {
-                    user_role: { select: { id: true, name: true } },
-                    user_department: { select: { id: true, department_name: true } },
-                    tickets: true,
-                    manager: {
-                        select: {
-                            id: true,
-                            username: true,
-                            email: true,
-                            first_name: true,
-                            last_name: true,
-                            phone: true,
-                            avatar: true,
-                        },
-                    },
-                },
+                include: userInclude,
             });
+            if (req.file || signatureHasBase64) {
+                const mediaUpdate = {};
+                if (req.file) {
+                    const fileName = (0, blackbaze_1.buildBackblazeFilePath)("user-avatar", user.id, req.file.originalname);
+                    mediaUpdate.avatar = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
+                }
+                if (signatureHasBase64) {
+                    mediaUpdate.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${user.id}`, (0, blackbaze_1.buildBackblazeFolder)("user-signature", user.id));
+                }
+                user = yield prisma_config_1.default.users.update({
+                    where: { id: user.id },
+                    data: mediaUpdate,
+                    include: userInclude,
+                });
+            }
             res.status(201).json({
                 message: "user created successfully",
                 user: formatUserAvatar(user),
@@ -467,7 +481,7 @@ function updateUser(req, res) {
                     is_active === true || String(is_active).toLowerCase() === "true";
             }
             if (signature !== undefined) {
-                update_data.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${id}`);
+                update_data.signature = yield (0, userSignature_1.processSignatureHtml)(signature, `user-sig-${id}`, (0, blackbaze_1.buildBackblazeFolder)("user-signature", id));
             }
             if (password)
                 update_data.password_hash = yield bcryptjs_1.default.hash(password, 10);
@@ -479,7 +493,7 @@ function updateUser(req, res) {
                     const filePath = existing_user.avatar.replace(`${process.env.BACKBLAZE_BUCKET_URL}/`, "");
                     yield (0, blackbaze_1.deleteFile)(filePath).catch(() => { });
                 }
-                const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
+                const fileName = (0, blackbaze_1.buildBackblazeFilePath)("user-avatar", id, req.file.originalname);
                 const avatarUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
                 update_data.avatar = avatarUrl;
             }

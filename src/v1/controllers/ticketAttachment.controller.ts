@@ -1,6 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import { Request, Response } from "express";
 import {
+  buildBackblazeFilePath,
   deleteFile,
   deleteFilesFromBackblaze,
   uploadFile,
@@ -102,7 +103,17 @@ export const ticketAttachmentController = {
         return;
       }
 
-      const fileName = `fileAttachments/${Date.now()}_${req.file.originalname}`;
+      const ticketRecord = await prisma.tickets.findUnique({
+        where: { id: Number(ticket_id) },
+        select: { ticket_number: true },
+      });
+      const ticketStorageRef =
+        ticketRecord?.ticket_number || `id-${Number(ticket_id)}`;
+      const fileName = buildBackblazeFilePath(
+        response_id ? "ticket-comment-attachment" : "ticket-attachment",
+        ticketStorageRef,
+        req.file.originalname,
+      );
       const fileUrl = await uploadFile(
         req.file.buffer,
         fileName,
@@ -232,9 +243,22 @@ export const ticketAttachmentController = {
           }
         }
 
-        const fileName = `fileAttachments/${Date.now()}_${
-          req.file.originalname
-        }`;
+        const targetTicketId = attachmentData.ticket_id
+          ? Number(attachmentData.ticket_id)
+          : existingAttachment.ticket_id;
+        const targetResponseId =
+          attachmentData.response_id ?? existingAttachment.response_id;
+        const ticketRecord = await prisma.tickets.findUnique({
+          where: { id: targetTicketId },
+          select: { ticket_number: true },
+        });
+        const ticketStorageRef =
+          ticketRecord?.ticket_number || `id-${targetTicketId}`;
+        const fileName = buildBackblazeFilePath(
+          targetResponseId ? "ticket-comment-attachment" : "ticket-attachment",
+          ticketStorageRef,
+          req.file.originalname,
+        );
         const fileUrl = await uploadFile(
           req.file.buffer,
           fileName,

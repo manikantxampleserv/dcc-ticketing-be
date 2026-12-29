@@ -130,7 +130,8 @@ const ALLOWED_INLINE_IMAGE_EXT: Record<string, string> = {
 export const uploadBase64Image = async (
   base64: string,
   mimeType: string,
-  ticketNumber: string
+  ticketNumber: string,
+  folder?: string
 ): Promise<string> => {
   const normalizedMime = (mimeType || "").trim().toLowerCase();
   const ext = ALLOWED_INLINE_IMAGE_EXT[normalizedMime];
@@ -138,10 +139,12 @@ export const uploadBase64Image = async (
     throw new Error(`Unsupported inline image type: ${mimeType}`);
   }
   const safeTicketFolder = (ticketNumber || "general").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const targetFolder = (folder || `tickets/${safeTicketFolder}/inline-images`)
+    .replace(/^\/+|\/+$/g, "");
   const buffer = Buffer.from(base64, "base64");
 
-  return uploadToBackblaze(buffer, `email-image.${ext}`, normalizedMime, {
-    folder: `email-inline/${safeTicketFolder}`,
+  return uploadToBackblaze(buffer, `image.${ext}`, normalizedMime, {
+    folder: targetFolder,
     processImage: false, // ❗ IMPORTANT: DO NOT crop email images
   });
 };

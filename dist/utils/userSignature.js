@@ -199,13 +199,13 @@ function getUserSignatureById(userId) {
  * Converts base64 images inside an HTML signature into hosted URLs so email clients render them.
  */
 function processSignatureHtml(signature_1) {
-    return __awaiter(this, arguments, void 0, function* (signature, prefixKey = "signature") {
+    return __awaiter(this, arguments, void 0, function* (signature, prefixKey = "signature", folder) {
         const raw = (signature || "").trim();
         if (!raw || raw === "<p><br></p>" || raw === "<p></p>")
             return null;
         if (raw.includes("data:image")) {
             try {
-                const result = yield (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(raw, prefixKey);
+                const result = yield (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(raw, prefixKey, folder);
                 return result.html.trim() || raw;
             }
             catch (err) {

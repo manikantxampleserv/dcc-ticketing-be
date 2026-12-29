@@ -1,7 +1,12 @@
 import prisma from "../../utils/prisma.config";
 import { Request, Response } from "express";
 import bcrypt from "bcryptjs";
-import { deleteFile, uploadFile } from "../../utils/blackbaze";
+import {
+  buildBackblazeFilePath,
+  buildBackblazeFolder,
+  deleteFile,
+  uploadFile,
+} from "../../utils/blackbaze";
 import {
   ensureUserSignatureColumn,
   processSignatureHtml,
@@ -348,15 +353,6 @@ export async function createUser(req: any, res: Response): Promise<void> {
 
     const created_by = req.user ? Number(req.user.id) : null;
     console.log("Creating user by:", created_by, req.body, req.file);
-    let avatarUrl = null;
-    if (req.file) {
-      const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
-      avatarUrl = await uploadFile(
-        req.file.buffer,
-        fileName,
-        req.file.mimetype,
-      );
-    }
 
     const existing_email = await prisma.users.findUnique({ where: { email } });
     console.log("Existing email check:", existing_email);
@@ -374,16 +370,34 @@ export async function createUser(req: any, res: Response): Promise<void> {
     // }
 
     const hashed_password = await bcrypt.hash(password_hash, 10);
-    const processedSignature = await processSignatureHtml(
-      signature,
-      `user-sig-${Date.now()}`,
-    );
+    const signatureHasBase64 =
+      typeof signature === "string" && signature.includes("data:image");
+    const initialSignature = signatureHasBase64
+      ? null
+      : await processSignatureHtml(signature);
 
     const parsedRoleId = Number(role_id);
     const parsedDeptId = Number(department_id);
     const parsedManagerId = Number(manager_id);
 
-    const user = await prisma.users.create({
+    const userInclude = {
+      user_role: { select: { id: true, name: true } },
+      user_department: { select: { id: true, department_name: true } },
+      tickets: true,
+      manager: {
+        select: {
+          id: true,
+          username: true,
+          email: true,
+          first_name: true,
+          last_name: true,
+          phone: true,
+          avatar: true,
+        },
+      },
+    };
+
+    let user = await prisma.users.create({
       data: {
         username: email?.split("@")[0],
         email,
@@ -394,27 +408,40 @@ export async function createUser(req: any, res: Response): Promise<void> {
         department_id: parsedDeptId,
         phone,
         manager_id: parsedManagerId > 0 ? parsedManagerId : null,
-        avatar: avatarUrl,
-        signature: processedSignature,
+        avatar: null,
+        signature: initialSignature,
         created_by,
       },
-      include: {
-        user_role: { select: { id: true, name: true } },
-        user_department: { select: { id: true, department_name: true } },
-        tickets: true,
-        manager: {
-          select: {
-            id: true,
-            username: true,
-            email: true,
-            first_name: true,
-            last_name: true,
-            phone: true,
-            avatar: true,
-          },
-        },
-      },
+      include: userInclude,
     });
+
+    if (req.file || signatureHasBase64) {
+      const mediaUpdate: { avatar?: string; signature?: string | null } = {};
+      if (req.file) {
+        const fileName = buildBackblazeFilePath(
+          "user-avatar",
+          user.id,
+          req.file.originalname,
+        );
+        mediaUpdate.avatar = await uploadFile(
+          req.file.buffer,
+          fileName,
+          req.file.mimetype,
+        );
+      }
+      if (signatureHasBase64) {
+        mediaUpdate.signature = await processSignatureHtml(
+          signature,
+          `user-sig-${user.id}`,
+          buildBackblazeFolder("user-signature", user.id),
+        );
+      }
+      user = await prisma.users.update({
+        where: { id: user.id },
+        data: mediaUpdate,
+        include: userInclude,
+      });
+    }
 
     res.status(201).json({
       message: "user created successfully",
@@ -517,6 +544,7 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
       update_data.signature = await processSignatureHtml(
         signature,
         `user-sig-${id}`,
+        buildBackblazeFolder("user-signature", id),
       );
     }
     if (password) update_data.password_hash = await bcrypt.hash(password, 10);
@@ -531,7 +559,11 @@ export async function updateUser(req: Request, res: Response): Promise<void> {
         );
         await deleteFile(filePath).catch(() => {});
       }
-      const fileName = `avatars/${Date.now()}_${req.file.originalname}`;
+      const fileName = buildBackblazeFilePath(
+        "user-avatar",
+        id,
+        req.file.originalname,
+      );
       const avatarUrl = await uploadFile(
         req.file.buffer,
         fileName,

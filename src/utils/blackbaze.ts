@@ -42,6 +42,82 @@ const testDirectAuth = async () => {
     throw err;
   }
 };
+export type BackblazeFolderCategory =
+  | "ticket-attachment"
+  | "ticket-inline-image"
+  | "ticket-comment-attachment"
+  | "ticket-comment-inline-image"
+  | "email-inbound-attachment"
+  | "email-inbound-inline-image"
+  | "user-avatar"
+  | "user-signature"
+  | "company-signature"
+  | "company-footer";
+
+export function sanitizeStorageSegment(
+  value?: string | number | null,
+  fallback = "general",
+): string {
+  const cleaned = String(value ?? "")
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return cleaned || fallback;
+}
+
+export function sanitizeStorageFileName(
+  originalName?: string | null,
+  fallback = "file",
+): string {
+  const raw = String(originalName ?? "").trim();
+  if (!raw) return fallback;
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return cleaned || fallback;
+}
+
+export function buildBackblazeFolder(
+  category: BackblazeFolderCategory,
+  identifier?: string | number | null,
+): string {
+  const idSegment = sanitizeStorageSegment(identifier, "general");
+
+  switch (category) {
+    case "ticket-attachment":
+      return `tickets/${idSegment}/attachments`;
+    case "ticket-inline-image":
+      return `tickets/${idSegment}/inline-images`;
+    case "ticket-comment-attachment":
+      return `tickets/${idSegment}/comments/attachments`;
+    case "ticket-comment-inline-image":
+      return `tickets/${idSegment}/comments/inline-images`;
+    case "email-inbound-attachment":
+      return `emails/inbound/${idSegment}/attachments`;
+    case "email-inbound-inline-image":
+      return `emails/inbound/${idSegment}/inline-images`;
+    case "user-avatar":
+      return `users/${idSegment}/avatars`;
+    case "user-signature":
+      return `users/${idSegment}/signatures`;
+    case "company-signature":
+      return `companies/${idSegment}/signatures`;
+    case "company-footer":
+      return `companies/${idSegment}/footers`;
+  }
+}
+
+export function buildBackblazeFilePath(
+  category: BackblazeFolderCategory,
+  identifier: string | number | null | undefined,
+  originalName?: string | null,
+  uniquePrefix: string | number = Date.now(),
+): string {
+  const folder = buildBackblazeFolder(category, identifier);
+  const safeFile = sanitizeStorageFileName(originalName, "file");
+  return `${folder}/${uniquePrefix}_${safeFile}`;
+}
+
 export async function authorizeB2(): Promise<void> {
   await b2.authorize();
 }

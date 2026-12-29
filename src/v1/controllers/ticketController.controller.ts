@@ -6,6 +6,8 @@ import { BusinessHoursSLACalculator } from "../../utils/BussinessHoursSLACalcula
 import { generateTicketNumber } from "../../utils/GenerateTicket";
 import EmailService from "../../types/sendEmailComment";
 import {
+  buildBackblazeFilePath,
+  buildBackblazeFolder,
   collectTicketFilesFromRecords,
   deleteFilesFromBackblaze,
   uploadFile,
@@ -59,30 +61,30 @@ const serializeTicket = (ticket: any, includeDates = false) => ({
   zendesk_ticket_id: ticket?.zendesk_ticket_id || "",
   ticket_attachments: ticket.ticket_attachments
     ? ticket.ticket_attachments.map((att: any) => ({
-        id: att.id,
-        ticket_id: att.ticket_id,
-        response_id: att.response_id,
-        file_name: att.file_name,
-        original_file_name: att.original_file_name,
-        file_path: att.file_path,
-        file_size: att.file_size ? Number(att.file_size) : null, // ✅ BigInt to Number
-        content_type: att.content_type,
-        file_hash: att.file_hash,
-        uploaded_by: att.uploaded_by,
-        uploaded_by_type: att.uploaded_by_type,
-        is_public: att.is_public,
-        virus_scanned: att.virus_scanned,
-        scan_result: att.scan_result,
-        created_at: att.created_at,
-        users: att.users
-          ? {
-              id: att.users.id,
-              first_name: att.users.first_name,
-              last_name: att.users.last_name,
-              email: att.users.email,
-            }
-          : undefined,
-      }))
+      id: att.id,
+      ticket_id: att.ticket_id,
+      response_id: att.response_id,
+      file_name: att.file_name,
+      original_file_name: att.original_file_name,
+      file_path: att.file_path,
+      file_size: att.file_size ? Number(att.file_size) : null, // ✅ BigInt to Number
+      content_type: att.content_type,
+      file_hash: att.file_hash,
+      uploaded_by: att.uploaded_by,
+      uploaded_by_type: att.uploaded_by_type,
+      is_public: att.is_public,
+      virus_scanned: att.virus_scanned,
+      scan_result: att.scan_result,
+      created_at: att.created_at,
+      users: att.users
+        ? {
+          id: att.users.id,
+          first_name: att.users.first_name,
+          last_name: att.users.last_name,
+          email: att.users.email,
+        }
+        : undefined,
+    }))
     : [],
   ticket_comments: ticket.ticket_comments,
   start_timer_at: ticket.start_timer_at,
@@ -96,59 +98,59 @@ const serializeTicket = (ticket: any, includeDates = false) => ({
   ticket_sla_history: ticket?.ticket_sla_history,
   users: ticket.users
     ? {
-        id: ticket.users?.id,
-        first_name: ticket.users?.first_name,
-        last_name: ticket.users?.last_name,
-        username: ticket.users?.username,
-        avatar: ticket.users?.avatar,
-        email: ticket.users?.email,
-      }
+      id: ticket.users?.id,
+      first_name: ticket.users?.first_name,
+      last_name: ticket.users?.last_name,
+      username: ticket.users?.username,
+      avatar: ticket.users?.avatar,
+      email: ticket.users?.email,
+    }
     : undefined,
   cc_of_ticket: ticket.cc_of_ticket
     ? ticket.cc_of_ticket?.map((val: any) => ({
-        id: val?.user_of_ticket_cc && val?.user_of_ticket_cc?.id,
-        first_name:
-          val?.user_of_ticket_cc && val?.user_of_ticket_cc?.first_name,
-        last_name: val?.user_of_ticket_cc && val?.user_of_ticket_cc?.last_name,
-        email: val?.user_of_ticket_cc && val?.user_of_ticket_cc.email,
-        phone: val?.user_of_ticket_cc && val?.user_of_ticket_cc.phone,
-        avatar: val?.user_of_ticket_cc && val?.user_of_ticket_cc.avatar,
-        other_emails: val?.others_of_ticket_cc && val?.others_of_ticket_cc,
-      }))
+      id: val?.user_of_ticket_cc && val?.user_of_ticket_cc?.id,
+      first_name:
+        val?.user_of_ticket_cc && val?.user_of_ticket_cc?.first_name,
+      last_name: val?.user_of_ticket_cc && val?.user_of_ticket_cc?.last_name,
+      email: val?.user_of_ticket_cc && val?.user_of_ticket_cc.email,
+      phone: val?.user_of_ticket_cc && val?.user_of_ticket_cc.phone,
+      avatar: val?.user_of_ticket_cc && val?.user_of_ticket_cc.avatar,
+      other_emails: val?.others_of_ticket_cc && val?.others_of_ticket_cc,
+    }))
     : undefined,
   customers: ticket.customers
     ? {
-        id: ticket.customers.id,
-        company_id: ticket.customers.company_id,
-        first_name: ticket.customers.first_name,
-        last_name: ticket.customers.last_name,
-        email: ticket.customers.email,
-        phone: ticket.customers.phone,
-        companies: ticket.customers.companies
-          ? {
-              id: ticket.customers.companies.id,
-              company_name: ticket.customers.companies.company_name,
-            }
-          : undefined,
-      }
+      id: ticket.customers.id,
+      company_id: ticket.customers.company_id,
+      first_name: ticket.customers.first_name,
+      last_name: ticket.customers.last_name,
+      email: ticket.customers.email,
+      phone: ticket.customers.phone,
+      companies: ticket.customers.companies
+        ? {
+          id: ticket.customers.companies.id,
+          company_name: ticket.customers.companies.company_name,
+        }
+        : undefined,
+    }
     : undefined,
   agents_user: ticket.agents_user
     ? {
-        id: ticket.agents_user?.id,
-        avatar: ticket.agents_user?.avatar,
-        first_name: ticket.agents_user?.first_name,
-        last_name: ticket.agents_user?.last_name,
-        username: ticket.agents_user?.username,
-        email: ticket.agents_user?.email,
-      }
+      id: ticket.agents_user?.id,
+      avatar: ticket.agents_user?.avatar,
+      first_name: ticket.agents_user?.first_name,
+      last_name: ticket.agents_user?.last_name,
+      username: ticket.agents_user?.username,
+      email: ticket.agents_user?.email,
+    }
     : undefined,
   sla_priority: ticket.sla_priority
     ? {
-        id: ticket.sla_priority?.id,
-        priority: ticket.sla_priority?.priority,
-        response_time_hours: ticket.sla_priority?.response_time_hours,
-        resolution_time_hours: ticket.sla_priority?.resolution_time_hours,
-      }
+      id: ticket.sla_priority?.id,
+      priority: ticket.sla_priority?.priority,
+      response_time_hours: ticket.sla_priority?.response_time_hours,
+      resolution_time_hours: ticket.sla_priority?.resolution_time_hours,
+    }
     : undefined,
 });
 
@@ -348,19 +350,6 @@ export const ticketController = {
       const ticket_number = `${Date.now()}`;
       // const ticket_number = `TCKT-${Date.now()}`;
 
-      let avatarUrl = null;
-      if (req.file) {
-        const fileName = `${ticket_number}/${Date.now()}_${
-          req.file.originalname
-        }`;
-        avatarUrl = await uploadFile(
-          req.file.buffer,
-          fileName,
-          req.file.mimetype,
-        );
-      }
-      const attachment_urls = avatarUrl ? JSON.stringify([avatarUrl]) : "";
-
       const createdTicket = await prisma.tickets.create({
         data: {
           ticket_number,
@@ -378,7 +367,7 @@ export const ticketController = {
           resolved_at,
           closed_at,
           assigned_by,
-          attachment_urls,
+          attachment_urls: "",
           is_merged: is_merged ?? false,
           reopen_count: reopen_count ?? 0,
           time_spent_minutes: time_spent_minutes ?? 0,
@@ -395,11 +384,30 @@ export const ticketController = {
         },
       });
 
+      const finalTicketNumber = generateTicketNumber(createdTicket.id);
+      let uploadedAttachmentUrls: string | undefined;
+      if (req.file) {
+        const fileName = buildBackblazeFilePath(
+          "ticket-attachment",
+          finalTicketNumber,
+          req.file.originalname,
+        );
+        const uploadedUrl = await uploadFile(
+          req.file.buffer,
+          fileName,
+          req.file.mimetype,
+        );
+        uploadedAttachmentUrls = JSON.stringify([uploadedUrl]);
+      }
+
       const [ticket] = await Promise.all([
         prisma.tickets.update({
           where: { id: createdTicket.id },
           data: {
-            ticket_number: generateTicketNumber(createdTicket.id),
+            ticket_number: finalTicketNumber,
+            ...(uploadedAttachmentUrls !== undefined
+              ? { attachment_urls: uploadedAttachmentUrls }
+              : {}),
           },
           include: {
             users: true,
@@ -760,7 +768,11 @@ export const ticketController = {
 
       // Handle newly uploaded attachment file on ticket edit
       if (req.file) {
-        const fileName = `${existing.ticket_number}/${Date.now()}_${req.file.originalname}`;
+        const fileName = buildBackblazeFilePath(
+          "ticket-attachment",
+          existing.ticket_number || existing.id,
+          req.file.originalname,
+        );
         const uploadedUrl = await uploadFile(
           req.file.buffer,
           fileName,
@@ -964,7 +976,7 @@ export const ticketController = {
         Number(ticket?.customers?.l1_support_used_hours || 0),
         Number(ticket?.customers?.l1_support_used_hours),
         Number(ticket?.customers?.l1_support_used_hours || 0) +
-          dataToUpdate.time_spent_minutes,
+        dataToUpdate.time_spent_minutes,
         elapsedSec,
       );
       if (
@@ -1079,15 +1091,15 @@ export const ticketController = {
           : "";
         const prevAgentUser = prevAgentId
           ? await prisma.users
-              .findUnique({
-                where: { id: prevAgentId },
-                select: { first_name: true, last_name: true, email: true },
-              })
-              .catch(() => null)
+            .findUnique({
+              where: { id: prevAgentId },
+              select: { first_name: true, last_name: true, email: true },
+            })
+            .catch(() => null)
           : null;
         const prevAgentName = prevAgentUser
           ? `${prevAgentUser.first_name || ""} ${prevAgentUser.last_name || ""}`.trim() ||
-            prevAgentUser.email
+          prevAgentUser.email
           : "";
         const assignActionType = !nextAgentId
           ? "unassigned"
@@ -1153,10 +1165,10 @@ export const ticketController = {
             actual_time: now,
             ...(isBreached
               ? {
-                  time_to_breach: Math.floor(
-                    (now.getTime() - sla.target_time.getTime()) / 60000,
-                  ),
-                }
+                time_to_breach: Math.floor(
+                  (now.getTime() - sla.target_time.getTime()) / 60000,
+                ),
+              }
               : {}),
           },
         });
@@ -1421,15 +1433,15 @@ export const ticketController = {
         const prevAgentId = Number(existing.assigned_agent_id || 0) || null;
         const prevAgentUser = prevAgentId
           ? await prisma.users
-              .findUnique({
-                where: { id: prevAgentId },
-                select: { first_name: true, last_name: true, email: true },
-              })
-              .catch(() => null)
+            .findUnique({
+              where: { id: prevAgentId },
+              select: { first_name: true, last_name: true, email: true },
+            })
+            .catch(() => null)
           : null;
         const prevAgentName = prevAgentUser
           ? `${prevAgentUser.first_name || ""} ${prevAgentUser.last_name || ""}`.trim() ||
-            prevAgentUser.email
+          prevAgentUser.email
           : "";
 
         void groupNotificationService.notifyGroupByPurpose("ticket_assigned", {
@@ -1782,9 +1794,8 @@ export const ticketController = {
               data: {
                 ticket_id: ticketId,
                 user_id: currentUserId,
-                comment_text: `User <strong>${
-                  user?.first_name + " " + user?.last_name
-                }</strong> added to CC of this ticket.`,
+                comment_text: `User <strong>${user?.first_name + " " + user?.last_name
+                  }</strong> added to CC of this ticket.`,
                 comment_type: "System",
                 is_internal: true,
               },
@@ -2048,11 +2059,11 @@ export const ticketController = {
       const historyWhere = resolvedCustomer?.id
         ? resolvedCustomer.email
           ? {
-              OR: [
-                { customer_id: resolvedCustomer.id },
-                { customer_email: resolvedCustomer.email },
-              ],
-            }
+            OR: [
+              { customer_id: resolvedCustomer.id },
+              { customer_email: resolvedCustomer.email },
+            ],
+          }
           : { customer_id: resolvedCustomer.id }
         : ticket.customer_email
           ? { customer_email: ticket.customer_email }
@@ -2288,8 +2299,8 @@ export const ticketController = {
           : NaN;
         const validZendeskSearchId =
           Number.isSafeInteger(numericSearchId) &&
-          numericSearchId > 0 &&
-          numericSearchId <= 2147483647
+            numericSearchId > 0 &&
+            numericSearchId <= 2147483647
             ? numericSearchId
             : null;
 
@@ -3446,15 +3457,6 @@ export const ticketController = {
       //   }
       // }
       console.log("Getting File s : ", req.files, req.file);
-      const imageUrls = await Promise.all(
-        (req.files || []).map((file: any) => {
-          const fileName = `ticket-${ticket_id}-comment/${Date.now()}_${
-            file.originalname
-          }`;
-          return uploadFile(file.buffer, fileName, file.mimetype);
-        }),
-      );
-      console.log("Image Urls : ", imageUrls);
 
       // Validate ticket exists
       const ticket = await prisma.tickets.findUnique({
@@ -3504,10 +3506,26 @@ export const ticketController = {
         res.error("Ticket not found", 404);
         return;
       }
+
+      const ticketStorageRef = ticket.ticket_number || `id-${ticket.id}`;
+      const imageUrls = await Promise.all(
+        (req.files || []).map((file: any, idx: number) => {
+          const fileName = buildBackblazeFilePath(
+            "ticket-comment-attachment",
+            ticketStorageRef,
+            file.originalname,
+            `${Date.now()}_${idx}`,
+          );
+          return uploadFile(file.buffer, fileName, file.mimetype);
+        }),
+      );
+      console.log("Image Urls : ", imageUrls);
+
       if (typeof comment_text === "string" && comment_text.includes("data:image")) {
         const result = await replaceBase64ImagesWithUrls(
           comment_text,
-          ticket?.ticket_number,
+          ticketStorageRef,
+          buildBackblazeFolder("ticket-comment-inline-image", ticketStorageRef),
         );
         new_comment_text = result.html;
       }
@@ -3519,7 +3537,7 @@ export const ticketController = {
         include_signature === undefined
           ? true
           : include_signature === true ||
-            String(include_signature).toLowerCase() === "true";
+          String(include_signature).toLowerCase() === "true";
       const resolvedCommentType =
         typeof comment_type === "string" && comment_type.trim()
           ? comment_type.trim()
@@ -3662,10 +3680,10 @@ export const ticketController = {
         "Comment created successfully",
         autoOpened
           ? {
-              ...comment,
-              ticket_status: "Open",
-              ...(systemComment ? { system_comment: systemComment } : {}),
-            }
+            ...comment,
+            ticket_status: "Open",
+            ...(systemComment ? { system_comment: systemComment } : {}),
+          }
           : comment,
         201,
       );
@@ -3875,19 +3893,19 @@ export const ticketController = {
 
       const supportHeadUser = supportHeadCandidate
         ? {
-            id: supportHeadCandidate.id,
-            name: `${supportHeadCandidate.first_name || ""} ${supportHeadCandidate.last_name || ""}`.trim(),
-            email: supportHeadCandidate.email,
-            role: supportHeadCandidate.user_role?.name || "Support Head",
-            department: supportHeadCandidate.user_department?.department_name || "",
-          }
+          id: supportHeadCandidate.id,
+          name: `${supportHeadCandidate.first_name || ""} ${supportHeadCandidate.last_name || ""}`.trim(),
+          email: supportHeadCandidate.email,
+          role: supportHeadCandidate.user_role?.name || "Support Head",
+          department: supportHeadCandidate.user_department?.department_name || "",
+        }
         : {
-            id: 0,
-            name: "Support Head",
-            email: "",
-            role: "Support Head",
-            department: "",
-          };
+          id: 0,
+          name: "Support Head",
+          email: "",
+          role: "Support Head",
+          department: "",
+        };
 
       const groupMap = new Map<
         number,
@@ -3919,12 +3937,12 @@ export const ticketController = {
         const targetUser = isUnassigned
           ? supportHeadUser
           : {
-              id: t.agents_user!.id,
-              name: `${t.agents_user!.first_name || ""} ${t.agents_user!.last_name || ""}`.trim(),
-              email: t.agents_user!.email,
-              role: t.agents_user!.user_role?.name || "Agent",
-              department: t.agents_user!.user_department?.department_name || "",
-            };
+            id: t.agents_user!.id,
+            name: `${t.agents_user!.first_name || ""} ${t.agents_user!.last_name || ""}`.trim(),
+            email: t.agents_user!.email,
+            role: t.agents_user!.user_role?.name || "Agent",
+            department: t.agents_user!.user_department?.department_name || "",
+          };
 
         if (isUnassigned) {
           unassignedToHeadCount += 1;
@@ -3965,10 +3983,10 @@ export const ticketController = {
         const customerName =
           t.customers
             ? `${t.customers.first_name || ""} ${t.customers.last_name || ""}`.trim() ||
-              t.customers.email ||
-              t.customer_name ||
-              t.customer_email ||
-              "—"
+            t.customers.email ||
+            t.customer_name ||
+            t.customer_email ||
+            "—"
             : t.customer_name || t.customer_email || "—";
 
         group.tickets.push({

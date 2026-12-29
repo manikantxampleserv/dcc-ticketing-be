@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { paginate } from "../../utils/pagination";
 import { validationResult } from "express-validator";
+import { buildBackblazeFolder } from "../../utils/blackbaze";
 import {
   ensureCompanyFooterColumn,
   ensureCompanySignatureColumn,
@@ -68,26 +69,63 @@ export const companyController = {
         ensureCompanyFooterColumn(),
       ]);
 
-      const [processedSignature, processedFooter] = await Promise.all([
-        processSignatureHtml(signature, `company-sig-${Date.now()}`),
-        processSignatureHtml(footer, `company-footer-${Date.now()}`),
+      const signatureHasBase64 =
+        typeof signature === "string" && signature.includes("data:image");
+      const footerHasBase64 =
+        typeof footer === "string" && footer.includes("data:image");
+      const [initialSignature, initialFooter] = await Promise.all([
+        signatureHasBase64 ? Promise.resolve(null) : processSignatureHtml(signature),
+        footerHasBase64 ? Promise.resolve(null) : processSignatureHtml(footer),
       ]);
 
-      const company = await prisma.companies.create({
+      let company = await prisma.companies.create({
         data: {
           company_name,
           domain,
           contact_email,
           contact_phone,
           address,
-          signature: processedSignature,
-          footer: processedFooter,
+          signature: initialSignature,
+          footer: initialFooter,
           is_active,
         },
         include: {
           customers: true,
         },
       });
+
+      if (signatureHasBase64 || footerHasBase64) {
+        const [processedSignature, processedFooter] = await Promise.all([
+          signatureHasBase64
+            ? processSignatureHtml(
+                signature,
+                `company-sig-${company.id}`,
+                buildBackblazeFolder("company-signature", company.id),
+              )
+            : Promise.resolve(undefined),
+          footerHasBase64
+            ? processSignatureHtml(
+                footer,
+                `company-footer-${company.id}`,
+                buildBackblazeFolder("company-footer", company.id),
+              )
+            : Promise.resolve(undefined),
+        ]);
+        company = await prisma.companies.update({
+          where: { id: company.id },
+          data: {
+            ...(processedSignature !== undefined
+              ? { signature: processedSignature }
+              : {}),
+            ...(processedFooter !== undefined
+              ? { footer: processedFooter }
+              : {}),
+          },
+          include: {
+            customers: true,
+          },
+        });
+      }
 
       res.success(
         "Company created successfully",
@@ -151,12 +189,14 @@ export const companyController = {
         companyData.signature = await processSignatureHtml(
           signature,
           `company-sig-${req.params.id}`,
+          buildBackblazeFolder("company-signature", req.params.id),
         );
       }
       if (footer !== undefined) {
         companyData.footer = await processSignatureHtml(
           footer,
           `company-footer-${req.params.id}`,
+          buildBackblazeFolder("company-footer", req.params.id),
         );
       }
 

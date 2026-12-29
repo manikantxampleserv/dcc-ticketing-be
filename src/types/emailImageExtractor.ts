@@ -8,6 +8,7 @@ const DATA_SRC_ATTR_REGEX =
 export const replaceBase64ImagesWithUrls = async (
   html: string,
   ticketNumber: string,
+  folder?: string,
 ): Promise<{ html: string; imageUrls: string[] }> => {
   const matches = Array.from(html.matchAll(BASE64_IMG_REGEX));
   if (matches.length === 0) {
@@ -15,7 +16,9 @@ export const replaceBase64ImagesWithUrls = async (
   }
 
   const uploadedUrls = await Promise.all(
-    matches.map((match) => uploadBase64Image(match[2], match[1], ticketNumber)),
+    matches.map((match) =>
+      uploadBase64Image(match[2], match[1], ticketNumber, folder),
+    ),
   );
 
   let updatedHtml = html;

@@ -190,13 +190,14 @@ export async function getUserSignatureById(
 export async function processSignatureHtml(
   signature?: string | null,
   prefixKey: string = "signature",
+  folder?: string,
 ): Promise<string | null> {
   const raw = (signature || "").trim();
   if (!raw || raw === "<p><br></p>" || raw === "<p></p>") return null;
 
   if (raw.includes("data:image")) {
     try {
-      const result = await replaceBase64ImagesWithUrls(raw, prefixKey);
+      const result = await replaceBase64ImagesWithUrls(raw, prefixKey, folder);
       return result.html.trim() || raw;
     } catch (err) {
       console.warn("⚠️ Failed to upload base64 image in signature, keeping inline HTML:", err);

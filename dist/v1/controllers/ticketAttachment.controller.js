@@ -79,7 +79,12 @@ exports.ticketAttachmentController = {
                     res.error("File is required", 400);
                     return;
                 }
-                const fileName = `fileAttachments/${Date.now()}_${req.file.originalname}`;
+                const ticketRecord = yield prisma.tickets.findUnique({
+                    where: { id: Number(ticket_id) },
+                    select: { ticket_number: true },
+                });
+                const ticketStorageRef = (ticketRecord === null || ticketRecord === void 0 ? void 0 : ticketRecord.ticket_number) || `id-${Number(ticket_id)}`;
+                const fileName = (0, blackbaze_1.buildBackblazeFilePath)(response_id ? "ticket-comment-attachment" : "ticket-attachment", ticketStorageRef, req.file.originalname);
                 const fileUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
                 const attachment = yield prisma.ticket_attachments.create({
                     data: {
@@ -158,6 +163,7 @@ exports.ticketAttachmentController = {
     },
     updateTicketAttachment(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             try {
                 const id = Number(req.params.id);
                 if (isNaN(id)) {
@@ -171,7 +177,7 @@ exports.ticketAttachmentController = {
                     res.error("Attachment not found", 404);
                     return;
                 }
-                const _a = req.body, { created_at } = _a, attachmentData = __rest(_a, ["created_at"]);
+                const _b = req.body, { created_at } = _b, attachmentData = __rest(_b, ["created_at"]);
                 const updateData = Object.assign({}, attachmentData);
                 if (req.file) {
                     if (existingAttachment.file_path) {
@@ -183,7 +189,16 @@ exports.ticketAttachmentController = {
                             console.error("Error deleting old file:", deleteError);
                         }
                     }
-                    const fileName = `fileAttachments/${Date.now()}_${req.file.originalname}`;
+                    const targetTicketId = attachmentData.ticket_id
+                        ? Number(attachmentData.ticket_id)
+                        : existingAttachment.ticket_id;
+                    const targetResponseId = (_a = attachmentData.response_id) !== null && _a !== void 0 ? _a : existingAttachment.response_id;
+                    const ticketRecord = yield prisma.tickets.findUnique({
+                        where: { id: targetTicketId },
+                        select: { ticket_number: true },
+                    });
+                    const ticketStorageRef = (ticketRecord === null || ticketRecord === void 0 ? void 0 : ticketRecord.ticket_number) || `id-${targetTicketId}`;
+                    const fileName = (0, blackbaze_1.buildBackblazeFilePath)(targetResponseId ? "ticket-comment-attachment" : "ticket-attachment", ticketStorageRef, req.file.originalname);
                     const fileUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
                     updateData.file_path = fileUrl;
                     updateData.original_file_name = req.file.originalname;
