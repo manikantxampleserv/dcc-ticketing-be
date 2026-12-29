@@ -1,6 +1,6 @@
 import { updateAgentValidator } from "./../validators/agent.validator";
 import { customers } from "./../../../node_modules/.prisma/client/index.d";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { Request, Response } from "express";
 import { BusinessHoursSLACalculator } from "../../utils/BussinessHoursSLACalculation";
 import { generateTicketNumber } from "../../utils/GenerateTicket";
@@ -23,6 +23,120 @@ import { isPrivilegedRoleName } from "../../utils/rolePermissions";
 import groupNotificationService from "../services/groupNotification.service";
 
 const prisma = new PrismaClient();
+
+const TERMINAL_REPLY_INDICATOR_STATUSES = new Set([
+  "closed",
+  "resolved",
+  "merged",
+]);
+
+interface LatestPublicCommentRow {
+  ticket_id: number;
+  id: number;
+  user_id: number | null;
+  customer_id: number | null;
+  comment_type: string | null;
+  created_at: Date | string | null;
+}
+
+const isCustomerReplyComment = (comment?: {
+  user_id?: number | null;
+  customer_id?: number | null;
+  comment_type?: string | null;
+} | null): boolean => {
+  if (!comment) return false;
+  if (comment.customer_id) return true;
+  const cType = String(comment.comment_type || "").trim().toLowerCase();
+  return (cType === "email" || cType === "email_reply") && !comment.user_id;
+};
+
+const getCustomerReplyStatusMap = async (
+  tickets: Array<{ id?: number | string | null; status?: string | null }>,
+): Promise<
+  Map<number, { has_customer_reply: boolean; last_customer_reply_at: Date | string | null }>
+> => {
+  const result = new Map<
+    number,
+    { has_customer_reply: boolean; last_customer_reply_at: Date | string | null }
+  >();
+
+  const activeIds = Array.from(
+    new Set(
+      (tickets || [])
+        .filter((t) => {
+          const status = String(t?.status || "").trim().toLowerCase();
+          return !TERMINAL_REPLY_INDICATOR_STATUSES.has(status);
+        })
+        .map((t) => Number(t?.id))
+        .filter((id) => Number.isInteger(id) && id > 0),
+    ),
+  );
+
+  if (activeIds.length === 0) return result;
+
+  try {
+    const chunkSize = 500;
+    for (let i = 0; i < activeIds.length; i += chunkSize) {
+      const chunk = activeIds.slice(i, i + chunkSize);
+      const rows = await prisma.$queryRaw<LatestPublicCommentRow[]>(Prisma.sql`
+        SELECT ticket_id, id, user_id, customer_id, comment_type, created_at
+        FROM (
+          SELECT
+            ticket_id,
+            id,
+            user_id,
+            customer_id,
+            comment_type,
+            created_at,
+            ROW_NUMBER() OVER (PARTITION BY ticket_id ORDER BY created_at DESC, id DESC) AS rn
+          FROM ticket_comments
+          WHERE ticket_id IN (${Prisma.join(chunk)})
+            AND is_internal = 0
+            AND LOWER(ISNULL(comment_type, '')) NOT IN ('system', 'internal')
+        ) ranked
+        WHERE rn = 1
+      `);
+
+      for (const row of rows) {
+        const ticketId = Number(row.ticket_id);
+        if (!ticketId) continue;
+        if (isCustomerReplyComment(row)) {
+          result.set(ticketId, {
+            has_customer_reply: true,
+            last_customer_reply_at: row.created_at || null,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.error("❌ Failed to compute customer reply indicators:", err);
+  }
+
+  return result;
+};
+
+const enrichTicketsWithReplyStatus = async <
+  T extends { id?: number | string | null; status?: string | null },
+>(
+  tickets: T[],
+): Promise<
+  Array<
+    T & {
+      has_customer_reply: boolean;
+      last_customer_reply_at: Date | string | null;
+    }
+  >
+> => {
+  const replyMap = await getCustomerReplyStatusMap(tickets);
+  return tickets.map((ticket) => {
+    const info = replyMap.get(Number(ticket.id));
+    return {
+      ...ticket,
+      has_customer_reply: Boolean(info?.has_customer_reply),
+      last_customer_reply_at: info?.last_customer_reply_at ?? null,
+    };
+  });
+};
 
 const serializeTicket = (ticket: any, includeDates = false) => ({
   id: Number(ticket.id),
@@ -2696,13 +2810,22 @@ export const ticketController = {
             select: {
               id: true,
               ticket_id: true,
-              // user_id: true,
-              // customer_id: true,
+              user_id: true,
+              customer_id: true,
+              is_internal: true,
               email_body_text: true,
               comment_text: true,
               comment_type: true,
               created_at: true,
               ticket_comment_users: {
+                select: {
+                  id: true,
+                  first_name: true,
+                  last_name: true,
+                  email: true,
+                },
+              },
+              ticket_comment_customers: {
                 select: {
                   id: true,
                   first_name: true,
@@ -2730,9 +2853,11 @@ export const ticketController = {
         },
       });
 
+      const enrichedData = await enrichTicketsWithReplyStatus(data as any[]);
+
       res.success(
         "Tickets fetched successfully",
-        data,
+        enrichedData,
         // data.map((ticket: any) => serializeTicket(ticket, true)),
         200,
         pagination,
@@ -3113,9 +3238,11 @@ export const ticketController = {
         },
       });
 
+      const enrichedData = await enrichTicketsWithReplyStatus(data as any[]);
+
       res.success(
         "Tickets fetched successfully",
-        data,
+        enrichedData,
         // data.map((ticket: any) => serializeTicket(ticket, true)),
         200,
         pagination,
@@ -3401,9 +3528,11 @@ export const ticketController = {
         },
       });
 
+      const enrichedData = await enrichTicketsWithReplyStatus(data as any[]);
+
       res.success(
         "Tickets fetched successfully",
-        data,
+        enrichedData,
         // data.map((ticket: any) => serializeTicket(ticket, true)),
         200,
         pagination,
@@ -3928,6 +4057,8 @@ export const ticketController = {
         }
       >();
 
+      const replyStatusMap = await getCustomerReplyStatusMap(unsolvedTickets);
+
       let assignedCount = 0;
       let unassignedToHeadCount = 0;
       let breachedCount = 0;
@@ -3989,6 +4120,8 @@ export const ticketController = {
             "—"
             : t.customer_name || t.customer_email || "—";
 
+        const replyInfo = replyStatusMap.get(Number(t.id));
+
         group.tickets.push({
           id: Number(t.id),
           ticket_number: t.ticket_number,
@@ -4001,6 +4134,8 @@ export const ticketController = {
           created_at: t.created_at,
           updated_at: t.updated_at,
           is_unassigned: isUnassigned,
+          has_customer_reply: Boolean(replyInfo?.has_customer_reply),
+          last_customer_reply_at: replyInfo?.last_customer_reply_at ?? null,
         });
       }
 

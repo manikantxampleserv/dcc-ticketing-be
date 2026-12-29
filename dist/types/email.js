@@ -1322,14 +1322,18 @@ class SimpleEmailTicketSystem {
     createCommentFromEmail(ticket, senderEmail, body, bodyText, messageId, attachments) {
         return __awaiter(this, void 0, void 0, function* () {
             var _a, _b, _c, _d, _e, _f;
-            const isCustomerEmail = ((_b = (_a = ticket.customers) === null || _a === void 0 ? void 0 : _a.email) === null || _b === void 0 ? void 0 : _b.toLowerCase()) === senderEmail.toLowerCase() ||
-                ((_c = ticket.customer_email) === null || _c === void 0 ? void 0 : _c.toLowerCase()) === senderEmail.toLowerCase();
+            const normalizedSender = (senderEmail || "").trim().toLowerCase();
+            const isCustomerEmail = ((_b = (_a = ticket.customers) === null || _a === void 0 ? void 0 : _a.email) === null || _b === void 0 ? void 0 : _b.trim().toLowerCase()) === normalizedSender ||
+                ((_c = ticket.customer_email) === null || _c === void 0 ? void 0 : _c.trim().toLowerCase()) === normalizedSender;
             const agentUser = !isCustomerEmail
                 ? yield prisma.users.findFirst({
-                    where: { email: senderEmail, is_active: true },
+                    where: { email: normalizedSender, is_active: true },
                     select: { id: true, first_name: true, last_name: true, email: true },
                 })
                 : null;
+            // Treat replies from the requester or any non-agent external sender (e.g. CC'd customer colleague)
+            // as customer replies so notifications and reply indicators trigger reliably.
+            const isCustomerReply = isCustomerEmail || !agentUser;
             const cleanedBody = this.stripQuotedEmailReply(body);
             const attachment_urls = JSON.stringify((attachments === null || attachments === void 0 ? void 0 : attachments.map((val) => val.fileUrl)) || []);
             yield prisma.ticket_comments.create({
@@ -1391,21 +1395,21 @@ class SimpleEmailTicketSystem {
                 ticket,
                 commentText: safeBodyText || cleanedBody,
                 authorName: isCustomerEmail ? custDisplayName : senderDisplayName,
-                authorUserId: isCustomerEmail ? null : (agentUser === null || agentUser === void 0 ? void 0 : agentUser.id) || null,
-                isCustomerReply: isCustomerEmail,
+                authorUserId: isCustomerReply ? null : (agentUser === null || agentUser === void 0 ? void 0 : agentUser.id) || null,
+                isCustomerReply,
                 isInternal: false,
             })
                 .catch((err) => console.error("❌ Failed to notify recipients of email reply:", err)));
             yield Promise.all(postTasks);
             (0, realtime_1.emitTicketUpdated)(ticket, "email_comment");
-            if (isCustomerEmail) {
+            if (isCustomerReply) {
                 void groupNotification_service_1.default.notifyGroupByPurpose("customer_reply_received", {
                     ticket,
-                    customerName: custDisplayName,
-                    customerEmail: senderEmail,
-                    performedByName: custDisplayName,
-                    performedByEmail: senderEmail,
-                    actionSummary: `Customer reply received on Ticket #${ticket.ticket_number} from ${custDisplayName}.`,
+                    customerName: isCustomerEmail ? custDisplayName : senderDisplayName,
+                    customerEmail: normalizedSender,
+                    performedByName: isCustomerEmail ? custDisplayName : senderDisplayName,
+                    performedByEmail: normalizedSender,
+                    actionSummary: `Customer reply received on Ticket #${ticket.ticket_number} from ${isCustomerEmail ? custDisplayName : senderDisplayName}.`,
                     detailsHtml: cleanedBody,
                 });
             }
@@ -1413,7 +1417,7 @@ class SimpleEmailTicketSystem {
                 void groupNotification_service_1.default.notifyGroupByPurpose("ticket_comment_added", {
                     ticket,
                     performedByName: senderDisplayName,
-                    performedByEmail: senderEmail,
+                    performedByEmail: normalizedSender,
                     extraFields: [{ label: "Comment Type", value: "Email Reply" }],
                     actionSummary: `Email reply added to Ticket #${ticket.ticket_number} by ${senderDisplayName}.`,
                     detailsHtml: cleanedBody,

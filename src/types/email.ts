@@ -1725,16 +1725,21 @@ class SimpleEmailTicketSystem {
     messageId?: string,
     attachments?: any[],
   ): Promise<void> {
+    const normalizedSender = (senderEmail || "").trim().toLowerCase();
     const isCustomerEmail =
-      ticket.customers?.email?.toLowerCase() === senderEmail.toLowerCase() ||
-      ticket.customer_email?.toLowerCase() === senderEmail.toLowerCase();
+      ticket.customers?.email?.trim().toLowerCase() === normalizedSender ||
+      ticket.customer_email?.trim().toLowerCase() === normalizedSender;
 
     const agentUser = !isCustomerEmail
       ? await prisma.users.findFirst({
-        where: { email: senderEmail, is_active: true },
+        where: { email: normalizedSender, is_active: true },
         select: { id: true, first_name: true, last_name: true, email: true },
       })
       : null;
+
+    // Treat replies from the requester or any non-agent external sender (e.g. CC'd customer colleague)
+    // as customer replies so notifications and reply indicators trigger reliably.
+    const isCustomerReply = isCustomerEmail || !agentUser;
 
     const cleanedBody = this.stripQuotedEmailReply(body);
     const attachment_urls = JSON.stringify(
@@ -1837,8 +1842,8 @@ class SimpleEmailTicketSystem {
           ticket,
           commentText: safeBodyText || cleanedBody,
           authorName: isCustomerEmail ? custDisplayName : senderDisplayName,
-          authorUserId: isCustomerEmail ? null : agentUser?.id || null,
-          isCustomerReply: isCustomerEmail,
+          authorUserId: isCustomerReply ? null : agentUser?.id || null,
+          isCustomerReply,
           isInternal: false,
         })
         .catch((err) =>
@@ -1849,21 +1854,21 @@ class SimpleEmailTicketSystem {
     await Promise.all(postTasks);
     emitTicketUpdated(ticket, "email_comment");
 
-    if (isCustomerEmail) {
+    if (isCustomerReply) {
       void groupNotificationService.notifyGroupByPurpose("customer_reply_received", {
         ticket,
-        customerName: custDisplayName,
-        customerEmail: senderEmail,
-        performedByName: custDisplayName,
-        performedByEmail: senderEmail,
-        actionSummary: `Customer reply received on Ticket #${ticket.ticket_number} from ${custDisplayName}.`,
+        customerName: isCustomerEmail ? custDisplayName : senderDisplayName,
+        customerEmail: normalizedSender,
+        performedByName: isCustomerEmail ? custDisplayName : senderDisplayName,
+        performedByEmail: normalizedSender,
+        actionSummary: `Customer reply received on Ticket #${ticket.ticket_number} from ${isCustomerEmail ? custDisplayName : senderDisplayName}.`,
         detailsHtml: cleanedBody,
       });
     } else {
       void groupNotificationService.notifyGroupByPurpose("ticket_comment_added", {
         ticket,
         performedByName: senderDisplayName,
-        performedByEmail: senderEmail,
+        performedByEmail: normalizedSender,
         extraFields: [{ label: "Comment Type", value: "Email Reply" }],
         actionSummary: `Email reply added to Ticket #${ticket.ticket_number} by ${senderDisplayName}.`,
         detailsHtml: cleanedBody,

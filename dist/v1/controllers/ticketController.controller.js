@@ -28,6 +28,78 @@ const customerColumns_1 = require("../../utils/customerColumns");
 const rolePermissions_1 = require("../../utils/rolePermissions");
 const groupNotification_service_1 = __importDefault(require("../services/groupNotification.service"));
 const prisma = new client_1.PrismaClient();
+const TERMINAL_REPLY_INDICATOR_STATUSES = new Set([
+    "closed",
+    "resolved",
+    "merged",
+]);
+const isCustomerReplyComment = (comment) => {
+    if (!comment)
+        return false;
+    if (comment.customer_id)
+        return true;
+    const cType = String(comment.comment_type || "").trim().toLowerCase();
+    return (cType === "email" || cType === "email_reply") && !comment.user_id;
+};
+const getCustomerReplyStatusMap = (tickets) => __awaiter(void 0, void 0, void 0, function* () {
+    const result = new Map();
+    const activeIds = Array.from(new Set((tickets || [])
+        .filter((t) => {
+        const status = String((t === null || t === void 0 ? void 0 : t.status) || "").trim().toLowerCase();
+        return !TERMINAL_REPLY_INDICATOR_STATUSES.has(status);
+    })
+        .map((t) => Number(t === null || t === void 0 ? void 0 : t.id))
+        .filter((id) => Number.isInteger(id) && id > 0)));
+    if (activeIds.length === 0)
+        return result;
+    try {
+        const chunkSize = 500;
+        for (let i = 0; i < activeIds.length; i += chunkSize) {
+            const chunk = activeIds.slice(i, i + chunkSize);
+            const rows = yield prisma.$queryRaw(client_1.Prisma.sql `
+        SELECT ticket_id, id, user_id, customer_id, comment_type, created_at
+        FROM (
+          SELECT
+            ticket_id,
+            id,
+            user_id,
+            customer_id,
+            comment_type,
+            created_at,
+            ROW_NUMBER() OVER (PARTITION BY ticket_id ORDER BY created_at DESC, id DESC) AS rn
+          FROM ticket_comments
+          WHERE ticket_id IN (${client_1.Prisma.join(chunk)})
+            AND is_internal = 0
+            AND LOWER(ISNULL(comment_type, '')) NOT IN ('system', 'internal')
+        ) ranked
+        WHERE rn = 1
+      `);
+            for (const row of rows) {
+                const ticketId = Number(row.ticket_id);
+                if (!ticketId)
+                    continue;
+                if (isCustomerReplyComment(row)) {
+                    result.set(ticketId, {
+                        has_customer_reply: true,
+                        last_customer_reply_at: row.created_at || null,
+                    });
+                }
+            }
+        }
+    }
+    catch (err) {
+        console.error("❌ Failed to compute customer reply indicators:", err);
+    }
+    return result;
+});
+const enrichTicketsWithReplyStatus = (tickets) => __awaiter(void 0, void 0, void 0, function* () {
+    const replyMap = yield getCustomerReplyStatusMap(tickets);
+    return tickets.map((ticket) => {
+        var _a;
+        const info = replyMap.get(Number(ticket.id));
+        return Object.assign(Object.assign({}, ticket), { has_customer_reply: Boolean(info === null || info === void 0 ? void 0 : info.has_customer_reply), last_customer_reply_at: (_a = info === null || info === void 0 ? void 0 : info.last_customer_reply_at) !== null && _a !== void 0 ? _a : null });
+    });
+});
 const serializeTicket = (ticket, includeDates = false) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s;
     return (Object.assign(Object.assign({ id: Number(ticket.id), ticket_number: ticket.ticket_number, customer_id: ticket.customer_id, customer_name: ticket.customer_name, customer_email: ticket.customer_email, assigned_agent_id: ticket.assigned_agent_id, category_id: ticket.category_id, subject: ticket.subject, description: ticket.description, priority: ticket.priority, status: ticket.status, source: ticket.source, sla_deadline: ticket.sla_deadline, sla_status: ticket.sla_status, first_response_at: ticket.first_response_at, resolved_at: ticket.resolved_at, closed_at: ticket.closed_at, assigned_by: ticket.assigned_by, is_merged: ticket.is_merged, reopen_count: ticket.reopen_count, sla_taken_time_sec: ticket.sla_taken_time_sec, sla_paused_at: ticket.sla_paused_at, time_spent_minutes: ticket.time_spent_minutes, last_reopened_at: ticket.last_reopened_at, customer_satisfaction_rating: ticket.customer_satisfaction_rating, customer_feedback: ticket.customer_feedback, tags: ticket.tags, email_thread_id: ticket.email_thread_id, original_email_message_id: ticket.original_email_message_id, merged_into_ticket_id: ticket.merged_into_ticket_id, attachment_urls: (ticket === null || ticket === void 0 ? void 0 : ticket.attachment_urls) || "", email_body_text: (ticket === null || ticket === void 0 ? void 0 : ticket.email_body_text) || "", support_level_id: (ticket === null || ticket === void 0 ? void 0 : ticket.support_level_id) || "", zendesk_ticket_id: (ticket === null || ticket === void 0 ? void 0 : ticket.zendesk_ticket_id) || "", ticket_attachments: ticket.ticket_attachments
@@ -2337,13 +2409,22 @@ exports.ticketController = {
                             select: {
                                 id: true,
                                 ticket_id: true,
-                                // user_id: true,
-                                // customer_id: true,
+                                user_id: true,
+                                customer_id: true,
+                                is_internal: true,
                                 email_body_text: true,
                                 comment_text: true,
                                 comment_type: true,
                                 created_at: true,
                                 ticket_comment_users: {
+                                    select: {
+                                        id: true,
+                                        first_name: true,
+                                        last_name: true,
+                                        email: true,
+                                    },
+                                },
+                                ticket_comment_customers: {
                                     select: {
                                         id: true,
                                         first_name: true,
@@ -2369,7 +2450,8 @@ exports.ticketController = {
                         // },
                     },
                 });
-                res.success("Tickets fetched successfully", data, 
+                const enrichedData = yield enrichTicketsWithReplyStatus(data);
+                res.success("Tickets fetched successfully", enrichedData, 
                 // data.map((ticket: any) => serializeTicket(ticket, true)),
                 200, pagination);
             }
@@ -2722,7 +2804,8 @@ exports.ticketController = {
                         // },
                     },
                 });
-                res.success("Tickets fetched successfully", data, 
+                const enrichedData = yield enrichTicketsWithReplyStatus(data);
+                res.success("Tickets fetched successfully", enrichedData, 
                 // data.map((ticket: any) => serializeTicket(ticket, true)),
                 200, pagination);
             }
@@ -2985,7 +3068,8 @@ exports.ticketController = {
                         // },
                     },
                 });
-                res.success("Tickets fetched successfully", data, 
+                const enrichedData = yield enrichTicketsWithReplyStatus(data);
+                res.success("Tickets fetched successfully", enrichedData, 
                 // data.map((ticket: any) => serializeTicket(ticket, true)),
                 200, pagination);
             }
@@ -3331,7 +3415,7 @@ exports.ticketController = {
     },
     getUnsolvedTicketsByUser(_req, res) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c, _d, _e, _f;
+            var _a, _b, _c, _d, _e, _f, _g;
             try {
                 const whereClause = {
                     status: { notIn: ["Closed", "Resolved", "Merged"] },
@@ -3411,6 +3495,7 @@ exports.ticketController = {
                         department: "",
                     };
                 const groupMap = new Map();
+                const replyStatusMap = yield getCustomerReplyStatusMap(unsolvedTickets);
                 let assignedCount = 0;
                 let unassignedToHeadCount = 0;
                 let breachedCount = 0;
@@ -3467,6 +3552,7 @@ exports.ticketController = {
                             t.customer_email ||
                             "—"
                         : t.customer_name || t.customer_email || "—";
+                    const replyInfo = replyStatusMap.get(Number(t.id));
                     group.tickets.push({
                         id: Number(t.id),
                         ticket_number: t.ticket_number,
@@ -3479,6 +3565,8 @@ exports.ticketController = {
                         created_at: t.created_at,
                         updated_at: t.updated_at,
                         is_unassigned: isUnassigned,
+                        has_customer_reply: Boolean(replyInfo === null || replyInfo === void 0 ? void 0 : replyInfo.has_customer_reply),
+                        last_customer_reply_at: (_g = replyInfo === null || replyInfo === void 0 ? void 0 : replyInfo.last_customer_reply_at) !== null && _g !== void 0 ? _g : null,
                     });
                 }
                 const groups = Array.from(groupMap.values()).sort((a, b) => {
