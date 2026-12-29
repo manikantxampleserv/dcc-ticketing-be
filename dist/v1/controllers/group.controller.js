@@ -99,16 +99,25 @@ function parseUserIds(raw) {
 exports.groupController = {
     getGroupPurposes(_req, res) {
         return __awaiter(this, void 0, void 0, function* () {
+            var _a;
             try {
-                yield (0, groupNotification_service_1.ensureNotificationGroupTables)();
-                const existingGroups = yield prisma_config_1.default.notification_groups.findMany({
-                    select: {
-                        id: true,
-                        group_name: true,
-                        purpose: true,
-                        is_active: true,
-                    },
-                });
+                let existingGroups = [];
+                try {
+                    yield (0, groupNotification_service_1.ensureNotificationGroupTables)();
+                    if (typeof ((_a = prisma_config_1.default.notification_groups) === null || _a === void 0 ? void 0 : _a.findMany) === "function") {
+                        existingGroups = yield prisma_config_1.default.notification_groups.findMany({
+                            select: {
+                                id: true,
+                                group_name: true,
+                                purpose: true,
+                                is_active: true,
+                            },
+                        });
+                    }
+                }
+                catch (dbError) {
+                    console.warn("getGroupPurposes: failed to load existing groups, returning static purpose list:", (dbError === null || dbError === void 0 ? void 0 : dbError.message) || dbError);
+                }
                 const byPurpose = new Map(existingGroups.map((g) => [g.purpose, g]));
                 const purposes = groupPurposes_1.GROUP_BY_PURPOSES.map((p) => {
                     var _a, _b, _c;

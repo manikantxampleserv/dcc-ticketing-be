@@ -101,16 +101,32 @@ function parseUserIds(raw: unknown): number[] {
 export const groupController = {
   async getGroupPurposes(_req: AuthRequest, res: Response): Promise<void> {
     try {
-      await ensureNotificationGroupTables();
+      let existingGroups: Array<{
+        id: number;
+        group_name: string;
+        purpose: string;
+        is_active: boolean;
+      }> = [];
 
-      const existingGroups = await prisma.notification_groups.findMany({
-        select: {
-          id: true,
-          group_name: true,
-          purpose: true,
-          is_active: true,
-        },
-      });
+      try {
+        await ensureNotificationGroupTables();
+
+        if (typeof prisma.notification_groups?.findMany === "function") {
+          existingGroups = await prisma.notification_groups.findMany({
+            select: {
+              id: true,
+              group_name: true,
+              purpose: true,
+              is_active: true,
+            },
+          });
+        }
+      } catch (dbError: any) {
+        console.warn(
+          "getGroupPurposes: failed to load existing groups, returning static purpose list:",
+          dbError?.message || dbError,
+        );
+      }
 
       const byPurpose = new Map(existingGroups.map((g) => [g.purpose, g]));
 

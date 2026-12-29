@@ -37,8 +37,9 @@ export async function ensureNotificationGroupTables(): Promise<void> {
         );
         CREATE INDEX IX_notification_groups_purpose ON notification_groups(purpose);
         CREATE INDEX IX_notification_groups_is_active ON notification_groups(is_active);
-      END
-
+      END;
+    `);
+    await prisma.$executeRawUnsafe(`
       IF OBJECT_ID('notification_group_members', 'U') IS NULL
       BEGIN
         CREATE TABLE notification_group_members (
@@ -52,7 +53,7 @@ export async function ensureNotificationGroupTables(): Promise<void> {
         );
         CREATE INDEX IX_notification_group_members_group_id ON notification_group_members(group_id);
         CREATE INDEX IX_notification_group_members_user_id ON notification_group_members(user_id);
-      END
+      END;
     `);
     groupTablesChecked = true;
   } catch (err) {
