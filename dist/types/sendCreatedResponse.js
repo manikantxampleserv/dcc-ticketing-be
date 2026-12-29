@@ -287,6 +287,7 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
             ? `Re: ${cleanSub}`
             : `Re: ${cleanSub} [#${ticketNumber}]`;
         const headers = {
+            "X-DCC-System-Email": "true",
             "X-Ticket-ID": ticketNumber,
             "X-Ticket-DB-ID": ticketId.toString(),
             "Auto-Submitted": "auto-replied",

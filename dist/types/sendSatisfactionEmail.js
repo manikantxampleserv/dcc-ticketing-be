@@ -103,10 +103,19 @@ const sendSatisfactionEmail = (_a) => __awaiter(void 0, [_a], void 0, function* 
     });
     const fromAddress = process.env.MAIL_FROM ||
         (fromEmail ? `"${fromName.replace(/"/g, "")}" <${fromEmail}>` : undefined);
+    const domain = fromEmail && fromEmail.includes("@")
+        ? fromEmail.split("@")[1]
+        : "dcctz.com";
+    const feedbackMessageId = `<ticket-${ticketId}-feedback-${Date.now()}@${domain}>`;
     yield transporter.sendMail(Object.assign(Object.assign({ to: requesterName
             ? `"${requesterName.replace(/"/g, "")}" <${normalizedEmail}>`
             : normalizedEmail, from: fromAddress }, (replyTo || fromEmail ? { replyTo: replyTo || fromEmail } : {})), { 
         // cc: ["shreyansh.tripathi@ampleserv.com", "anil.kumar@ampleserv.com"],
-        subject: `Ticket #${ticketNumber} resolved — quick feedback`, html }));
+        subject: `Ticket #${ticketNumber} resolved — quick feedback`, html, messageId: feedbackMessageId, headers: {
+            "Auto-Submitted": "auto-generated",
+            "X-DCC-System-Email": "true",
+            "X-Ticket-ID": String(ticketNumber),
+            "X-Ticket-DB-ID": String(ticketId),
+        } }));
 });
 exports.sendSatisfactionEmail = sendSatisfactionEmail;

@@ -1,4 +1,5 @@
 // Email service for sending comments
+import crypto from "crypto";
 import { PrismaClient } from "@prisma/client";
 import nodemailer from "nodemailer";
 import {
@@ -534,6 +535,8 @@ class EmailService {
         "In-Reply-To": parentMessageId,
         "Thread-Topic": ticket.subject || cleanSub,
         "Thread-Index": this.generateThreadIndex(ticket.id),
+        "Auto-Submitted": "auto-generated",
+        "X-DCC-System-Email": "true",
         "X-Ticket-ID": ticket.ticket_number,
         "X-Original-Message-ID":
           ticket.original_email_message_id || ticket.email_thread_id || msgId,
@@ -980,6 +983,8 @@ class EmailService {
         headers: {
           "Thread-Topic": ticket.subject,
           "Thread-Index": this.generateThreadIndex(ticket.id),
+          "Auto-Submitted": "auto-generated",
+          "X-DCC-System-Email": "true",
           "X-Ticket-ID": ticket.ticket_number,
           "X-Original-Message-ID": newMessageId,
         },
@@ -1345,6 +1350,10 @@ class EmailService {
       const fromName = (
         config.from_name || "Doubleclick Consulting Limited"
       ).replace(/[\r\n"]+/g, "");
+      const domain = fromEmail.includes("@")
+        ? fromEmail.split("@")[1]
+        : "dcctz.com";
+      const systemMessageId = `<dcc-system-${Date.now()}-${crypto.randomBytes(6).toString("hex")}@${domain}>`;
 
       await this.transporter.sendMail({
         from: `"${fromName}" <${fromEmail}>`,
@@ -1352,8 +1361,13 @@ class EmailService {
         to: recipients,
         subject: options.subject,
         html: options.html,
+        messageId: systemMessageId,
         ...(options.text ? { text: options.text } : {}),
-        ...(options.headers ? { headers: options.headers } : {}),
+        headers: {
+          ...(options.headers || {}),
+          "Auto-Submitted": "auto-generated",
+          "X-DCC-System-Email": "true",
+        },
       });
 
       return true;

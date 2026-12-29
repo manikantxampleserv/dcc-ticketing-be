@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 // Email service for sending comments
+const crypto_1 = __importDefault(require("crypto"));
 const client_1 = require("@prisma/client");
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const emailWhitelist_1 = require("../utils/emailWhitelist");
@@ -410,6 +411,8 @@ class EmailService {
                     "In-Reply-To": parentMessageId,
                     "Thread-Topic": ticket.subject || cleanSub,
                     "Thread-Index": this.generateThreadIndex(ticket.id),
+                    "Auto-Submitted": "auto-generated",
+                    "X-DCC-System-Email": "true",
                     "X-Ticket-ID": ticket.ticket_number,
                     "X-Original-Message-ID": ticket.original_email_message_id || ticket.email_thread_id || msgId,
                 });
@@ -753,6 +756,8 @@ class EmailService {
                     headers: {
                         "Thread-Topic": ticket.subject,
                         "Thread-Index": this.generateThreadIndex(ticket.id),
+                        "Auto-Submitted": "auto-generated",
+                        "X-DCC-System-Email": "true",
                         "X-Ticket-ID": ticket.ticket_number,
                         "X-Original-Message-ID": newMessageId,
                     },
@@ -1078,7 +1083,11 @@ class EmailService {
                     "";
                 const replyToEmail = envReplyTo || fromEmail;
                 const fromName = (config.from_name || "Doubleclick Consulting Limited").replace(/[\r\n"]+/g, "");
-                yield this.transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: replyToEmail, to: recipients, subject: options.subject, html: options.html }, (options.text ? { text: options.text } : {})), (options.headers ? { headers: options.headers } : {})));
+                const domain = fromEmail.includes("@")
+                    ? fromEmail.split("@")[1]
+                    : "dcctz.com";
+                const systemMessageId = `<dcc-system-${Date.now()}-${crypto_1.default.randomBytes(6).toString("hex")}@${domain}>`;
+                yield this.transporter.sendMail(Object.assign(Object.assign({ from: `"${fromName}" <${fromEmail}>`, replyTo: replyToEmail, to: recipients, subject: options.subject, html: options.html, messageId: systemMessageId }, (options.text ? { text: options.text } : {})), { headers: Object.assign(Object.assign({}, (options.headers || {})), { "Auto-Submitted": "auto-generated", "X-DCC-System-Email": "true" }) }));
                 return true;
             }
             catch (error) {

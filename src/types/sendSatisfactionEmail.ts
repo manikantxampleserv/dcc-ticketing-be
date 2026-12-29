@@ -155,6 +155,11 @@ export const sendSatisfactionEmail = async ({
   const fromAddress =
     process.env.MAIL_FROM ||
     (fromEmail ? `"${fromName.replace(/"/g, "")}" <${fromEmail}>` : undefined);
+  const domain =
+    fromEmail && fromEmail.includes("@")
+      ? fromEmail.split("@")[1]
+      : "dcctz.com";
+  const feedbackMessageId = `<ticket-${ticketId}-feedback-${Date.now()}@${domain}>`;
 
   await transporter.sendMail({
     to: requesterName
@@ -165,5 +170,12 @@ export const sendSatisfactionEmail = async ({
     // cc: ["shreyansh.tripathi@ampleserv.com", "anil.kumar@ampleserv.com"],
     subject: `Ticket #${ticketNumber} resolved — quick feedback`,
     html,
+    messageId: feedbackMessageId,
+    headers: {
+      "Auto-Submitted": "auto-generated",
+      "X-DCC-System-Email": "true",
+      "X-Ticket-ID": String(ticketNumber),
+      "X-Ticket-DB-ID": String(ticketId),
+    },
   });
 };

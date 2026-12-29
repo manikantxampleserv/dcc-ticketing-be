@@ -353,6 +353,7 @@ export const sendTicketCreatedEmail = async ({
       : `Re: ${cleanSub} [#${ticketNumber}]`;
 
     const headers: Record<string, string | string[]> = {
+      "X-DCC-System-Email": "true",
       "X-Ticket-ID": ticketNumber,
       "X-Ticket-DB-ID": ticketId.toString(),
       "Auto-Submitted": "auto-replied",

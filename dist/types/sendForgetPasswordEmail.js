@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sendSystemEmail = sendSystemEmail;
+const crypto_1 = __importDefault(require("crypto"));
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const client_1 = require("@prisma/client");
 const prisma = new client_1.PrismaClient();
@@ -47,8 +48,15 @@ function sendSystemEmail(_a) {
             process.env.SMTP_USERNAME ||
             "").trim();
         const replyToEmail = (process.env.SMTP_REPLY_TO || fromEmail).trim();
+        const domain = fromEmail.includes("@")
+            ? fromEmail.split("@")[1]
+            : "dcctz.com";
+        const systemMessageId = `<dcc-reset-${Date.now()}-${crypto_1.default.randomBytes(6).toString("hex")}@${domain}>`;
         yield transporter.sendMail(Object.assign(Object.assign({ from: `Doubleclick Consulting Limited <${fromEmail}>` }, (replyToEmail ? { replyTo: replyToEmail } : {})), { to,
             subject,
-            html }));
+            html, messageId: systemMessageId, headers: {
+                "Auto-Submitted": "auto-generated",
+                "X-DCC-System-Email": "true",
+            } }));
     });
 }

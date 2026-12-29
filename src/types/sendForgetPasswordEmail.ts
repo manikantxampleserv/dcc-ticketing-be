@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { PrismaClient } from "@prisma/client";
 
@@ -46,6 +47,10 @@ export async function sendSystemEmail({
     ""
   ).trim();
   const replyToEmail = (process.env.SMTP_REPLY_TO || fromEmail).trim();
+  const domain = fromEmail.includes("@")
+    ? fromEmail.split("@")[1]
+    : "dcctz.com";
+  const systemMessageId = `<dcc-reset-${Date.now()}-${crypto.randomBytes(6).toString("hex")}@${domain}>`;
 
   await transporter.sendMail({
     from: `Doubleclick Consulting Limited <${fromEmail}>`,
@@ -53,5 +58,10 @@ export async function sendSystemEmail({
     to,
     subject,
     html,
+    messageId: systemMessageId,
+    headers: {
+      "Auto-Submitted": "auto-generated",
+      "X-DCC-System-Email": "true",
+    },
   });
 }

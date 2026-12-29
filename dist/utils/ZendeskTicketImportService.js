@@ -948,6 +948,8 @@ class ZendeskTicketImportService {
                 ticket.email_thread_id,
             ].filter(isRfcMessageId)));
             const headers = {
+                "Auto-Submitted": "auto-generated",
+                "X-DCC-System-Email": "true",
                 "X-Ticket-ID": ticket.ticket_number,
                 "X-Ticket-DB-ID": String(ticket.id),
                 "X-Zendesk-Ticket-ID": String(ticket.zendesk_ticket_id),

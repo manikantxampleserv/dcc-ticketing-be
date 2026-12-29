@@ -1352,6 +1352,8 @@ export class ZendeskTicketImportService {
     );
 
     const headers: Record<string, string> = {
+      "Auto-Submitted": "auto-generated",
+      "X-DCC-System-Email": "true",
       "X-Ticket-ID": ticket.ticket_number,
       "X-Ticket-DB-ID": String(ticket.id),
       "X-Zendesk-Ticket-ID": String(ticket.zendesk_ticket_id),
