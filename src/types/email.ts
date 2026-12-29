@@ -61,6 +61,9 @@ interface ParsedEmail {
   cc?: {
     value?: EmailAddressEntry[];
   };
+  replyTo?: {
+    value?: EmailAddressEntry[];
+  };
   subject?: string;
   text?: string;
   html?: string | false;
@@ -1064,6 +1067,256 @@ class SimpleEmailTicketSystem {
     }
   }
 
+  private isSupportMailboxAddress(email?: string | null): boolean {
+    if (!email || typeof email !== "string") return false;
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return false;
+    if (this.supportEmails.has(normalized)) return true;
+
+    const atIdx = normalized.indexOf("@");
+    if (atIdx <= 0) return false;
+    const localPart = normalized.slice(0, atIdx);
+    const domain = normalized.slice(atIdx + 1);
+    const plusIdx = localPart.indexOf("+");
+    if (plusIdx > 0) {
+      return this.supportEmails.has(`${localPart.slice(0, plusIdx)}@${domain}`);
+    }
+    return false;
+  }
+
+  private extractListHeaderCandidates(
+    headers: Map<string, any> | undefined,
+  ): { listIds: string[]; listPostEmails: Set<string> } {
+    const listIds: string[] = [];
+    const listPostEmails = new Set<string>();
+    if (!headers || typeof headers.get !== "function") {
+      return { listIds, listPostEmails };
+    }
+
+    // Standard raw headers (in case headers weren't folded by mailparser)
+    for (const raw of this.getHeaderValues(headers, "list-id")) {
+      const bracketed = raw.match(/<([^>]+)>/g);
+      const tokens = (
+        bracketed
+          ? bracketed.map((t) => t.slice(1, -1))
+          : raw.split(/\s+/)
+      )
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      listIds.push(...tokens);
+    }
+    this.extractEmailsFromValue(headers.get("list-post"), listPostEmails);
+
+    // mailparser folds List-Id / List-Post into a structured "list" header object
+    // e.g. { id: { name: "SAP Support", id: "sapsupport.doubleclick.co.tz" }, post: { mail: "sapsupport@doubleclick.co.tz" } }
+    const listObj = headers.get("list");
+    if (listObj && typeof listObj === "object") {
+      const listIdEntry = listObj.id;
+      if (typeof listIdEntry === "string" && listIdEntry.trim()) {
+        listIds.push(listIdEntry.trim().toLowerCase());
+      } else if (listIdEntry && typeof listIdEntry === "object") {
+        if (typeof listIdEntry.id === "string" && listIdEntry.id.trim()) {
+          listIds.push(listIdEntry.id.trim().toLowerCase());
+        }
+        if (typeof listIdEntry.name === "string" && listIdEntry.name.trim()) {
+          listIds.push(listIdEntry.name.trim().toLowerCase());
+        }
+        if (typeof listIdEntry.text === "string" && listIdEntry.text.trim()) {
+          listIds.push(listIdEntry.text.trim().toLowerCase());
+        }
+      }
+
+      const listPostEntry = listObj.post;
+      if (listPostEntry) {
+        if (typeof listPostEntry === "object" && typeof listPostEntry.mail === "string") {
+          listPostEmails.add(listPostEntry.mail.trim().toLowerCase());
+        }
+        this.extractEmailsFromValue(listPostEntry, listPostEmails);
+      }
+    }
+
+    return { listIds, listPostEmails };
+  }
+
+  private extractListIdMatchesSupport(
+    headers: Map<string, any> | undefined,
+  ): boolean {
+    if (!headers || typeof headers.get !== "function" || this.supportEmails.size === 0) {
+      return false;
+    }
+
+    const { listIds, listPostEmails } = this.extractListHeaderCandidates(headers);
+
+    const supportListIds = new Set(
+      Array.from(this.supportEmails)
+        .filter((addr) => addr.includes("@"))
+        .map((addr) => addr.replace("@", ".")),
+    );
+
+    for (const token of listIds) {
+      if (supportListIds.has(token) || this.isSupportMailboxAddress(token)) {
+        return true;
+      }
+    }
+
+    for (const addr of listPostEmails) {
+      if (this.isSupportMailboxAddress(addr)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private isSupportGroupDelivery(email: ParsedEmail): boolean {
+    if (this.supportEmails.size === 0) return false;
+
+    const headers = email.headers;
+    if (!headers || typeof headers.get !== "function") return false;
+
+    if (this.extractListIdMatchesSupport(headers)) {
+      return true;
+    }
+
+    const groupHeaders = ["x-beenthere", "mailing-list", "list-post", "sender"];
+    const addresses = new Set<string>();
+    for (const headerName of groupHeaders) {
+      this.extractEmailsFromValue(headers.get(headerName), addresses);
+    }
+
+    for (const addr of addresses) {
+      if (this.isSupportMailboxAddress(addr)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private extractAddressEntries(value: any, out: EmailAddressEntry[]): void {
+    if (!value) return;
+    if (typeof value === "string") {
+      const emailMatches = value.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi);
+      if (emailMatches) {
+        const cleanedText = value.trim();
+        for (const match of emailMatches) {
+          let name = "";
+          if (emailMatches.length === 1) {
+            const angleIdx = cleanedText.indexOf("<");
+            if (angleIdx > 0) {
+              name = cleanedText
+                .slice(0, angleIdx)
+                .trim()
+                .replace(/^["']+|["']+$/g, "");
+            }
+          }
+          out.push({ address: match.toLowerCase(), name: name || undefined });
+        }
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        this.extractAddressEntries(item, out);
+      }
+      return;
+    }
+    if (typeof value === "object") {
+      if (typeof value.address === "string") {
+        out.push({
+          address: value.address.trim().toLowerCase(),
+          name:
+            typeof value.name === "string" && value.name.trim()
+              ? value.name.trim()
+              : undefined,
+        });
+      }
+      if (Array.isArray(value.value)) {
+        this.extractAddressEntries(value.value, out);
+      }
+      if (typeof value.text === "string" && !value.address && !Array.isArray(value.value)) {
+        this.extractAddressEntries(value.text, out);
+      }
+    }
+  }
+
+  private cleanGroupRewrittenName(rawName: string): string {
+    const trimmed = (rawName || "").trim();
+    if (!trimmed) return "";
+    const viaMatch = trimmed.match(/^["']?(.+?)["']?\s+via\s+.+$/i);
+    if (viaMatch?.[1]) {
+      return viaMatch[1].trim().replace(/^["']+|["']+$/g, "");
+    }
+    return trimmed.replace(/^["']+|["']+$/g, "");
+  }
+
+  private resolveSender(email: ParsedEmail): {
+    email: string;
+    name: string;
+  } {
+    const rawFrom = email.from?.value?.[0];
+    const rawFromEmail = (rawFrom?.address || "").trim().toLowerCase();
+    const rawFromName = (rawFrom?.name || "").trim();
+
+    if (!rawFromEmail) {
+      return { email: "", name: rawFromName };
+    }
+
+    if (!this.isSupportMailboxAddress(rawFromEmail)) {
+      return { email: rawFromEmail, name: rawFromName };
+    }
+
+    // Google Groups rewrites From: to "<group@domain>" (e.g. "'Alice' via SAP Support <sapsupport@...>")
+    // for external senders with strict DMARC policies, putting the real sender in X-Original-Sender / Reply-To.
+    const headers = email.headers;
+    const hasOriginalSenderHeaders =
+      headers &&
+      typeof headers.get === "function" &&
+      (headers.has("x-original-sender") ||
+        headers.has("x-original-from") ||
+        headers.has("x-google-original-from"));
+    const hasGroupRewriteSignal =
+      Boolean(hasOriginalSenderHeaders) ||
+      this.isSupportGroupDelivery(email) ||
+      /\bvia\b/i.test(rawFromName);
+
+    if (!hasGroupRewriteSignal) {
+      return { email: rawFromEmail, name: rawFromName };
+    }
+
+    const candidates: EmailAddressEntry[] = [];
+    if (headers && typeof headers.get === "function") {
+      this.extractAddressEntries(headers.get("x-original-sender"), candidates);
+      this.extractAddressEntries(headers.get("x-original-from"), candidates);
+      this.extractAddressEntries(headers.get("x-google-original-from"), candidates);
+    }
+    this.extractAddressEntries(email.replyTo, candidates);
+    if (headers && typeof headers.get === "function") {
+      this.extractAddressEntries(headers.get("reply-to"), candidates);
+    }
+
+    const original = candidates.find(
+      (entry) =>
+        Boolean(entry.address) && !this.isSupportMailboxAddress(entry.address),
+    );
+    if (!original?.address) {
+      return { email: rawFromEmail, name: rawFromName };
+    }
+
+    const matchingName = candidates.find(
+      (entry) => entry.address === original.address && Boolean(entry.name),
+    )?.name;
+    const resolvedName =
+      matchingName ||
+      this.cleanGroupRewrittenName(rawFromName) ||
+      original.address.split("@")[0];
+
+    return {
+      email: original.address,
+      name: resolvedName,
+    };
+  }
+
   private isAddressedToSupportEmail(email: ParsedEmail): boolean {
     if (this.supportEmails.size === 0) return false;
 
@@ -1078,15 +1331,28 @@ class SimpleEmailTicketSystem {
         "cc",
         "resent-to",
         "resent-cc",
+        "delivered-to",
+        "envelope-to",
+        "x-envelope-to",
         "x-original-to",
+        "x-gm-original-to",
+        "x-forwarded-to",
+        "x-forwarded-for",
+        "x-beenthere",
+        "mailing-list",
+        "list-post",
       ];
       for (const headerName of recipientHeaders) {
         this.extractEmailsFromValue(headers.get(headerName), recipients);
       }
+
+      if (this.extractListIdMatchesSupport(headers)) {
+        return true;
+      }
     }
 
-    for (const supportAddr of this.supportEmails) {
-      if (recipients.has(supportAddr)) {
+    for (const addr of recipients) {
+      if (this.isSupportMailboxAddress(addr)) {
         return true;
       }
     }
@@ -1094,15 +1360,15 @@ class SimpleEmailTicketSystem {
     return false;
   }
 
-  private isAutoGeneratedOrLoopEmail(
+  private getAutoGeneratedOrLoopSkipReason(
     email: ParsedEmail,
     senderEmail: string,
-  ): boolean {
+  ): string | null {
     if (
       (this.supportEmail && senderEmail === this.supportEmail) ||
-      this.supportEmails.has(senderEmail)
+      this.isSupportMailboxAddress(senderEmail)
     ) {
-      return true;
+      return "sender-is-support-mailbox";
     }
 
     if (
@@ -1110,19 +1376,19 @@ class SimpleEmailTicketSystem {
         senderEmail,
       )
     ) {
-      return true;
+      return "automated-sender";
     }
 
     const messageId = (email.messageId || "").trim();
     if (messageId && SimpleEmailTicketSystem.SYSTEM_MESSAGE_ID_REGEX.test(messageId)) {
-      return true;
+      return "system-message-id";
     }
 
     const headers = email.headers;
     if (headers && typeof headers.get === "function") {
       const systemFlagValues = this.getHeaderValues(headers, "x-dcc-system-email");
       if (systemFlagValues.some((v) => ["true", "1", "yes"].includes(v))) {
-        return true;
+        return "header:x-dcc-system-email";
       }
 
       const systemPresenceHeaders = [
@@ -1131,27 +1397,32 @@ class SimpleEmailTicketSystem {
         "x-ticket-db-id",
         "x-original-message-id",
         "x-zendesk-ticket-id",
+        "x-zendesk-id",
       ];
-      if (
-        systemPresenceHeaders.some(
-          (headerName) => this.getHeaderValues(headers, headerName).length > 0,
-        )
-      ) {
-        return true;
+      const matchedSystemHeader = systemPresenceHeaders.find(
+        (headerName) => this.getHeaderValues(headers, headerName).length > 0,
+      );
+      if (matchedSystemHeader) {
+        return `header:${matchedSystemHeader}`;
       }
 
       const autoSubmittedValues = this.getHeaderValues(headers, "auto-submitted");
       if (autoSubmittedValues.some((v) => v !== "no")) {
-        return true;
+        return `header:auto-submitted=${autoSubmittedValues.join(",")}`;
       }
 
       const precedenceValues = this.getHeaderValues(headers, "precedence");
-      if (
-        precedenceValues.some((v) =>
-          ["bulk", "auto_reply", "junk", "list"].includes(v),
-        )
-      ) {
-        return true;
+      if (precedenceValues.length > 0) {
+        const isSupportGroup = this.isSupportGroupDelivery(email);
+        const blockedPrecedence = precedenceValues.find((v) => {
+          if (["bulk", "auto_reply", "junk"].includes(v)) return true;
+          // Google Groups tags relayed customer mail with "Precedence: list".
+          if (v === "list") return !isSupportGroup;
+          return false;
+        });
+        if (blockedPrecedence) {
+          return `header:precedence=${blockedPrecedence}`;
+        }
       }
 
       const autoReplyValues = [
@@ -1159,21 +1430,21 @@ class SimpleEmailTicketSystem {
         ...this.getHeaderValues(headers, "x-autorespond"),
       ];
       if (autoReplyValues.some((v) => v === "yes")) {
-        return true;
+        return "header:auto-reply";
       }
 
       const returnPathValues = this.getHeaderValues(headers, "return-path");
       if (returnPathValues.includes("<>")) {
-        return true;
+        return "header:return-path=<>";
       }
 
       const contentTypeValues = this.getHeaderValues(headers, "content-type");
       if (contentTypeValues.some((v) => v.includes("delivery-status"))) {
-        return true;
+        return "header:delivery-status";
       }
     }
 
-    return false;
+    return null;
   }
 
   private async handleParsedEmail(email: ParsedEmail): Promise<void> {
@@ -1186,36 +1457,41 @@ class SimpleEmailTicketSystem {
         return;
       }
 
-      const senderEmail = email.from?.value?.[0]?.address?.toLowerCase();
+      const resolvedSender = this.resolveSender(email);
+      const senderEmail = resolvedSender.email;
       if (!senderEmail) {
         console.error("❌ No sender email found");
         return;
       }
 
-      if (this.isAutoGeneratedOrLoopEmail(email, senderEmail)) {
+      const skipReason = this.getAutoGeneratedOrLoopSkipReason(
+        email,
+        senderEmail,
+      );
+      if (skipReason) {
         console.log(
-          `⏭️ Skipping auto-generated/loop email from: ${senderEmail}`,
+          `⏭️ Skipping auto-generated/loop email (${skipReason}) from: ${senderEmail}, subject="${email.subject || ""}"`,
         );
         return;
       }
 
       if (!this.isAddressedToSupportEmail(email)) {
         console.log(
-          `⏭️ Skipping email not addressed to support mailbox (${Array.from(this.supportEmails).join(", ")}): from=${senderEmail}`,
+          `⏭️ Skipping email not addressed to support mailbox (${Array.from(this.supportEmails).join(", ")}): from=${senderEmail}, subject="${email.subject || ""}"`,
         );
         return;
       }
 
       if (!this.isSenderAllowed(senderEmail)) {
         console.log(
-          `⏭️ Skipping email from non-whitelisted sender: ${senderEmail}`,
+          `⏭️ Skipping email from non-whitelisted sender: ${senderEmail}, subject="${email.subject || ""}"`,
         );
         return;
       }
 
       const messageId = email.messageId?.trim() || undefined;
       const senderName =
-        email.from?.value?.[0]?.name ||
+        resolvedSender.name ||
         senderEmail.split("@")[0] ||
         "Unknown Sender";
       const subject = email.subject || "No Subject";
@@ -1855,8 +2131,8 @@ class SimpleEmailTicketSystem {
 
     const requesterEmail = (customer?.email || senderEmail).trim().toLowerCase();
     const isSupportMailboxRequester =
-      this.supportEmails.has(requesterEmail) ||
-      this.supportEmails.has(senderEmail.trim().toLowerCase());
+      this.isSupportMailboxAddress(requesterEmail) ||
+      this.isSupportMailboxAddress(senderEmail);
 
     if (
       this.autoReplyEnabled &&
@@ -1930,7 +2206,7 @@ class SimpleEmailTicketSystem {
                 addr.length > 0 &&
                 addr !== senderEmail &&
                 addr !== this.supportEmail &&
-                !this.supportEmails.has(addr),
+                !this.isSupportMailboxAddress(addr),
             ),
         ),
       );
