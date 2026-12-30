@@ -3,7 +3,7 @@ import path from "path";
 import crypto from "crypto";
 import Imap from "imap";
 import { simpleParser } from "mailparser";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import pLimit from "p-limit";
 import { generateTicketNumber } from "../utils/GenerateTicket";
 import {
@@ -158,6 +158,7 @@ class SimpleEmailTicketSystem {
   private lastError: string | null = null;
   private lastSpamError: string | null = null;
   private startFromDate: Date | null = null;
+  private inFlightMessageIds = new Set<string>();
   private processedUids = new Set<number>();
   private failedUidAttempts = new Map<number, number>();
   private spamProcessedUids = new Set<number>();
@@ -2012,69 +2013,117 @@ class SimpleEmailTicketSystem {
     return null;
   }
 
-  private async isCrossFolderDuplicate(
-    messageId: string | undefined,
-    isFromSpam: boolean,
-  ): Promise<boolean> {
-    if (!messageId) return false;
-    const truncatedId = messageId.trim().slice(0, 255);
-    if (!truncatedId) return false;
+  private normalizeMessageId(messageId?: string | null): string | undefined {
+    const trimmed = (messageId || "").trim();
+    if (!trimmed) return undefined;
+    return trimmed.slice(0, 255);
+  }
 
-    try {
-      const [existingTicket, existingComment] = await Promise.all([
-        prisma.tickets.findFirst({
-          where: { original_email_message_id: truncatedId },
-          select: { id: true, ticket_number: true, tags: true, isSpam: true },
-        }),
-        prisma.ticket_comments.findFirst({
-          where: { email_message_id: truncatedId },
-          select: {
-            id: true,
-            ticket_comments: {
-              select: { ticket_number: true, tags: true, isSpam: true },
-            },
-          },
-        }),
-      ]);
+  private isUniqueConstraintError(err: any): boolean {
+    if (!err) return false;
+    if (err?.code === "P2002") return true;
+    const msg = String(err?.message || "");
+    return /\b(?:2601|2627)\b/.test(msg) || /duplicate key/i.test(msg);
+  }
 
-      if (isFromSpam) {
-        if (existingTicket) {
-          console.log(
-            `⏭️ Skipping Spam email already ingested as ticket #${existingTicket.ticket_number} (Message-ID: ${truncatedId})`,
-          );
-          return true;
-        }
-        if (existingComment) {
-          console.log(
-            `⏭️ Skipping Spam reply already ingested on ticket #${existingComment.ticket_comments?.ticket_number || "?"} (Message-ID: ${truncatedId})`,
-          );
-          return true;
-        }
-        return false;
-      }
-
-      // If an admin marks a previously-ingested Spam email as "Not Spam" in Gmail/webmail,
-      // it moves to INBOX with the same Message-ID — avoid creating a duplicate ticket/comment.
-      if (existingTicket && isSpamFlagged(existingTicket)) {
-        console.log(
-          `⏭️ Skipping INBOX email already ingested from Spam as ticket #${existingTicket.ticket_number} (Message-ID: ${truncatedId})`,
-        );
-        return true;
-      }
-      if (existingComment && isSpamFlagged(existingComment.ticket_comments)) {
-        console.log(
-          `⏭️ Skipping INBOX reply already ingested from Spam on ticket #${existingComment.ticket_comments?.ticket_number || "?"} (Message-ID: ${truncatedId})`,
-        );
-        return true;
-      }
-    } catch (err) {
-      console.warn(
-        "⚠️ Cross-folder duplicate check failed; continuing safely:",
-        err,
+  private async acquireMessageLock(
+    tx: Prisma.TransactionClient,
+    normalizedMessageId: string,
+  ): Promise<void> {
+    const digest = crypto
+      .createHash("sha256")
+      .update(normalizedMessageId.toLowerCase())
+      .digest("hex");
+    const resource = `dcc_email_msgid_${digest}`;
+    const rows = await tx.$queryRaw<Array<{ lockResult: number }>>(Prisma.sql`
+      SET NOCOUNT ON;
+      DECLARE @result INT;
+      EXEC @result = sp_getapplock
+        @Resource = ${resource},
+        @LockMode = 'Exclusive',
+        @LockOwner = 'Transaction',
+        @LockTimeout = 8000;
+      SELECT @result AS lockResult;
+    `);
+    const lockResult = Number(rows?.[0]?.lockResult ?? -999);
+    if (!Number.isFinite(lockResult) || lockResult < 0) {
+      throw new Error(
+        `Could not acquire email deduplication lock (sp_getapplock=${lockResult})`,
       );
     }
+  }
 
-    return false;
+  private async findDuplicateByMessageId(
+    normalizedMessageId: string | undefined,
+    db: Prisma.TransactionClient | PrismaClient = prisma,
+  ): Promise<{
+    source: "ticket" | "comment";
+    ticketId: number;
+    ticketNumber?: string | null;
+    isSpam: boolean;
+  } | null> {
+    if (!normalizedMessageId) return null;
+
+    const [existingTicket, existingComment] = await Promise.all([
+      db.tickets.findFirst({
+        where: { original_email_message_id: normalizedMessageId },
+        select: { id: true, ticket_number: true, tags: true, isSpam: true },
+      }),
+      db.ticket_comments.findFirst({
+        where: { email_message_id: normalizedMessageId },
+        select: {
+          id: true,
+          ticket_id: true,
+          ticket_comments: {
+            select: { ticket_number: true, tags: true, isSpam: true },
+          },
+        },
+      }),
+    ]);
+
+    if (existingTicket) {
+      return {
+        source: "ticket",
+        ticketId: existingTicket.id,
+        ticketNumber: existingTicket.ticket_number,
+        isSpam: isSpamFlagged(existingTicket),
+      };
+    }
+
+    if (existingComment) {
+      return {
+        source: "comment",
+        ticketId: existingComment.ticket_id,
+        ticketNumber: existingComment.ticket_comments?.ticket_number,
+        isSpam: isSpamFlagged(existingComment.ticket_comments),
+      };
+    }
+
+    return null;
+  }
+
+  private logDuplicateSkip(
+    duplicate: {
+      source: "ticket" | "comment";
+      ticketId: number;
+      ticketNumber?: string | null;
+      isSpam: boolean;
+    },
+    messageId: string,
+    isFromSpam: boolean,
+  ): void {
+    const refLabel = duplicate.ticketNumber
+      ? `#${duplicate.ticketNumber}`
+      : `ID ${duplicate.ticketId}`;
+    const origin = isFromSpam
+      ? "Spam"
+      : duplicate.isSpam
+        ? "INBOX (previously ingested from Spam)"
+        : "INBOX";
+    const kind = duplicate.source === "ticket" ? "ticket" : "reply on ticket";
+    console.log(
+      `⏭️ Skipping duplicate ${origin} email already ingested as ${kind} ${refLabel} (Message-ID: ${messageId})`,
+    );
   }
 
   private hasSpamHeaders(email: ParsedEmail): boolean {
@@ -2119,6 +2168,7 @@ class SimpleEmailTicketSystem {
     mailboxKind: MailboxKind = "INBOX",
   ): Promise<void> {
     const isFromSpam = mailboxKind === "SPAM" || this.hasSpamHeaders(email);
+    let lockedMessageKey: string | null = null;
     try {
       const effectiveEmailDate = email.internalDate || email.date;
       if (this.isBeforeStartCutoff(effectiveEmailDate)) {
@@ -2160,9 +2210,23 @@ class SimpleEmailTicketSystem {
         return;
       }
 
-      const messageId = email.messageId?.trim() || undefined;
-      if (await this.isCrossFolderDuplicate(messageId, isFromSpam)) {
-        return;
+      const messageId = this.normalizeMessageId(email.messageId);
+      if (messageId) {
+        const messageLockKey = messageId.toLowerCase();
+        if (this.inFlightMessageIds.has(messageLockKey)) {
+          console.log(
+            `⏭️ Skipping duplicate in-flight ${isFromSpam ? "Spam" : "INBOX"} email (From: ${senderEmail}, Subject: "${email.subject || ""}", Message-ID: ${messageId})`,
+          );
+          return;
+        }
+        this.inFlightMessageIds.add(messageLockKey);
+        lockedMessageKey = messageLockKey;
+
+        const existingDuplicate = await this.findDuplicateByMessageId(messageId);
+        if (existingDuplicate) {
+          this.logDuplicateSkip(existingDuplicate, messageId, isFromSpam);
+          return;
+        }
       }
 
       const senderName =
@@ -2194,8 +2258,8 @@ class SimpleEmailTicketSystem {
 
       const threadId = referencesList[0] || email.inReplyTo || messageId;
 
-      // Always process incoming customer messages (even with repeated content or Message-ID)
-      // so both email and notification are dispatched again.
+      // Look up existing conversation thread and customer (Message-ID deduplication already ran above
+      // and is re-checked under an exclusive SQL Server app lock when persisting).
       const [existingTicket, customer] = await Promise.all([
         this.findExistingTicket(candidateThreadIds, subject, senderEmail),
         this.findCustomer(senderEmail),
@@ -2286,6 +2350,10 @@ class SimpleEmailTicketSystem {
         isFromSpam,
       );
 
+      if (!ticket) {
+        return;
+      }
+
       console.log(
         `🎫 Ticket created${isFromSpam ? " [SPAM]" : ""}: #${ticket.ticket_number} for ${customer
           ? `${customer.first_name} ${customer.last_name}`
@@ -2295,6 +2363,10 @@ class SimpleEmailTicketSystem {
     } catch (error) {
       console.error("❌ Error handling email:", error);
       throw error;
+    } finally {
+      if (lockedMessageKey) {
+        this.inFlightMessageIds.delete(lockedMessageKey);
+      }
     }
   }
 
@@ -2423,24 +2495,74 @@ class SimpleEmailTicketSystem {
     // as customer replies so notifications and reply indicators trigger reliably.
     const isCustomerReply = isCustomerEmail || !agentUser;
 
+    const normalizedMessageId = this.normalizeMessageId(messageId);
     const cleanedBody = this.stripQuotedEmailReply(body);
     const attachment_urls = JSON.stringify(
       attachments?.map((val: any) => val.fileUrl) || [],
     );
 
-    await prisma.ticket_comments.create({
-      data: {
-        ticket_id: ticket.id,
-        customer_id: isCustomerEmail ? ticket.customers?.id || null : null,
-        user_id: agentUser?.id || null,
-        comment_text: cleanedBody,
-        email_body_text: bodyText,
-        comment_type: "Email",
-        is_internal: false,
-        email_message_id: messageId ? messageId.slice(0, 255) : undefined,
-        attachment_urls,
-      },
-    });
+    let commentTxResult: {
+      created: boolean;
+      duplicate: {
+        source: "ticket" | "comment";
+        ticketId: number;
+        ticketNumber?: string | null;
+        isSpam: boolean;
+      } | null;
+    };
+
+    try {
+      commentTxResult = await prisma.$transaction(
+        async (tx) => {
+          if (normalizedMessageId) {
+            await this.acquireMessageLock(tx, normalizedMessageId);
+            const duplicate = await this.findDuplicateByMessageId(
+              normalizedMessageId,
+              tx,
+            );
+            if (duplicate) {
+              return { created: false, duplicate };
+            }
+          }
+
+          await tx.ticket_comments.create({
+            data: {
+              ticket_id: ticket.id,
+              customer_id: isCustomerEmail ? ticket.customers?.id || null : null,
+              user_id: agentUser?.id || null,
+              comment_text: cleanedBody,
+              email_body_text: bodyText,
+              comment_type: "Email",
+              is_internal: false,
+              email_message_id: normalizedMessageId,
+              attachment_urls,
+            },
+          });
+
+          return { created: true, duplicate: null };
+        },
+        { maxWait: 10000, timeout: 15000 },
+      );
+    } catch (err) {
+      if (normalizedMessageId && this.isUniqueConstraintError(err)) {
+        console.log(
+          `⏭️ Skipping duplicate reply blocked by DB unique constraint (ticket #${ticket.ticket_number}, Message-ID: ${normalizedMessageId})`,
+        );
+        return;
+      }
+      throw err;
+    }
+
+    if (!commentTxResult.created) {
+      if (commentTxResult.duplicate && normalizedMessageId) {
+        this.logDuplicateSkip(
+          commentTxResult.duplicate,
+          normalizedMessageId,
+          isFromSpam,
+        );
+      }
+      return;
+    }
 
     const safeBodyText = this.stripQuotedPlainText(bodyText || "");
     const words = safeBodyText ? safeBodyText.split(/\s+/) : [];
@@ -2769,8 +2891,8 @@ class SimpleEmailTicketSystem {
     attachments?: any[],
     isFromSpam: boolean = false,
   ): Promise<any> {
-    // Use a collision-free temporary ticket_number because batch processing runs up to 5 emails in parallel
-    const ticketNumber = `TMP-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+    const normalizedMessageId = this.normalizeMessageId(emailMessageId);
+    const tempTicketNumber = `TMP-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
     const slaPriorityId = await this.getDefaultSlaConfigId();
 
     const cleanedBody = this.cleanBody(body);
@@ -2784,42 +2906,93 @@ class SimpleEmailTicketSystem {
       words.length > 30 ? words.slice(0, 30).join(" ") + "..." : safeBodyText;
     const sortDescription = rawSortDescription.slice(0, 950);
 
-    const createdTicket = await prisma.tickets.create({
-      data: {
-        ticket_number: ticketNumber,
-        customer_id: customer?.id || null,
-        customer_name: senderNames || "",
-        customer_email: senderEmail,
-        subject: this.cleanSubject(subject),
-        description: cleanedBody,
-        email_body_text: bodyText || "",
-        sort_description: sortDescription,
-        priority: slaPriorityId,
-        category_id: customer?.support_type || undefined,
-        status: "New",
-        source: "Email",
-        tags: isFromSpam ? SPAM_TAG : undefined,
-        isSpam: isFromSpam ? "Y" : "N",
-        original_email_message_id: emailMessageId ? emailMessageId.slice(0, 255) : undefined,
-        email_thread_id: (threadId || emailMessageId)
-          ? String(threadId || emailMessageId).slice(0, 255)
-          : undefined,
-        attachment_urls,
-      },
-    });
+    let ticketTxResult: {
+      ticket: any | null;
+      duplicate: {
+        source: "ticket" | "comment";
+        ticketId: number;
+        ticketNumber?: string | null;
+        isSpam: boolean;
+      } | null;
+    };
 
-    const finalTicketNumber = generateTicketNumber(createdTicket.id);
-    const ticketCreatedAt = createdTicket.created_at || new Date();
+    try {
+      ticketTxResult = await prisma.$transaction(
+        async (tx) => {
+          if (normalizedMessageId) {
+            await this.acquireMessageLock(tx, normalizedMessageId);
+            const duplicate = await this.findDuplicateByMessageId(
+              normalizedMessageId,
+              tx,
+            );
+            if (duplicate) {
+              return { ticket: null, duplicate };
+            }
+          }
+
+          const created = await tx.tickets.create({
+            data: {
+              ticket_number: tempTicketNumber,
+              customer_id: customer?.id || null,
+              customer_name: senderNames || "",
+              customer_email: senderEmail,
+              subject: this.cleanSubject(subject),
+              description: cleanedBody,
+              email_body_text: bodyText || "",
+              sort_description: sortDescription,
+              priority: slaPriorityId,
+              category_id: customer?.support_type || undefined,
+              status: "New",
+              source: "Email",
+              tags: isFromSpam ? SPAM_TAG : undefined,
+              isSpam: isFromSpam ? "Y" : "N",
+              original_email_message_id: normalizedMessageId,
+              email_thread_id: (threadId || normalizedMessageId)
+                ? String(threadId || normalizedMessageId).slice(0, 255)
+                : undefined,
+              attachment_urls,
+            },
+          });
+
+          const numbered = await tx.tickets.update({
+            where: { id: created.id },
+            data: {
+              ticket_number: generateTicketNumber(created.id),
+            },
+          });
+
+          return { ticket: numbered, duplicate: null };
+        },
+        { maxWait: 10000, timeout: 15000 },
+      );
+    } catch (err) {
+      if (normalizedMessageId && this.isUniqueConstraintError(err)) {
+        console.log(
+          `⏭️ Skipping duplicate ticket blocked by DB unique constraint (Message-ID: ${normalizedMessageId})`,
+        );
+        return null;
+      }
+      throw err;
+    }
+
+    if (!ticketTxResult.ticket) {
+      if (ticketTxResult.duplicate && normalizedMessageId) {
+        this.logDuplicateSkip(
+          ticketTxResult.duplicate,
+          normalizedMessageId,
+          isFromSpam,
+        );
+      }
+      return null;
+    }
+
+    const updatedTicket = ticketTxResult.ticket;
+    const finalTicketNumber = updatedTicket.ticket_number;
+    const ticketCreatedAt = updatedTicket.created_at || new Date();
 
     const postCreateTasks: Promise<any>[] = [
-      prisma.tickets.update({
-        where: { id: createdTicket.id },
-        data: {
-          ticket_number: finalTicketNumber,
-        },
-      }),
       generateSLAHistory(
-        createdTicket.id,
+        updatedTicket.id,
         slaPriorityId,
         ticketCreatedAt,
       ).catch((slaError) =>
@@ -2829,13 +3002,13 @@ class SimpleEmailTicketSystem {
 
     if (fullEmail?.cc?.value?.length) {
       postCreateTasks.push(
-        this.syncTicketCCs(createdTicket.id, fullEmail.cc.value, senderEmail),
+        this.syncTicketCCs(updatedTicket.id, fullEmail.cc.value, senderEmail),
       );
     }
 
     if (attachments && attachments.length > 0) {
       postCreateTasks.push(
-        this.saveTicketAttachments(createdTicket.id, attachments),
+        this.saveTicketAttachments(updatedTicket.id, attachments),
       );
     }
 
@@ -2861,20 +3034,20 @@ class SimpleEmailTicketSystem {
     if (allowAutoReply) {
       // Dispatch auto-reply concurrently with post-create DB tasks so neither stalls the other
       void sendTicketCreatedEmail({
-        ticketId: createdTicket.id,
+        ticketId: updatedTicket.id,
         requesterEmail: customer?.email || senderEmail,
         ticketNumber: finalTicketNumber,
         requesterName: senderNames || "",
-        subject: createdTicket.subject,
-        description: createdTicket.description || bodyText,
+        subject: updatedTicket.subject,
+        description: updatedTicket.description || bodyText,
         companyId: customer?.company_id || null,
-        originalMessageId: emailMessageId,
+        originalMessageId: normalizedMessageId,
       })
         .then(async (systemMessageId) => {
-          if (systemMessageId && !createdTicket.email_thread_id) {
+          if (systemMessageId && !updatedTicket.email_thread_id) {
             await postCreatePromise;
             await prisma.tickets.update({
-              where: { id: createdTicket.id },
+              where: { id: updatedTicket.id },
               data: { email_thread_id: systemMessageId },
             });
           }
@@ -2884,7 +3057,7 @@ class SimpleEmailTicketSystem {
         });
     }
 
-    const [updatedTicket] = await postCreatePromise;
+    await postCreatePromise;
 
     emitTicketCreated(updatedTicket);
 
