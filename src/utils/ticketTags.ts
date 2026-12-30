@@ -1,4 +1,5 @@
 export const SPAM_TAG = "Spam";
+export const SPAM_STATUS = "Spam";
 export const MAX_TICKET_TAGS_LENGTH = 500;
 
 /**

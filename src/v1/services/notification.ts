@@ -229,7 +229,10 @@ class NotificationService {
       const ticketId = Number(ticket?.id || 0);
       if (!ticketId) return;
 
-      const spamOrigin = Boolean(isFromSpam) || hasSpamTag(ticket?.tags);
+      const spamOrigin =
+        Boolean(isFromSpam) ||
+        hasSpamTag(ticket?.tags) ||
+        String(ticket?.status || "").trim().toLowerCase() === "spam";
 
       const assignedAgentId = Number(ticket?.assigned_agent_id || 0);
       const { recipients } = await this.resolveEscalatedRecipients({

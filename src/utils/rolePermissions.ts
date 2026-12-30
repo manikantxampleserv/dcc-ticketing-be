@@ -80,6 +80,12 @@ export const APP_SECTIONS: AppSectionDefinition[] = [
     description: "Create purpose-based user groups to send automatic ticket operation emails",
     routes: ["/group-by"],
   },
+  {
+    key: "deleted-tickets",
+    label: "Deleted Tickets",
+    description: "View, restore, and permanently delete soft-deleted tickets",
+    routes: ["/deleted-tickets"],
+  },
 ];
 
 export const ALL_SECTION_KEYS = APP_SECTIONS.map((s) => s.key);

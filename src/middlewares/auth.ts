@@ -1,7 +1,10 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import prisma from "../utils/prisma.config";
-import { isPrivilegedRoleName } from "../utils/rolePermissions";
+import {
+  getPermissionsForRole,
+  isPrivilegedRoleName,
+} from "../utils/rolePermissions";
 
 interface JWTPayload {
   id: number;
@@ -131,6 +134,61 @@ export async function requireAdmin(
 ): Promise<void> {
   await authorizeRoles("admin")(req, res, next);
 }
+
+export function authorizeSectionOrAdmin(sectionKey: string) {
+  return async (
+    req: AuthRequest,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    if (!req.user?.id) {
+      res.status(401).json({ error: "authentication_required" });
+      return;
+    }
+
+    try {
+      const dbUser = await prisma.users.findUnique({
+        where: { id: Number(req.user.id) },
+        select: {
+          is_active: true,
+          role_id: true,
+          user_role: { select: { name: true } },
+        },
+      });
+      if (!dbUser || dbUser.is_active === false) {
+        res.status(403).json({
+          success: false,
+          error: "access_denied",
+          message: "Active account required",
+        });
+        return;
+      }
+
+      const roleName = (dbUser.user_role?.name || "").trim();
+      if (isPrivilegedRoleName(roleName)) {
+        next();
+        return;
+      }
+
+      const permissions = await getPermissionsForRole(dbUser.role_id, roleName);
+      if (permissions.includes(sectionKey)) {
+        next();
+        return;
+      }
+
+      res.status(403).json({
+        success: false,
+        error: "access_denied",
+        message: `You do not have permission to access ${sectionKey}`,
+      });
+    } catch {
+      res.status(500).json({ error: "permission_check_failed" });
+    }
+  };
+}
+
+export const requireDeletedTicketsAccess =
+  authorizeSectionOrAdmin("deleted-tickets");
 
 export async function requireManagerOrAdmin(
   req: AuthRequest,

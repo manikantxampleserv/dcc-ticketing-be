@@ -1857,11 +1857,22 @@ exports.ticketController = {
                     if (Number.isInteger(authUserId) && authUserId > 0) {
                         const authDbUser = yield prisma.users.findUnique({
                             where: { id: authUserId },
-                            select: { is_active: true, user_role: { select: { name: true } } },
+                            select: {
+                                is_active: true,
+                                role_id: true,
+                                user_role: { select: { name: true } },
+                            },
                         });
-                        canViewDeleted =
-                            Boolean(authDbUser && authDbUser.is_active !== false) &&
-                                (0, rolePermissions_1.isPrivilegedRoleName)((_b = authDbUser === null || authDbUser === void 0 ? void 0 : authDbUser.user_role) === null || _b === void 0 ? void 0 : _b.name);
+                        if (authDbUser && authDbUser.is_active !== false) {
+                            const roleName = (_b = authDbUser.user_role) === null || _b === void 0 ? void 0 : _b.name;
+                            if ((0, rolePermissions_1.isPrivilegedRoleName)(roleName)) {
+                                canViewDeleted = true;
+                            }
+                            else {
+                                const perms = yield (0, rolePermissions_1.getPermissionsForRole)(authDbUser.role_id, roleName);
+                                canViewDeleted = perms.includes("deleted-tickets");
+                            }
+                        }
                     }
                     if (!canViewDeleted) {
                         res.error("Ticket not found", 404);
@@ -2482,6 +2493,14 @@ exports.ticketController = {
                                 OR: [
                                     { status: { equals: "ReOpen" } },
                                     { reopen_count: { not: null, gt: 0 } },
+                                ],
+                            });
+                        }
+                        else if (item.toLowerCase() === "spam") {
+                            statusOrClauses.push({
+                                OR: [
+                                    { status: { equals: "Spam" } },
+                                    { tags: { contains: "Spam" } },
                                 ],
                             });
                         }

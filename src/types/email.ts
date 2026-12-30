@@ -22,7 +22,12 @@ import { emitTicketCreated, emitTicketUpdated } from "../utils/realtime";
 import { stripQuotedPlainText as stripQuotedReplyPlainText } from "../utils/notificationText";
 import { loadEnv } from "../utils/env";
 import groupNotificationService from "../v1/services/groupNotification.service";
-import { SPAM_TAG, appendTicketTag, hasSpamTag } from "../utils/ticketTags";
+import {
+  SPAM_STATUS,
+  SPAM_TAG,
+  appendTicketTag,
+  hasSpamTag,
+} from "../utils/ticketTags";
 
 loadEnv();
 
@@ -2068,11 +2073,48 @@ class SimpleEmailTicketSystem {
     return false;
   }
 
+  private hasSpamHeaders(email: ParsedEmail): boolean {
+    const subject = (email.subject || "").trim();
+    if (/^(?:\*{3}\s*spam\s*\*{3}|\[spam\])\s*/i.test(subject)) {
+      return true;
+    }
+
+    const headers = email.headers;
+    if (!headers || typeof headers.get !== "function") {
+      return false;
+    }
+
+    const xSpamFlag = this.getHeaderValues(headers, "x-spam-flag");
+    if (xSpamFlag.some((v) => v === "yes" || v === "true" || v === "1")) {
+      return true;
+    }
+
+    const xSpamStatus = this.getHeaderValues(headers, "x-spam-status");
+    if (xSpamStatus.some((v) => /^yes\b/.test(v))) {
+      return true;
+    }
+
+    const antispamReport = this.getHeaderValues(
+      headers,
+      "x-forefront-antispam-report",
+    );
+    if (antispamReport.some((v) => /\b(?:sfv|cat):spm\b/.test(v))) {
+      return true;
+    }
+
+    const gmLabels = this.getHeaderValues(headers, "x-gm-labels");
+    if (gmLabels.some((v) => /(?:^|[\s,])\\?spam(?:$|[\s,])/.test(v))) {
+      return true;
+    }
+
+    return false;
+  }
+
   private async handleParsedEmail(
     email: ParsedEmail,
     mailboxKind: MailboxKind = "INBOX",
   ): Promise<void> {
-    const isFromSpam = mailboxKind === "SPAM";
+    const isFromSpam = mailboxKind === "SPAM" || this.hasSpamHeaders(email);
     try {
       const effectiveEmailDate = email.internalDate || email.date;
       if (this.isBeforeStartCutoff(effectiveEmailDate)) {
@@ -2746,7 +2788,7 @@ class SimpleEmailTicketSystem {
         sort_description: sortDescription,
         priority: slaPriorityId,
         category_id: customer?.support_type || undefined,
-        status: "New",
+        status: isFromSpam ? SPAM_STATUS : "New",
         source: "Email",
         tags: isFromSpam ? SPAM_TAG : undefined,
         original_email_message_id: emailMessageId ? emailMessageId.slice(0, 255) : undefined,

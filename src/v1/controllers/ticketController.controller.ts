@@ -20,7 +20,10 @@ import { replaceBase64ImagesWithUrls } from "types/emailImageExtractor";
 import { emitTicketCreated, emitTicketUpdated } from "../../utils/realtime";
 import { ensureCustomerExtendedColumns } from "../../utils/customerColumns";
 import { ensureTicketSoftDeleteColumns } from "../../utils/ticketSoftDelete";
-import { isPrivilegedRoleName } from "../../utils/rolePermissions";
+import {
+  getPermissionsForRole,
+  isPrivilegedRoleName,
+} from "../../utils/rolePermissions";
 import groupNotificationService from "../services/groupNotification.service";
 
 const prisma = new PrismaClient();
@@ -2198,11 +2201,24 @@ export const ticketController = {
         if (Number.isInteger(authUserId) && authUserId > 0) {
           const authDbUser = await prisma.users.findUnique({
             where: { id: authUserId },
-            select: { is_active: true, user_role: { select: { name: true } } },
+            select: {
+              is_active: true,
+              role_id: true,
+              user_role: { select: { name: true } },
+            },
           });
-          canViewDeleted =
-            Boolean(authDbUser && authDbUser.is_active !== false) &&
-            isPrivilegedRoleName(authDbUser?.user_role?.name);
+          if (authDbUser && authDbUser.is_active !== false) {
+            const roleName = authDbUser.user_role?.name;
+            if (isPrivilegedRoleName(roleName)) {
+              canViewDeleted = true;
+            } else {
+              const perms = await getPermissionsForRole(
+                authDbUser.role_id,
+                roleName,
+              );
+              canViewDeleted = perms.includes("deleted-tickets");
+            }
+          }
         }
         if (!canViewDeleted) {
           res.error("Ticket not found", 404);
@@ -2928,6 +2944,13 @@ export const ticketController = {
               OR: [
                 { status: { equals: "ReOpen" } },
                 { reopen_count: { not: null, gt: 0 } },
+              ],
+            });
+          } else if (item.toLowerCase() === "spam") {
+            statusOrClauses.push({
+              OR: [
+                { status: { equals: "Spam" } },
+                { tags: { contains: "Spam" } },
               ],
             });
           } else {

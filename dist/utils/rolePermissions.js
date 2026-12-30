@@ -94,6 +94,12 @@ exports.APP_SECTIONS = [
         description: "Create purpose-based user groups to send automatic ticket operation emails",
         routes: ["/group-by"],
     },
+    {
+        key: "deleted-tickets",
+        label: "Deleted Tickets",
+        description: "View, restore, and permanently delete soft-deleted tickets",
+        routes: ["/deleted-tickets"],
+    },
 ];
 exports.ALL_SECTION_KEYS = exports.APP_SECTIONS.map((s) => s.key);
 exports.DEFAULT_STANDARD_SECTIONS = [

@@ -1,5 +1,9 @@
 import { Router } from "express";
-import { authenticateToken, requireAdmin } from "../../middlewares/auth";
+import {
+  authenticateToken,
+  requireAdmin,
+  requireDeletedTicketsAccess,
+} from "../../middlewares/auth";
 import { validate } from "../../middlewares/validate";
 import {
   handleUploadErrors,
@@ -81,19 +85,19 @@ router.delete(
 router.get(
   "/deleted-tickets",
   authenticateToken,
-  requireAdmin,
+  requireDeletedTicketsAccess,
   ticketController.getDeletedTickets,
 );
 router.post(
   "/deleted-tickets/restore",
   authenticateToken,
-  requireAdmin,
+  requireDeletedTicketsAccess,
   ticketController.restoreTicket,
 );
 router.delete(
   "/deleted-tickets/permanent",
   authenticateToken,
-  requireAdmin,
+  requireDeletedTicketsAccess,
   ticketController.permanentlyDeleteTicket,
 );
 router.post(

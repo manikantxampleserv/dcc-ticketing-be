@@ -12,10 +12,12 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.requireDeletedTicketsAccess = void 0;
 exports.authenticateToken = authenticateToken;
 exports.authorizeRoles = authorizeRoles;
 exports.authorizeDepartment = authorizeDepartment;
 exports.requireAdmin = requireAdmin;
+exports.authorizeSectionOrAdmin = authorizeSectionOrAdmin;
 exports.requireManagerOrAdmin = requireManagerOrAdmin;
 exports.requireSelfOrAdmin = requireSelfOrAdmin;
 const jsonwebtoken_1 = __importDefault(require("jsonwebtoken"));
@@ -115,6 +117,52 @@ function requireAdmin(req, res, next) {
         yield authorizeRoles("admin")(req, res, next);
     });
 }
+function authorizeSectionOrAdmin(sectionKey) {
+    return (req, res, next) => __awaiter(this, void 0, void 0, function* () {
+        var _a, _b;
+        if (!((_a = req.user) === null || _a === void 0 ? void 0 : _a.id)) {
+            res.status(401).json({ error: "authentication_required" });
+            return;
+        }
+        try {
+            const dbUser = yield prisma_config_1.default.users.findUnique({
+                where: { id: Number(req.user.id) },
+                select: {
+                    is_active: true,
+                    role_id: true,
+                    user_role: { select: { name: true } },
+                },
+            });
+            if (!dbUser || dbUser.is_active === false) {
+                res.status(403).json({
+                    success: false,
+                    error: "access_denied",
+                    message: "Active account required",
+                });
+                return;
+            }
+            const roleName = (((_b = dbUser.user_role) === null || _b === void 0 ? void 0 : _b.name) || "").trim();
+            if ((0, rolePermissions_1.isPrivilegedRoleName)(roleName)) {
+                next();
+                return;
+            }
+            const permissions = yield (0, rolePermissions_1.getPermissionsForRole)(dbUser.role_id, roleName);
+            if (permissions.includes(sectionKey)) {
+                next();
+                return;
+            }
+            res.status(403).json({
+                success: false,
+                error: "access_denied",
+                message: `You do not have permission to access ${sectionKey}`,
+            });
+        }
+        catch (_c) {
+            res.status(500).json({ error: "permission_check_failed" });
+        }
+    });
+}
+exports.requireDeletedTicketsAccess = authorizeSectionOrAdmin("deleted-tickets");
 function requireManagerOrAdmin(req, res, next) {
     return __awaiter(this, void 0, void 0, function* () {
         yield authorizeRoles("manager", "admin")(req, res, next);
