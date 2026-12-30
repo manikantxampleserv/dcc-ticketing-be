@@ -78,6 +78,24 @@ router.delete(
   validate,
   ticketController.deleteTicket,
 );
+router.get(
+  "/deleted-tickets",
+  authenticateToken,
+  requireAdmin,
+  ticketController.getDeletedTickets,
+);
+router.post(
+  "/deleted-tickets/restore",
+  authenticateToken,
+  requireAdmin,
+  ticketController.restoreTicket,
+);
+router.delete(
+  "/deleted-tickets/permanent",
+  authenticateToken,
+  requireAdmin,
+  ticketController.permanentlyDeleteTicket,
+);
 router.post(
   "/remove-duplicate",
   authenticateToken,
@@ -291,6 +309,7 @@ const cleanDuplicateTickets = async () => {
     by: ["zendesk_ticket_id"],
     where: {
       zendesk_ticket_id: { not: null },
+      is_deleted: false,
     },
     _count: { zendesk_ticket_id: true },
     having: {
@@ -305,6 +324,7 @@ const cleanDuplicateTickets = async () => {
     const tickets = await prisma.tickets.findMany({
       where: {
         zendesk_ticket_id: group.zendesk_ticket_id,
+        is_deleted: false,
       },
       select: {
         id: true,

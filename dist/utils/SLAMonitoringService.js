@@ -105,6 +105,7 @@ class BusinessHoursAwareSLAMonitoringService {
         return __awaiter(this, void 0, void 0, function* () {
             const tickets = yield prisma.tickets.findMany({
                 where: {
+                    is_deleted: false,
                     status: { notIn: ["Closed", "Resolved"] },
                     sla_status: { notIn: ["Breached", "Met"] },
                     sla_priority: { business_hours_only: true, is_active: true },
@@ -132,6 +133,7 @@ class BusinessHoursAwareSLAMonitoringService {
         return __awaiter(this, void 0, void 0, function* () {
             const tickets = yield prisma.tickets.findMany({
                 where: {
+                    is_deleted: false,
                     status: { notIn: ["Closed", "Resolved"] },
                     sla_status: { notIn: ["Breached", "Met"] },
                 },
@@ -158,6 +160,7 @@ class BusinessHoursAwareSLAMonitoringService {
         return __awaiter(this, void 0, void 0, function* () {
             const tickets = yield prisma.tickets.findMany({
                 where: {
+                    is_deleted: false,
                     status: { notIn: ["Closed", "Resolved"] },
                     sla_status: { notIn: ["Breached", "Met", "Paused"] },
                     sla_priority: {
@@ -533,22 +536,25 @@ class BusinessHoursAwareSLAMonitoringService {
                 const isBusinessHours = yield this.isCurrentlyBusinessHours();
                 const [totalTickets, breachedTickets, withinSLATickets, businessHoursTickets, pendingSLAs,] = yield Promise.all([
                     prisma.tickets.count({
-                        where: { status: { notIn: ["Closed", "Resolved"] } },
+                        where: { is_deleted: false, status: { notIn: ["Closed", "Resolved"] } },
                     }),
                     prisma.tickets.count({
                         where: {
+                            is_deleted: false,
                             status: { notIn: ["Closed", "Resolved"] },
                             sla_status: "Breached",
                         },
                     }),
                     prisma.tickets.count({
                         where: {
+                            is_deleted: false,
                             status: { notIn: ["Closed", "Resolved"] },
                             sla_status: "Within",
                         },
                     }),
                     prisma.tickets.count({
                         where: {
+                            is_deleted: false,
                             status: { notIn: ["Closed", "Resolved"] },
                             sla_priority: { business_hours_only: true },
                         },
@@ -557,6 +563,7 @@ class BusinessHoursAwareSLAMonitoringService {
                         where: {
                             status: "Pending",
                             ticket_sla_history: {
+                                is_deleted: false,
                                 status: { notIn: ["Closed", "Resolved"] },
                             },
                         },

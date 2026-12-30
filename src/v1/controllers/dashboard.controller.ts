@@ -145,7 +145,9 @@ async function getUserScope(req: Request) {
       };
     }
     const targetIsAdmin = isPrivilegedRoleName(targetUser.user_role?.name);
-    const filter = targetIsAdmin ? {} : { assigned_agent_id: targetUser.id };
+    const filter = targetIsAdmin
+      ? { is_deleted: false }
+      : { assigned_agent_id: targetUser.id, is_deleted: false };
     return {
       filter,
       requestingUserId: targetUser.id,
@@ -154,7 +156,9 @@ async function getUserScope(req: Request) {
     };
   }
 
-  const filter = callerIsAdmin ? {} : { assigned_agent_id: currentUser.id };
+  const filter = callerIsAdmin
+    ? { is_deleted: false }
+    : { assigned_agent_id: currentUser.id, is_deleted: false };
   return {
     filter,
     requestingUserId: currentUser.id,

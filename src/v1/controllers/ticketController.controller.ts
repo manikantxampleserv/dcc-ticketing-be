@@ -19,6 +19,7 @@ import { BusinessHoursAwareSLAMonitoringService } from "utils/SLAMonitoringServi
 import { replaceBase64ImagesWithUrls } from "types/emailImageExtractor";
 import { emitTicketCreated, emitTicketUpdated } from "../../utils/realtime";
 import { ensureCustomerExtendedColumns } from "../../utils/customerColumns";
+import { ensureTicketSoftDeleteColumns } from "../../utils/ticketSoftDelete";
 import { isPrivilegedRoleName } from "../../utils/rolePermissions";
 import groupNotificationService from "../services/groupNotification.service";
 
@@ -166,6 +167,18 @@ const serializeTicket = (ticket: any, includeDates = false) => ({
   customer_satisfaction_rating: ticket.customer_satisfaction_rating,
   customer_feedback: ticket.customer_feedback,
   tags: ticket.tags,
+  is_deleted: Boolean(ticket.is_deleted),
+  deleted_at: ticket.deleted_at || null,
+  deleted_by: ticket.deleted_by || null,
+  deleted_by_user: ticket.deleted_by_user
+    ? {
+      id: ticket.deleted_by_user.id,
+      first_name: ticket.deleted_by_user.first_name,
+      last_name: ticket.deleted_by_user.last_name,
+      email: ticket.deleted_by_user.email,
+      username: ticket.deleted_by_user.username,
+    }
+    : undefined,
   email_thread_id: ticket.email_thread_id,
   original_email_message_id: ticket.original_email_message_id,
   merged_into_ticket_id: ticket.merged_into_ticket_id,
@@ -794,6 +807,12 @@ export const ticketController = {
       if (!existing) {
         return res.error("Ticket not found", 404);
       }
+      if (existing.is_deleted) {
+        return res.error(
+          "This ticket is in Deleted Tickets. Restore it before making changes.",
+          400,
+        );
+      }
 
       // const {
       //   ticket_number,
@@ -1374,6 +1393,13 @@ export const ticketController = {
       res.status(404).json({ success: false, message: "Ticket not found." });
       return;
     }
+    if (existing.is_deleted) {
+      res.status(400).json({
+        success: false,
+        message: "This ticket is in Deleted Tickets. Restore it before making changes.",
+      });
+      return;
+    }
 
     // Build updatable fields from any body
     const allowedFields = new Set([
@@ -1463,9 +1489,9 @@ export const ticketController = {
       }
       const parentTicket = await prisma.tickets.findUnique({
         where: { id: parentId },
-        select: { id: true, ticket_number: true, subject: true },
+        select: { id: true, ticket_number: true, subject: true, is_deleted: true },
       });
-      if (!parentTicket) {
+      if (!parentTicket || parentTicket.is_deleted) {
         res.status(404).json({
           success: false,
           message: "Parent ticket not found.",
@@ -1647,11 +1673,18 @@ export const ticketController = {
     }
 
     try {
-      const existing = await prisma.tickets.findUnique({
-        where: { id: parentId },
-      });
-      if (!existing) {
+      const [existing, childTicket] = await Promise.all([
+        prisma.tickets.findUnique({ where: { id: parentId } }),
+        prisma.tickets.findUnique({
+          where: { id: ticketId },
+          select: { id: true, is_deleted: true },
+        }),
+      ]);
+      if (!existing || existing.is_deleted) {
         return res.error("Parent Ticket not found", 404);
+      }
+      if (!childTicket || childTicket.is_deleted) {
+        return res.error("Ticket not found or is currently in Deleted Tickets", 404);
       }
       // Start transaction so update + comment + email send atomically
       const [updatedTicket, comment] = await prisma.$transaction([
@@ -1765,6 +1798,12 @@ export const ticketController = {
       });
       if (!existing) {
         return res.error("Ticket not found", 404);
+      }
+      if (existing.is_deleted) {
+        return res.error(
+          "This ticket is in Deleted Tickets. Restore it before making changes.",
+          400,
+        );
       }
 
       const txOps: any[] = [];
@@ -2032,13 +2071,25 @@ export const ticketController = {
   async getTicketById(req: any, res: Response): Promise<void> {
     try {
       res.set("Cache-Control", "no-store, no-cache, must-revalidate");
-      await ensureCustomerExtendedColumns();
+      await Promise.all([
+        ensureCustomerExtendedColumns(),
+        ensureTicketSoftDeleteColumns(),
+      ]);
       const id = Number(req.params.id);
       const ticket = await prisma.tickets.findUnique({
         where: { id },
         include: {
           agents_user: true,
           users: true,
+          deleted_by_user: {
+            select: {
+              id: true,
+              first_name: true,
+              last_name: true,
+              email: true,
+              username: true,
+            },
+          },
           tickets: {
             select: {
               id: true,
@@ -2141,6 +2192,24 @@ export const ticketController = {
         return;
       }
 
+      if (ticket.is_deleted) {
+        const authUserId = Number(req.user?.id);
+        let canViewDeleted = false;
+        if (Number.isInteger(authUserId) && authUserId > 0) {
+          const authDbUser = await prisma.users.findUnique({
+            where: { id: authUserId },
+            select: { is_active: true, user_role: { select: { name: true } } },
+          });
+          canViewDeleted =
+            Boolean(authDbUser && authDbUser.is_active !== false) &&
+            isPrivilegedRoleName(authDbUser?.user_role?.name);
+        }
+        if (!canViewDeleted) {
+          res.error("Ticket not found", 404);
+          return;
+        }
+      }
+
       // Resolve customer defaults & ticket history (by linked customer or matching email)
       let resolvedCustomer = ticket.customers;
       if (!resolvedCustomer && ticket.customer_email) {
@@ -2170,17 +2239,18 @@ export const ticketController = {
         });
       }
 
-      const historyWhere = resolvedCustomer?.id
+      const historyWhere: any = resolvedCustomer?.id
         ? resolvedCustomer.email
           ? {
+            is_deleted: false,
             OR: [
               { customer_id: resolvedCustomer.id },
               { customer_email: resolvedCustomer.email },
             ],
           }
-          : { customer_id: resolvedCustomer.id }
+          : { customer_id: resolvedCustomer.id, is_deleted: false }
         : ticket.customer_email
-          ? { customer_email: ticket.customer_email }
+          ? { customer_email: ticket.customer_email, is_deleted: false }
           : null;
 
       let customerTicketCount = 0;
@@ -2244,12 +2314,16 @@ export const ticketController = {
 
   async deleteTicket(req: Request, res: Response): Promise<void> {
     try {
+      await ensureTicketSoftDeleteColumns();
       const { id, ids } = req.body;
+      const actorUserId = Number((req as any)?.user?.id) || null;
+      const deleteActorName = `${(req as any)?.user?.first_name || ""} ${(req as any)?.user?.last_name || ""}`.trim();
+      const deletedAt = new Date();
 
       if (id && !isNaN(Number(id))) {
         const ticketId = Number(id);
-        const ticket = await prisma.tickets.findUnique({
-          where: { id: ticketId },
+        const ticket = await prisma.tickets.findFirst({
+          where: { id: ticketId, is_deleted: false },
           select: {
             id: true,
             ticket_number: true,
@@ -2257,12 +2331,6 @@ export const ticketController = {
             status: true,
             customer_name: true,
             customer_email: true,
-            attachment_urls: true,
-            description: true,
-            ticket_attachments: { select: { file_path: true } },
-            ticket_comments: {
-              select: { attachment_urls: true, comment_text: true },
-            },
           },
         });
 
@@ -2271,13 +2339,17 @@ export const ticketController = {
           return;
         }
 
-        const filesToDelete = collectTicketFilesFromRecords([ticket]);
-        await prisma.tickets.delete({ where: { id: ticketId } });
-        await deleteFilesFromBackblaze(filesToDelete);
+        await prisma.tickets.update({
+          where: { id: ticketId },
+          data: {
+            is_deleted: true,
+            deleted_at: deletedAt,
+            deleted_by: actorUserId,
+          },
+        });
 
         emitTicketUpdated(ticketId, "deleted");
 
-        const deleteActorName = `${(req as any)?.user?.first_name || ""} ${(req as any)?.user?.last_name || ""}`.trim();
         void groupNotificationService.notifyGroupByPurpose("ticket_deleted", {
           ticketId: ticket.id,
           ticketNumber: ticket.ticket_number,
@@ -2287,17 +2359,22 @@ export const ticketController = {
           customerEmail: ticket.customer_email,
           performedByName: deleteActorName || undefined,
           performedByEmail: (req as any)?.user?.email || undefined,
-          actionSummary: `Ticket #${ticket.ticket_number} ("${ticket.subject}") was deleted.`,
+          extraFields: [{ label: "Action", value: "Moved to Deleted Tickets" }],
+          actionSummary: `Ticket #${ticket.ticket_number} ("${ticket.subject}") was moved to Deleted Tickets.`,
         });
 
-        res.success(`Ticket with id ${id} deleted successfully`, 200);
+        res.success(`Ticket #${ticket.ticket_number} moved to Deleted Tickets`, 200);
         return;
       }
 
       if (Array.isArray(ids) && ids.length > 0) {
-        const numericIds = ids
-          .map((item: any) => Number(item))
-          .filter((n) => !isNaN(n));
+        const numericIds = Array.from(
+          new Set(
+            ids
+              .map((item: any) => Number(item))
+              .filter((n) => Number.isInteger(n) && n > 0),
+          ),
+        );
 
         if (numericIds.length === 0) {
           res.error("Please provide valid 'ids[]' in the request body", 400);
@@ -2305,7 +2382,7 @@ export const ticketController = {
         }
 
         const existingTickets = await prisma.tickets.findMany({
-          where: { id: { in: numericIds } },
+          where: { id: { in: numericIds }, is_deleted: false },
           select: {
             id: true,
             ticket_number: true,
@@ -2313,12 +2390,6 @@ export const ticketController = {
             status: true,
             customer_name: true,
             customer_email: true,
-            attachment_urls: true,
-            description: true,
-            ticket_attachments: { select: { file_path: true } },
-            ticket_comments: {
-              select: { attachment_urls: true, comment_text: true },
-            },
           },
         });
 
@@ -2327,15 +2398,18 @@ export const ticketController = {
           return;
         }
 
-        const filesToDelete = collectTicketFilesFromRecords(existingTickets);
-        const deletedTickets = await prisma.tickets.deleteMany({
-          where: { id: { in: numericIds } },
+        const targetIds = existingTickets.map((t) => t.id);
+        const updatedTickets = await prisma.tickets.updateMany({
+          where: { id: { in: targetIds }, is_deleted: false },
+          data: {
+            is_deleted: true,
+            deleted_at: deletedAt,
+            deleted_by: actorUserId,
+          },
         });
-        await deleteFilesFromBackblaze(filesToDelete);
 
         existingTickets.forEach((t) => emitTicketUpdated(t.id, "deleted"));
 
-        const bulkDeleteActorName = `${(req as any)?.user?.first_name || ""} ${(req as any)?.user?.last_name || ""}`.trim();
         for (const t of existingTickets) {
           void groupNotificationService.notifyGroupByPurpose("ticket_deleted", {
             ticketId: t.id,
@@ -2344,14 +2418,15 @@ export const ticketController = {
             status: t.status,
             customerName: t.customer_name,
             customerEmail: t.customer_email,
-            performedByName: bulkDeleteActorName || undefined,
+            performedByName: deleteActorName || undefined,
             performedByEmail: (req as any)?.user?.email || undefined,
-            actionSummary: `Ticket #${t.ticket_number} ("${t.subject}") was deleted.`,
+            extraFields: [{ label: "Action", value: "Moved to Deleted Tickets" }],
+            actionSummary: `Ticket #${t.ticket_number} ("${t.subject}") was moved to Deleted Tickets.`,
           });
         }
 
         res.success(
-          `${deletedTickets.count} tickets deleted successfully`,
+          `${updatedTickets.count} ticket(s) moved to Deleted Tickets`,
           200,
         );
         return;
@@ -2366,8 +2441,345 @@ export const ticketController = {
     }
   },
 
+  async getDeletedTickets(req: Request, res: Response): Promise<void> {
+    try {
+      await ensureTicketSoftDeleteColumns();
+      const {
+        page = "1",
+        limit = "10",
+        search = "",
+        tags = "",
+        sort_by = "",
+        sort_order = "",
+      } = req.query;
+
+      const page_num = Math.max(1, parseInt(page as string, 10) || 1);
+      const limit_num = Math.max(1, parseInt(limit as string, 10) || 10);
+      const searchTerm = String(search || "").toLowerCase().trim();
+      const tagList = String(tags || "")
+        .split(",")
+        .map((t) => t.trim())
+        .filter((t) => t && t.toLowerCase() !== "all");
+
+      const andClauses: any[] = [{ is_deleted: true }];
+
+      if (searchTerm) {
+        andClauses.push({
+          OR: [
+            { subject: { contains: searchTerm } },
+            { ticket_number: { contains: searchTerm } },
+            { customer_name: { contains: searchTerm } },
+            { customer_email: { contains: searchTerm } },
+            { tags: { contains: searchTerm } },
+            {
+              customers: {
+                OR: [
+                  { first_name: { contains: searchTerm } },
+                  { last_name: { contains: searchTerm } },
+                  { email: { contains: searchTerm } },
+                ],
+              },
+            },
+            {
+              deleted_by_user: {
+                OR: [
+                  { first_name: { contains: searchTerm } },
+                  { last_name: { contains: searchTerm } },
+                  { email: { contains: searchTerm } },
+                ],
+              },
+            },
+          ],
+        });
+      }
+
+      if (tagList.length === 1) {
+        andClauses.push({ tags: { contains: tagList[0] } });
+      } else if (tagList.length > 1) {
+        andClauses.push({
+          OR: tagList.map((tag) => ({ tags: { contains: tag } })),
+        });
+      }
+
+      const allowedSortFields = new Set([
+        "deleted_at",
+        "created_at",
+        "updated_at",
+        "ticket_number",
+        "subject",
+        "status",
+      ]);
+      const requestedSortBy = String(sort_by || "").trim();
+      const requestedSortOrder =
+        String(sort_order || "").trim().toLowerCase() === "asc" ? "asc" : "desc";
+      const orderBy = allowedSortFields.has(requestedSortBy)
+        ? { [requestedSortBy]: requestedSortOrder }
+        : { deleted_at: "desc" as const };
+
+      const { data, pagination } = await paginate({
+        model: prisma.tickets,
+        filters: { AND: andClauses },
+        page: page_num,
+        limit: limit_num,
+        orderBy,
+        select: {
+          id: true,
+          ticket_number: true,
+          subject: true,
+          status: true,
+          source: true,
+          tags: true,
+          sla_status: true,
+          priority: true,
+          support_level_id: true,
+          customer_id: true,
+          customer_name: true,
+          customer_email: true,
+          assigned_agent_id: true,
+          created_at: true,
+          updated_at: true,
+          is_deleted: true,
+          deleted_at: true,
+          deleted_by: true,
+          sla_priority: { select: { id: true, priority: true } },
+          customers: {
+            select: {
+              id: true,
+              first_name: true,
+              last_name: true,
+              email: true,
+            },
+          },
+          agents_user: {
+            select: {
+              id: true,
+              first_name: true,
+              last_name: true,
+              email: true,
+            },
+          },
+          deleted_by_user: {
+            select: {
+              id: true,
+              first_name: true,
+              last_name: true,
+              email: true,
+              username: true,
+            },
+          },
+          _count: {
+            select: {
+              ticket_comments: true,
+              ticket_attachments: true,
+            },
+          },
+        },
+      });
+
+      res.success(
+        "Deleted tickets fetched successfully",
+        data,
+        200,
+        pagination,
+      );
+    } catch (error: any) {
+      res.error(error.message, 500);
+    }
+  },
+
+  async restoreTicket(req: Request, res: Response): Promise<void> {
+    try {
+      await ensureTicketSoftDeleteColumns();
+      const { id, ids } = req.body;
+      const actorUserId = Number((req as any)?.user?.id) || null;
+      const actorName =
+        `${(req as any)?.user?.first_name || ""} ${(req as any)?.user?.last_name || ""}`.trim() ||
+        (req as any)?.user?.email ||
+        "Admin";
+
+      const rawIds =
+        id && !isNaN(Number(id))
+          ? [Number(id)]
+          : Array.isArray(ids)
+            ? ids.map((item: any) => Number(item))
+            : [];
+
+      const numericIds = Array.from(
+        new Set(rawIds.filter((n) => Number.isInteger(n) && n > 0)),
+      );
+
+      if (numericIds.length === 0) {
+        res.error("Please provide a valid 'id' or 'ids[]' in the request body", 400);
+        return;
+      }
+
+      const existingDeleted = await prisma.tickets.findMany({
+        where: { id: { in: numericIds }, is_deleted: true },
+        select: { id: true, ticket_number: true, subject: true },
+      });
+
+      if (existingDeleted.length === 0) {
+        res.error("No matching deleted tickets found to restore", 404);
+        return;
+      }
+
+      const validIds = existingDeleted.map((t) => t.id);
+      const restoredAt = new Date();
+      const escapedActor = actorName
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+
+      await prisma.$transaction([
+        prisma.tickets.updateMany({
+          where: { id: { in: validIds }, is_deleted: true },
+          data: {
+            is_deleted: false,
+            deleted_at: null,
+            deleted_by: null,
+            updated_at: restoredAt,
+          },
+        }),
+        prisma.ticket_comments.createMany({
+          data: validIds.map((ticketId) => ({
+            ticket_id: ticketId,
+            user_id: actorUserId,
+            comment_text: `Ticket restored from Deleted Tickets by <strong>${escapedActor}</strong>.`,
+            comment_type: "System",
+            is_internal: true,
+          })),
+        }),
+      ]);
+
+      validIds.forEach((tid) => emitTicketUpdated(tid, "restored"));
+
+      res.success(
+        existingDeleted.length === 1
+          ? `Ticket #${existingDeleted[0].ticket_number} restored successfully`
+          : `${existingDeleted.length} ticket(s) restored successfully`,
+        { restored_count: existingDeleted.length, restored_ids: validIds },
+        200,
+      );
+    } catch (error: any) {
+      res.error(error.message, 500);
+    }
+  },
+
+  async permanentlyDeleteTicket(req: Request, res: Response): Promise<void> {
+    try {
+      await ensureTicketSoftDeleteColumns();
+      const { id, ids } = req.body;
+      const actorName = `${(req as any)?.user?.first_name || ""} ${(req as any)?.user?.last_name || ""}`.trim();
+
+      const rawIds =
+        id && !isNaN(Number(id))
+          ? [Number(id)]
+          : Array.isArray(ids)
+            ? ids.map((item: any) => Number(item))
+            : [];
+
+      const numericIds = Array.from(
+        new Set(rawIds.filter((n) => Number.isInteger(n) && n > 0)),
+      );
+
+      if (numericIds.length === 0) {
+        res.error("Please provide a valid 'id' or 'ids[]' in the request body", 400);
+        return;
+      }
+
+      // Only allow permanently deleting tickets already in Deleted Tickets
+      const existingTickets = await prisma.tickets.findMany({
+        where: { id: { in: numericIds }, is_deleted: true },
+        select: {
+          id: true,
+          ticket_number: true,
+          subject: true,
+          status: true,
+          customer_name: true,
+          customer_email: true,
+          attachment_urls: true,
+          description: true,
+          ticket_attachments: { select: { file_path: true } },
+          ticket_comments: {
+            select: { attachment_urls: true, comment_text: true },
+          },
+        },
+      });
+
+      if (existingTickets.length === 0) {
+        res.error(
+          "No matching tickets found in Deleted Tickets. Move tickets to Deleted Tickets first.",
+          404,
+        );
+        return;
+      }
+
+      const validIds = existingTickets.map((t) => t.id);
+      const filesToDelete = collectTicketFilesFromRecords(existingTickets);
+
+      await prisma.$transaction([
+        prisma.tickets.updateMany({
+          where: { merged_into_ticket_id: { in: validIds } },
+          data: { merged_into_ticket_id: null },
+        }),
+        prisma.ticket_allocations.deleteMany({
+          where: { ticket_id: { in: validIds } },
+        }),
+        prisma.ticket_merges.deleteMany({
+          where: {
+            OR: [
+              { parent_ticket_id: { in: validIds } },
+              { child_ticket_id: { in: validIds } },
+            ],
+          },
+        }),
+        prisma.ticket_reopens.deleteMany({
+          where: { ticket_id: { in: validIds } },
+        }),
+        prisma.notifications.deleteMany({
+          where: { ticket_id: { in: validIds } },
+        }),
+        prisma.tickets.deleteMany({
+          where: { id: { in: validIds }, is_deleted: true },
+        }),
+      ]);
+
+      await deleteFilesFromBackblaze(filesToDelete);
+
+      existingTickets.forEach((t) =>
+        emitTicketUpdated(t.id, "permanently_deleted"),
+      );
+
+      for (const t of existingTickets) {
+        void groupNotificationService.notifyGroupByPurpose("ticket_deleted", {
+          ticketId: t.id,
+          ticketNumber: t.ticket_number,
+          subject: t.subject,
+          status: t.status,
+          customerName: t.customer_name,
+          customerEmail: t.customer_email,
+          performedByName: actorName || undefined,
+          performedByEmail: (req as any)?.user?.email || undefined,
+          extraFields: [{ label: "Action", value: "Permanently Deleted" }],
+          actionSummary: `Ticket #${t.ticket_number} ("${t.subject}") was permanently deleted from Deleted Tickets.`,
+        });
+      }
+
+      res.success(
+        existingTickets.length === 1
+          ? `Ticket #${existingTickets[0].ticket_number} permanently deleted`
+          : `${existingTickets.length} ticket(s) permanently deleted`,
+        { deleted_count: existingTickets.length, deleted_ids: validIds },
+        200,
+      );
+    } catch (error: any) {
+      res.error(error.message, 500);
+    }
+  },
+
   async getAllTicket(req: Request, res: Response): Promise<void> {
     try {
+      await ensureTicketSoftDeleteColumns();
       const {
         page = "1",
         limit = "10",
@@ -2380,6 +2792,7 @@ export const ticketController = {
         assigned_to = "",
         customer_id = "",
         support_level_id = "",
+        tags = "",
         end_date = "",
         start_date = "",
         sort_by = "",
@@ -2400,10 +2813,14 @@ export const ticketController = {
         .split(",")
         .map((s) => s.trim())
         .filter((s) => s && s.toLowerCase() !== "all");
+      const tagList = String(tags || "")
+        .split(",")
+        .map((t) => t.trim())
+        .filter((t) => t && t.toLowerCase() !== "all");
       const assignedToMode = String(assigned_to || "").trim().toLowerCase();
 
       // Build filters object using AND clauses so search & date filters never overwrite each other
-      const andClauses: any[] = [];
+      const andClauses: any[] = [{ is_deleted: false }];
 
       // Add search filters using OR condition
       if (searchTerm) {
@@ -2437,6 +2854,11 @@ export const ticketController = {
             },
             {
               ticket_number: {
+                contains: searchTerm,
+              },
+            },
+            {
+              tags: {
                 contains: searchTerm,
               },
             },
@@ -2633,6 +3055,22 @@ export const ticketController = {
           sla_status: {
             in: slaStatusList,
           },
+        });
+      }
+
+      if (tagList.length === 1) {
+        andClauses.push({
+          tags: {
+            contains: tagList[0],
+          },
+        });
+      } else if (tagList.length > 1) {
+        andClauses.push({
+          OR: tagList.map((tag) => ({
+            tags: {
+              contains: tag,
+            },
+          })),
         });
       }
 
@@ -2869,6 +3307,7 @@ export const ticketController = {
   },
   async getAllTicketForCutomer(req: Request, res: Response): Promise<void> {
     try {
+      await ensureTicketSoftDeleteColumns();
       const {
         page = "1",
         limit = "10",
@@ -2888,7 +3327,7 @@ export const ticketController = {
       const statusFilter = (status as string).trim();
       const priorityFilter = (priority as string).trim();
       // Build filters object
-      const filters: any = {};
+      const filters: any = { is_deleted: false };
 
       // Add search filters using OR condition
       if (searchTerm) {
@@ -3254,6 +3693,7 @@ export const ticketController = {
   },
   async getListTicket(req: Request, res: Response): Promise<void> {
     try {
+      await ensureTicketSoftDeleteColumns();
       const {
         page = "1",
         limit = "10",
@@ -3268,7 +3708,7 @@ export const ticketController = {
       const statusFilter = (status as string).trim();
       const priorityFilter = (priority as string).trim();
       // Build filters object
-      const filters: any = {};
+      const filters: any = { is_deleted: false };
 
       // Add search filters using OR condition
       if (searchTerm) {
@@ -3613,6 +4053,7 @@ export const ticketController = {
           description: true,
           created_at: true,
           source: true,
+          is_deleted: true,
           agents_user: true,
           customer_email: true,
           customers: {
@@ -3633,6 +4074,13 @@ export const ticketController = {
 
       if (!ticket) {
         res.error("Ticket not found", 404);
+        return;
+      }
+      if (ticket.is_deleted) {
+        res.error(
+          "This ticket is in Deleted Tickets. Restore it before adding comments.",
+          400,
+        );
         return;
       }
 
@@ -3955,7 +4403,9 @@ export const ticketController = {
 
   async getUnsolvedTicketsByUser(_req: any, res: Response): Promise<void> {
     try {
+      await ensureTicketSoftDeleteColumns();
       const whereClause: any = {
+        is_deleted: false,
         status: { notIn: ["Closed", "Resolved", "Merged"] },
       };
 
@@ -3969,6 +4419,7 @@ export const ticketController = {
             subject: true,
             status: true,
             sla_status: true,
+            tags: true,
             created_at: true,
             updated_at: true,
             customer_name: true,
@@ -4128,6 +4579,7 @@ export const ticketController = {
           subject: t.subject,
           status: t.status,
           sla_status: t.sla_status || "Within",
+          tags: t.tags || null,
           priority: t.sla_priority?.priority || "Medium",
           customer_name: customerName,
           customer_email: t.customers?.email || t.customer_email || "",

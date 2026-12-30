@@ -36,15 +36,31 @@ const realtime_1 = require("../utils/realtime");
 const notificationText_1 = require("../utils/notificationText");
 const env_1 = require("../utils/env");
 const groupNotification_service_1 = __importDefault(require("../v1/services/groupNotification.service"));
+const ticketTags_1 = require("../utils/ticketTags");
 (0, env_1.loadEnv)();
 const prisma = new client_1.PrismaClient();
 const emailBatchLimit = (0, p_limit_1.default)(5);
 const attachmentUploadLimit = (0, p_limit_1.default)(5);
 class SimpleEmailTicketSystem {
+    isSpamFetchEnabled() {
+        return process.env.EMAIL_FETCH_SPAM !== "false";
+    }
+    isSpamAutoReplyEnabled() {
+        return process.env.EMAIL_AUTO_REPLY_SPAM === "true";
+    }
     constructor(logInst = 1, configId) {
         this.imap = null;
         this.lastUid = 0;
         this.uidValidity = 0;
+        this.spamFolderName = null;
+        this.savedSpamFolder = null;
+        this.spamFolderResolved = false;
+        this.spamFolderNextDiscoveryAt = 0;
+        this.spamLastUid = 0;
+        this.spamUidValidity = 0;
+        this.spamCursorLoaded = false;
+        this.spamCursorColumnsChecked = false;
+        this.activeMailbox = "INBOX";
         this.emailConfig = null;
         this.supportEmail = "";
         this.supportEmails = new Set();
@@ -56,15 +72,20 @@ class SimpleEmailTicketSystem {
         this.isIdleSupported = false;
         this.isFetching = false;
         this.pendingFetch = false;
+        this.pendingSpamFetch = false;
         this.isStopped = false;
         this.isConnected = false;
         this.isConnecting = false;
         this.lastMailEventAt = null;
         this.lastPollAt = null;
+        this.lastSpamPollAt = null;
         this.lastError = null;
+        this.lastSpamError = null;
         this.startFromDate = null;
         this.processedUids = new Set();
         this.failedUidAttempts = new Map();
+        this.spamProcessedUids = new Set();
+        this.spamFailedUidAttempts = new Map();
         this.logInst = logInst;
         this.configId = configId || 0;
         this.lastUidFilePath = path_1.default.join(__dirname, `lastUid_${logInst}.txt`);
@@ -163,6 +184,10 @@ class SimpleEmailTicketSystem {
             this.isConnecting = true;
             this.isFetching = false;
             this.pendingFetch = false;
+            this.pendingSpamFetch = false;
+            this.activeMailbox = "INBOX";
+            this.spamFolderResolved = false;
+            this.spamFolderNextDiscoveryAt = 0;
             if (this.reconnectTimeout) {
                 clearTimeout(this.reconnectTimeout);
                 this.reconnectTimeout = null;
@@ -171,6 +196,7 @@ class SimpleEmailTicketSystem {
             try {
                 yield Promise.all([
                     this.loadLastUid(),
+                    this.loadSpamCursor(),
                     this.getDefaultSlaConfigId().catch((err) => console.warn("⚠️ SLA cache pre-warm warning:", err)),
                     (0, sendCreatedResponse_1.warmMailerCache)(),
                 ]);
@@ -195,11 +221,19 @@ class SimpleEmailTicketSystem {
                         .then((boxInfo) => {
                         this.isConnected = true;
                         this.isConnecting = false;
+                        this.activeMailbox = "INBOX";
                         this.lastError = null;
                         this.setupEmailListeners();
-                        if (boxInfo.uidnext - 1 > this.lastUid) {
-                            console.log("🔍 Checking for new emails on startup...");
-                            this.fetchNewEmails(boxInfo).catch((err) => console.error("❌ Startup fetch error:", err));
+                        const hasNewInbox = boxInfo.uidnext - 1 > this.lastUid;
+                        const shouldCheckSpam = this.isSpamFetchEnabled();
+                        if (hasNewInbox || shouldCheckSpam) {
+                            console.log(shouldCheckSpam
+                                ? "🔍 Checking for new emails (INBOX + Spam) on startup..."
+                                : "🔍 Checking for new emails on startup...");
+                            this.fetchNewEmails({
+                                prefetchedBox: boxInfo,
+                                includeSpam: shouldCheckSpam,
+                            }).catch((err) => console.error("❌ Startup fetch error:", err));
                         }
                         this.startPolling(30000);
                         if (!settled) {
@@ -223,6 +257,8 @@ class SimpleEmailTicketSystem {
                     this.isConnecting = false;
                     this.isFetching = false;
                     this.pendingFetch = false;
+                    this.pendingSpamFetch = false;
+                    this.activeMailbox = "INBOX";
                     this.lastError = (err === null || err === void 0 ? void 0 : err.message) || String(err);
                     this.stopPolling();
                     if (!settled) {
@@ -236,6 +272,8 @@ class SimpleEmailTicketSystem {
                     this.isConnecting = false;
                     this.isFetching = false;
                     this.pendingFetch = false;
+                    this.pendingSpamFetch = false;
+                    this.activeMailbox = "INBOX";
                     this.stopPolling();
                     if (this.isStopped) {
                         return;
@@ -269,6 +307,15 @@ class SimpleEmailTicketSystem {
             isFetching: this.isFetching,
             lastUid: this.lastUid,
             uidValidity: this.uidValidity,
+            activeMailbox: this.activeMailbox,
+            spamFetchEnabled: this.isSpamFetchEnabled(),
+            spamAutoReplyEnabled: this.isSpamAutoReplyEnabled(),
+            spamFolder: this.spamFolderName,
+            spamLastUid: this.spamLastUid,
+            spamUidValidity: this.spamUidValidity,
+            spamCursorLoaded: this.spamCursorLoaded,
+            lastSpamPollAt: this.lastSpamPollAt,
+            lastSpamError: this.lastSpamError,
             supportEmail: this.supportEmail,
             lastMailEventAt: this.lastMailEventAt,
             lastPollAt: this.lastPollAt,
@@ -424,6 +471,288 @@ class SimpleEmailTicketSystem {
             }
         });
     }
+    ensureSpamCursorColumns() {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (this.spamCursorColumnsChecked)
+                return;
+            try {
+                yield prisma.$executeRawUnsafe(`IF COL_LENGTH('email_configurations', 'spam_folder') IS NULL
+           ALTER TABLE email_configurations ADD spam_folder NVARCHAR(255) NULL;
+         IF COL_LENGTH('email_configurations', 'spam_last_uid') IS NULL
+           ALTER TABLE email_configurations ADD spam_last_uid INT NULL DEFAULT 0;
+         IF COL_LENGTH('email_configurations', 'spam_uid_validity') IS NULL
+           ALTER TABLE email_configurations ADD spam_uid_validity BIGINT NULL DEFAULT 0;`);
+                this.spamCursorColumnsChecked = true;
+            }
+            catch (err) {
+                console.warn("⚠️ Could not verify spam cursor columns on email_configurations:", (err === null || err === void 0 ? void 0 : err.message) || err);
+            }
+        });
+    }
+    loadSpamCursor() {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a;
+            try {
+                yield this.ensureSpamCursorColumns();
+                let configRecord = null;
+                try {
+                    configRecord = yield prisma.email_configurations.findFirst({
+                        where: this.configId
+                            ? { id: this.configId }
+                            : { log_inst: this.logInst, is_active: { not: false } },
+                        select: {
+                            id: true,
+                            spam_folder: true,
+                            spam_last_uid: true,
+                            spam_uid_validity: true,
+                        },
+                    });
+                }
+                catch (prismaErr) {
+                    console.warn("⚠️ Prisma select(spam_last_uid) failed, falling back to raw SQL:", (prismaErr === null || prismaErr === void 0 ? void 0 : prismaErr.message) || prismaErr);
+                    const rows = this.configId
+                        ? yield prisma.$queryRaw `SELECT TOP 1 id, spam_folder, spam_last_uid, spam_uid_validity FROM email_configurations WHERE id = ${this.configId}`
+                        : yield prisma.$queryRaw `SELECT TOP 1 id, spam_folder, spam_last_uid, spam_uid_validity FROM email_configurations WHERE log_inst = ${this.logInst} AND (is_active IS NULL OR is_active = 1)`;
+                    configRecord = (rows === null || rows === void 0 ? void 0 : rows[0]) || null;
+                }
+                if ((configRecord === null || configRecord === void 0 ? void 0 : configRecord.id) && !this.configId) {
+                    this.configId = configRecord.id;
+                }
+                this.savedSpamFolder = ((_a = configRecord === null || configRecord === void 0 ? void 0 : configRecord.spam_folder) === null || _a === void 0 ? void 0 : _a.trim()) || null;
+                this.spamUidValidity = Number((configRecord === null || configRecord === void 0 ? void 0 : configRecord.spam_uid_validity) || 0);
+                this.spamLastUid =
+                    (configRecord === null || configRecord === void 0 ? void 0 : configRecord.spam_last_uid) && configRecord.spam_last_uid > 0
+                        ? Number(configRecord.spam_last_uid)
+                        : 0;
+                this.spamCursorLoaded = true;
+                this.lastSpamError = null;
+                if (this.spamLastUid > 0) {
+                    console.log(`📥 Loaded spamLastUid from email_configurations: ${this.spamLastUid} (folder: ${this.savedSpamFolder || "unknown"}, uidValidity: ${this.spamUidValidity})`);
+                }
+                else {
+                    console.log("📥 No spamLastUid in email_configurations yet; will initialize when Spam folder opens");
+                }
+            }
+            catch (err) {
+                console.error("❌ Error loading spam cursor from email_configurations:", err);
+                this.lastSpamError = `loadSpamCursor: ${(err === null || err === void 0 ? void 0 : err.message) || err}`;
+                this.spamCursorLoaded = false;
+            }
+        });
+    }
+    saveSpamCursor(newUid, newUidValidity, folderName) {
+        return __awaiter(this, void 0, void 0, function* () {
+            this.spamLastUid = newUid;
+            if (newUidValidity !== undefined) {
+                this.spamUidValidity = newUidValidity;
+            }
+            if (folderName !== undefined) {
+                this.savedSpamFolder = folderName;
+            }
+            try {
+                yield this.ensureSpamCursorColumns();
+                const data = {
+                    spam_last_uid: newUid,
+                    updated_at: new Date(),
+                };
+                if (newUidValidity !== undefined) {
+                    data.spam_uid_validity = BigInt(newUidValidity);
+                }
+                if (folderName !== undefined) {
+                    data.spam_folder = folderName.slice(0, 255);
+                }
+                try {
+                    if (this.configId) {
+                        yield prisma.email_configurations.update({
+                            where: { id: this.configId },
+                            data,
+                        });
+                    }
+                    else {
+                        yield prisma.email_configurations.updateMany({
+                            where: { log_inst: this.logInst },
+                            data,
+                        });
+                    }
+                }
+                catch (prismaErr) {
+                    console.warn("⚠️ Prisma update(spam_last_uid) failed, falling back to raw SQL:", (prismaErr === null || prismaErr === void 0 ? void 0 : prismaErr.message) || prismaErr);
+                    const now = new Date();
+                    const validityVal = newUidValidity !== undefined ? BigInt(newUidValidity) : this.spamUidValidity;
+                    const folderVal = folderName !== undefined ? folderName.slice(0, 255) : this.savedSpamFolder;
+                    if (this.configId) {
+                        yield prisma.$executeRaw `UPDATE email_configurations SET spam_last_uid = ${newUid}, spam_uid_validity = ${BigInt(validityVal)}, spam_folder = ${folderVal}, updated_at = ${now} WHERE id = ${this.configId}`;
+                    }
+                    else {
+                        yield prisma.$executeRaw `UPDATE email_configurations SET spam_last_uid = ${newUid}, spam_uid_validity = ${BigInt(validityVal)}, spam_folder = ${folderVal}, updated_at = ${now} WHERE log_inst = ${this.logInst}`;
+                    }
+                }
+                console.log(`💾 Saved spamLastUid to email_configurations: ${this.spamLastUid} (folder: ${this.savedSpamFolder || "unknown"}, uidValidity: ${this.spamUidValidity})`);
+            }
+            catch (err) {
+                console.error("❌ Error saving spam cursor to email_configurations:", err);
+                this.lastSpamError = `saveSpamCursor: ${(err === null || err === void 0 ? void 0 : err.message) || err}`;
+            }
+        });
+    }
+    getBoxesWithTimeout(timeoutMs = 15000) {
+        return new Promise((resolve, reject) => {
+            if (!this.imap) {
+                reject(new Error("IMAP not initialized"));
+                return;
+            }
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled)
+                    return;
+                settled = true;
+                reject(new Error(`IMAP getBoxes timed out after ${timeoutMs / 1000}s`));
+            }, timeoutMs);
+            this.imap.getBoxes((err, boxes) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                if (err) {
+                    reject(err);
+                    return;
+                }
+                resolve(boxes);
+            });
+        });
+    }
+    collectSelectableBoxes(boxes, parentPath = "", parentDelimiter = "/") {
+        const collected = [];
+        if (!boxes || typeof boxes !== "object")
+            return collected;
+        for (const [name, box] of Object.entries(boxes)) {
+            if (!box || typeof box !== "object")
+                continue;
+            const delimiter = typeof box.delimiter === "string" && box.delimiter.length > 0
+                ? box.delimiter
+                : parentDelimiter || "/";
+            const fullPath = parentPath ? `${parentPath}${parentDelimiter}${name}` : name;
+            const attribs = Array.isArray(box.attribs)
+                ? box.attribs.map((a) => String(a).toLowerCase())
+                : [];
+            const isNoSelect = attribs.includes("\\noselect");
+            if (!isNoSelect) {
+                collected.push({
+                    path: fullPath,
+                    leafName: name,
+                    attribs,
+                });
+            }
+            if (box.children && typeof box.children === "object") {
+                collected.push(...this.collectSelectableBoxes(box.children, fullPath, delimiter));
+            }
+        }
+        return collected;
+    }
+    discoverSpamFolder() {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a;
+            const configuredOverride = ((_a = process.env.IMAP_SPAM_FOLDER) === null || _a === void 0 ? void 0 : _a.trim()) || "";
+            let resolved = null;
+            try {
+                const boxes = yield this.getBoxesWithTimeout();
+                const selectable = this.collectSelectableBoxes(boxes);
+                if (configuredOverride) {
+                    const overrideLower = configuredOverride.toLowerCase();
+                    const exactMatch = selectable.find((b) => b.path.toLowerCase() === overrideLower);
+                    resolved = exactMatch ? exactMatch.path : configuredOverride;
+                }
+                else {
+                    // Prefer RFC 6154 SPECIAL-USE \Junk attribute (works for Gmail, localized Gmail, Exchange, Dovecot, etc.)
+                    const specialUseMatches = selectable.filter((b) => b.attribs.includes("\\junk"));
+                    if (specialUseMatches.length > 0) {
+                        resolved = specialUseMatches[0].path;
+                    }
+                    else {
+                        for (const candidate of SimpleEmailTicketSystem.SPAM_FOLDER_FALLBACKS) {
+                            const byPath = selectable.find((b) => b.path.toLowerCase() === candidate);
+                            if (byPath) {
+                                resolved = byPath.path;
+                                break;
+                            }
+                        }
+                        if (!resolved) {
+                            for (const candidate of SimpleEmailTicketSystem.SPAM_FOLDER_FALLBACKS) {
+                                const byLeaf = selectable.find((b) => b.leafName.toLowerCase() === candidate);
+                                if (byLeaf) {
+                                    resolved = byLeaf.path;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (err) {
+                if (configuredOverride) {
+                    console.warn(`⚠️ IMAP getBoxes failed (${(err === null || err === void 0 ? void 0 : err.message) || err}); using configured IMAP_SPAM_FOLDER="${configuredOverride}"`);
+                    resolved = configuredOverride;
+                }
+                else {
+                    console.warn("⚠️ Could not list IMAP folders to locate Spam folder:", (err === null || err === void 0 ? void 0 : err.message) || err);
+                    this.lastSpamError = `discoverSpamFolder: ${(err === null || err === void 0 ? void 0 : err.message) || err}`;
+                    this.spamFolderResolved = false;
+                    this.spamFolderNextDiscoveryAt =
+                        Date.now() + SimpleEmailTicketSystem.SPAM_REDISCOVERY_INTERVAL_MS;
+                    return null;
+                }
+            }
+            this.spamFolderResolved = true;
+            this.spamFolderName = resolved;
+            if (!resolved) {
+                this.spamFolderNextDiscoveryAt =
+                    Date.now() + SimpleEmailTicketSystem.SPAM_REDISCOVERY_INTERVAL_MS;
+                console.warn("⚠️ No Spam/Junk folder found on IMAP server. Set IMAP_SPAM_FOLDER to configure it explicitly.");
+                return null;
+            }
+            this.spamFolderNextDiscoveryAt = 0;
+            if (this.savedSpamFolder &&
+                this.savedSpamFolder.toLowerCase() !== resolved.toLowerCase()) {
+                console.warn(`⚠️ Spam folder changed (${this.savedSpamFolder} -> ${resolved}). Resetting spam UID cursor.`);
+                this.spamProcessedUids.clear();
+                this.spamFailedUidAttempts.clear();
+                this.spamLastUid = 0;
+                this.spamUidValidity = 0;
+            }
+            console.log(`🛡️ Monitoring Spam/Junk folder: "${resolved}"`);
+            return resolved;
+        });
+    }
+    reopenInboxSilently() {
+        return new Promise((resolve) => {
+            if (!this.imap || this.isStopped || !this.isConnected) {
+                this.activeMailbox = "INBOX";
+                resolve();
+                return;
+            }
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled)
+                    return;
+                settled = true;
+                console.warn("⚠️ Re-opening INBOX after Spam check timed out");
+                resolve();
+            }, 15000);
+            this.imap.openBox("INBOX", true, (err) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(timer);
+                if (err) {
+                    console.warn("⚠️ Failed to re-open INBOX after Spam check:", err);
+                }
+                else {
+                    this.activeMailbox = "INBOX";
+                }
+                resolve();
+            });
+        });
+    }
     openInbox() {
         return new Promise((resolve, reject) => {
             if (!this.imap) {
@@ -476,9 +805,18 @@ class SimpleEmailTicketSystem {
         console.log("👂 Setting up email listeners...");
         this.imap.on("mail", (numNewMsgs) => {
             this.lastMailEventAt = new Date().toISOString();
-            console.log(`📧 Mail event triggered: ${numNewMsgs} new email(s)`);
+            console.log(`📧 Mail event triggered (${this.activeMailbox}): ${numNewMsgs} new email(s)`);
+            if (this.activeMailbox === "SPAM") {
+                if (!this.isFetching) {
+                    this.fetchNewEmails({ includeSpam: true }).catch((err) => console.error("❌ Spam mail event fetch error:", err));
+                }
+                else {
+                    this.pendingSpamFetch = true;
+                }
+                return;
+            }
             if (!this.isFetching) {
-                this.fetchNewEmails().catch((err) => console.error("❌ Mail event fetch error:", err));
+                this.fetchNewEmails({ includeSpam: false }).catch((err) => console.error("❌ Mail event fetch error:", err));
             }
             else {
                 this.pendingFetch = true;
@@ -491,9 +829,12 @@ class SimpleEmailTicketSystem {
         console.log(`🔄 Starting fallback polling every ${intervalMs / 1000} seconds...`);
         this.pollingInterval = setInterval(() => {
             this.lastPollAt = new Date().toISOString();
-            // Skip periodic poll if a push/poll fetch is already running (avoid redundant pending fetches)
+            const shouldCheckSpam = this.isSpamFetchEnabled();
             if (!this.isFetching) {
-                this.fetchNewEmails().catch((err) => console.error("❌ Polling fetch error:", err));
+                this.fetchNewEmails({ includeSpam: shouldCheckSpam }).catch((err) => console.error("❌ Polling fetch error:", err));
+            }
+            else if (shouldCheckSpam) {
+                this.pendingSpamFetch = true;
             }
         }, intervalMs);
     }
@@ -508,167 +849,262 @@ class SimpleEmailTicketSystem {
             this.mailEventTimeout = null;
         }
     }
-    fetchNewEmails(prefetchedBox) {
+    fetchNewEmails(options) {
         return __awaiter(this, void 0, void 0, function* () {
             if (!this.imap || this.isStopped)
                 return;
+            const includeSpam = Boolean(options === null || options === void 0 ? void 0 : options.includeSpam);
             if (this.isFetching) {
                 this.pendingFetch = true;
+                if (includeSpam) {
+                    this.pendingSpamFetch = true;
+                }
                 return;
             }
             this.isFetching = true;
             try {
-                yield new Promise((resolve, reject) => {
-                    let settled = false;
-                    const finishResolve = () => {
-                        if (settled)
-                            return;
-                        settled = true;
-                        clearTimeout(fetchTimeout);
-                        resolve();
-                    };
-                    const finishReject = (err) => {
-                        if (settled)
-                            return;
-                        settled = true;
-                        clearTimeout(fetchTimeout);
-                        reject(err);
-                    };
-                    const fetchTimeout = setTimeout(() => {
-                        finishReject(new Error("IMAP fetch timed out after 120s"));
-                    }, 120000);
-                    const handleBox = (boxUidNext, boxUidValidity) => __awaiter(this, void 0, void 0, function* () {
-                        try {
-                            const skipBacklog = process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
-                            if (this.uidValidity > 0 && boxUidValidity !== this.uidValidity) {
-                                const resetUid = skipBacklog ? Math.max(0, boxUidNext - 1) : 0;
-                                console.warn(`⚠️ IMAP UIDVALIDITY changed (${this.uidValidity} -> ${boxUidValidity}). Setting lastUid to ${resetUid}.`);
-                                this.processedUids.clear();
-                                yield this.saveLastUid(resetUid, boxUidValidity);
-                            }
-                            const currentUidNext = boxUidNext - 1;
-                            if (this.lastUid === 0 && skipBacklog && currentUidNext > 0) {
-                                console.log(`📝 Skipping historical backlog up to UID ${currentUidNext}`);
-                                yield this.saveLastUid(currentUidNext, boxUidValidity || undefined);
-                                finishResolve();
-                                return;
-                            }
-                            if (currentUidNext <= this.lastUid) {
-                                finishResolve();
-                                return;
-                            }
-                            // Cap batch size so a large backlog never spikes memory or blocks polling
-                            const maxBatch = 50;
-                            const targetEndUid = Math.min(currentUidNext, this.lastUid + maxBatch);
-                            if (targetEndUid < currentUidNext) {
-                                this.pendingFetch = true;
-                            }
-                            const uidRange = `${this.lastUid + 1}:${targetEndUid}`;
-                            if (!this.imap) {
-                                finishReject(new Error("IMAP disconnected"));
-                                return;
-                            }
-                            const fetcher = this.imap.fetch(uidRange, {
-                                bodies: "",
-                            });
-                            const messagePromises = [];
-                            fetcher.on("message", (msg, seqno) => {
-                                // Synchronously attach IMAP message stream listeners before p-limit schedules async work
-                                const capturePromise = this.captureEmailMessage(msg, seqno);
-                                messagePromises.push(capturePromise.then((captured) => emailBatchLimit(() => this.processCapturedEmail(captured, seqno))));
-                            });
-                            fetcher.once("error", (fetchErr) => {
-                                console.error("❌ Fetch error:", fetchErr);
-                                finishReject(fetchErr);
-                            });
-                            fetcher.once("end", () => __awaiter(this, void 0, void 0, function* () {
-                                try {
-                                    if (messagePromises.length === 0) {
-                                        // Messages in range may have been deleted/expunged in mailbox; advance cursor so we don't loop forever
-                                        if (targetEndUid > this.lastUid) {
-                                            yield this.saveLastUid(targetEndUid, boxUidValidity || undefined);
-                                        }
-                                        finishResolve();
-                                        return;
-                                    }
-                                    const results = yield Promise.all(messagePromises);
-                                    const missingUidFailures = results.filter((r) => r.uid === null && !r.ok);
-                                    const sorted = results
-                                        .filter((r) => r.uid !== null)
-                                        .sort((a, b) => a.uid - b.uid);
-                                    let newLastUid = this.lastUid;
-                                    let allSucceeded = missingUidFailures.length === 0;
-                                    for (const r of sorted) {
-                                        const uid = r.uid;
-                                        if (r.ok) {
-                                            this.failedUidAttempts.delete(uid);
-                                            if (uid > newLastUid) {
-                                                newLastUid = uid;
-                                            }
-                                            continue;
-                                        }
-                                        const attempts = (this.failedUidAttempts.get(uid) || 0) + 1;
-                                        this.failedUidAttempts.set(uid, attempts);
-                                        if (attempts >= SimpleEmailTicketSystem.MAX_UID_RETRIES) {
-                                            console.error(`⏭️ Skipping email UID ${uid} after ${attempts} failed attempts so newer emails are not blocked`);
-                                            this.failedUidAttempts.delete(uid);
-                                            if (uid > newLastUid) {
-                                                newLastUid = uid;
-                                            }
-                                            continue;
-                                        }
-                                        console.warn(`⚠️ Will retry email UID ${uid} (attempt ${attempts}/${SimpleEmailTicketSystem.MAX_UID_RETRIES})`);
-                                        allSucceeded = false;
-                                        break;
-                                    }
-                                    if (allSucceeded && targetEndUid > newLastUid) {
-                                        newLastUid = targetEndUid;
-                                    }
-                                    if (newLastUid > this.lastUid) {
-                                        yield this.saveLastUid(newLastUid, boxUidValidity || undefined);
-                                    }
-                                }
-                                catch (endErr) {
-                                    console.error("❌ Error finalizing email batch:", endErr);
-                                }
-                                finally {
-                                    finishResolve();
-                                }
-                            }));
-                        }
-                        catch (innerErr) {
-                            finishReject(innerErr);
-                        }
-                    });
-                    if (prefetchedBox) {
-                        void handleBox(prefetchedBox.uidnext, prefetchedBox.uidvalidity);
-                        return;
-                    }
-                    if (!this.imap) {
-                        finishReject(new Error("IMAP not initialized"));
-                        return;
-                    }
-                    this.imap.openBox("INBOX", true, (err, box) => {
-                        if (err) {
-                            console.error("❌ Error opening mailbox:", err);
-                            finishReject(err);
-                            return;
-                        }
-                        void handleBox(box.uidnext, Number(box.uidvalidity) || 0);
-                    });
-                });
+                yield this.fetchMailboxEmails("INBOX", "INBOX", options === null || options === void 0 ? void 0 : options.prefetchedBox);
+                if (includeSpam && this.isSpamFetchEnabled() && !this.isStopped) {
+                    yield this.fetchSpamEmails();
+                }
             }
             catch (error) {
                 console.error("❌ Error in fetchNewEmails:", error);
             }
             finally {
+                if (this.activeMailbox !== "INBOX" &&
+                    this.imap &&
+                    this.isConnected &&
+                    !this.isStopped) {
+                    yield this.reopenInboxSilently();
+                }
                 this.isFetching = false;
             }
-            if (this.pendingFetch && !this.isStopped) {
-                console.log("🔄 Executing pending fetch...");
+            if ((this.pendingFetch || this.pendingSpamFetch) && !this.isStopped) {
+                const runSpam = this.pendingSpamFetch && this.isSpamFetchEnabled();
+                console.log(runSpam
+                    ? "🔄 Executing pending fetch (INBOX + Spam)..."
+                    : "🔄 Executing pending fetch...");
                 this.pendingFetch = false;
-                yield this.fetchNewEmails();
+                this.pendingSpamFetch = false;
+                yield this.fetchNewEmails({ includeSpam: runSpam });
             }
+        });
+    }
+    fetchSpamEmails() {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (!this.imap || this.isStopped || !this.isSpamFetchEnabled())
+                return;
+            this.lastSpamPollAt = new Date().toISOString();
+            if (!this.spamCursorLoaded) {
+                yield this.loadSpamCursor();
+                if (!this.spamCursorLoaded) {
+                    return;
+                }
+            }
+            const now = Date.now();
+            if (!this.spamFolderResolved ||
+                (!this.spamFolderName &&
+                    this.spamFolderNextDiscoveryAt > 0 &&
+                    now >= this.spamFolderNextDiscoveryAt)) {
+                yield this.discoverSpamFolder();
+            }
+            if (!this.spamFolderName) {
+                return;
+            }
+            try {
+                yield this.fetchMailboxEmails(this.spamFolderName, "SPAM");
+                this.lastSpamError = null;
+            }
+            catch (spamErr) {
+                const message = (spamErr === null || spamErr === void 0 ? void 0 : spamErr.message) || String(spamErr);
+                this.lastSpamError = message;
+                console.error(`❌ Error fetching Spam folder "${this.spamFolderName}" (INBOX unaffected):`, message);
+                // Re-discover on the next backoff interval in case the folder was renamed or deleted
+                this.spamFolderResolved = false;
+                this.spamFolderName = null;
+                this.spamFolderNextDiscoveryAt =
+                    Date.now() + SimpleEmailTicketSystem.SPAM_REDISCOVERY_INTERVAL_MS;
+            }
+        });
+    }
+    fetchMailboxEmails(folderName, mailboxKind, prefetchedBox) {
+        const isSpam = mailboxKind === "SPAM";
+        const getLastUid = () => (isSpam ? this.spamLastUid : this.lastUid);
+        const getUidValidity = () => isSpam ? this.spamUidValidity : this.uidValidity;
+        const processedSet = isSpam ? this.spamProcessedUids : this.processedUids;
+        const failedAttempts = isSpam
+            ? this.spamFailedUidAttempts
+            : this.failedUidAttempts;
+        const saveCursor = (uid, validity) => isSpam
+            ? this.saveSpamCursor(uid, validity, folderName)
+            : this.saveLastUid(uid, validity);
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const finishResolve = () => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(fetchTimeout);
+                resolve();
+            };
+            const finishReject = (err) => {
+                if (settled)
+                    return;
+                settled = true;
+                clearTimeout(fetchTimeout);
+                reject(err);
+            };
+            const fetchTimeout = setTimeout(() => {
+                finishReject(new Error(`IMAP fetch (${folderName}) timed out after 120s`));
+            }, 120000);
+            const handleBox = (boxUidNext, boxUidValidity) => __awaiter(this, void 0, void 0, function* () {
+                try {
+                    const skipBacklog = process.env.EMAIL_SKIP_BACKLOG_ON_INIT !== "false";
+                    const currentValidity = getUidValidity();
+                    if (currentValidity > 0 && boxUidValidity !== currentValidity) {
+                        const resetUid = skipBacklog ? Math.max(0, boxUidNext - 1) : 0;
+                        console.warn(`⚠️ IMAP UIDVALIDITY changed for ${folderName} (${currentValidity} -> ${boxUidValidity}). Setting cursor to ${resetUid}.`);
+                        processedSet.clear();
+                        failedAttempts.clear();
+                        yield saveCursor(resetUid, boxUidValidity);
+                    }
+                    const currentUidNext = Math.max(0, boxUidNext - 1);
+                    const lastUid = getLastUid();
+                    if (lastUid === 0 && skipBacklog) {
+                        if (currentUidNext > 0) {
+                            console.log(`📝 Skipping historical backlog in ${folderName} up to UID ${currentUidNext}`);
+                            yield saveCursor(currentUidNext, boxUidValidity || undefined);
+                        }
+                        else if (boxUidValidity > 0 && getUidValidity() === 0) {
+                            yield saveCursor(0, boxUidValidity);
+                        }
+                        finishResolve();
+                        return;
+                    }
+                    if (isSpam &&
+                        boxUidValidity > 0 &&
+                        (getUidValidity() === 0 || this.savedSpamFolder !== folderName)) {
+                        yield saveCursor(lastUid, boxUidValidity);
+                    }
+                    if (currentUidNext <= lastUid) {
+                        finishResolve();
+                        return;
+                    }
+                    // Cap batch size so a large backlog never spikes memory or blocks polling
+                    const maxBatch = 50;
+                    const targetEndUid = Math.min(currentUidNext, lastUid + maxBatch);
+                    if (targetEndUid < currentUidNext) {
+                        if (isSpam) {
+                            this.pendingSpamFetch = true;
+                        }
+                        else {
+                            this.pendingFetch = true;
+                        }
+                    }
+                    const uidRange = `${lastUid + 1}:${targetEndUid}`;
+                    if (!this.imap) {
+                        finishReject(new Error("IMAP disconnected"));
+                        return;
+                    }
+                    if (isSpam) {
+                        console.log(`🛡️ Checking Spam folder "${folderName}" UID range ${uidRange}`);
+                    }
+                    const fetcher = this.imap.fetch(uidRange, {
+                        bodies: "",
+                    });
+                    const messagePromises = [];
+                    fetcher.on("message", (msg, seqno) => {
+                        // Synchronously attach IMAP message stream listeners before p-limit schedules async work
+                        const capturePromise = this.captureEmailMessage(msg, seqno);
+                        messagePromises.push(capturePromise.then((captured) => emailBatchLimit(() => this.processCapturedEmail(captured, seqno, mailboxKind))));
+                    });
+                    fetcher.once("error", (fetchErr) => {
+                        console.error(`❌ Fetch error (${folderName}):`, fetchErr);
+                        finishReject(fetchErr);
+                    });
+                    fetcher.once("end", () => __awaiter(this, void 0, void 0, function* () {
+                        try {
+                            const latestSavedUid = getLastUid();
+                            if (messagePromises.length === 0) {
+                                // Messages in range may have been deleted/expunged in mailbox; advance cursor so we don't loop forever
+                                if (targetEndUid > latestSavedUid) {
+                                    yield saveCursor(targetEndUid, boxUidValidity || undefined);
+                                }
+                                finishResolve();
+                                return;
+                            }
+                            const results = yield Promise.all(messagePromises);
+                            const missingUidFailures = results.filter((r) => r.uid === null && !r.ok);
+                            const sorted = results
+                                .filter((r) => r.uid !== null)
+                                .sort((a, b) => a.uid - b.uid);
+                            let newLastUid = latestSavedUid;
+                            let allSucceeded = missingUidFailures.length === 0;
+                            for (const r of sorted) {
+                                const uid = r.uid;
+                                if (r.ok) {
+                                    failedAttempts.delete(uid);
+                                    if (uid > newLastUid) {
+                                        newLastUid = uid;
+                                    }
+                                    continue;
+                                }
+                                const attempts = (failedAttempts.get(uid) || 0) + 1;
+                                failedAttempts.set(uid, attempts);
+                                if (attempts >= SimpleEmailTicketSystem.MAX_UID_RETRIES) {
+                                    console.error(`⏭️ Skipping ${folderName} email UID ${uid} after ${attempts} failed attempts so newer emails are not blocked`);
+                                    failedAttempts.delete(uid);
+                                    if (uid > newLastUid) {
+                                        newLastUid = uid;
+                                    }
+                                    continue;
+                                }
+                                console.warn(`⚠️ Will retry ${folderName} email UID ${uid} (attempt ${attempts}/${SimpleEmailTicketSystem.MAX_UID_RETRIES})`);
+                                allSucceeded = false;
+                                break;
+                            }
+                            if (allSucceeded && targetEndUid > newLastUid) {
+                                newLastUid = targetEndUid;
+                            }
+                            if (newLastUid > latestSavedUid) {
+                                yield saveCursor(newLastUid, boxUidValidity || undefined);
+                            }
+                        }
+                        catch (endErr) {
+                            console.error(`❌ Error finalizing email batch (${folderName}):`, endErr);
+                        }
+                        finally {
+                            finishResolve();
+                        }
+                    }));
+                }
+                catch (innerErr) {
+                    finishReject(innerErr);
+                }
+            });
+            if (prefetchedBox && !isSpam) {
+                this.activeMailbox = "INBOX";
+                void handleBox(prefetchedBox.uidnext, prefetchedBox.uidvalidity);
+                return;
+            }
+            if (!this.imap) {
+                finishReject(new Error("IMAP not initialized"));
+                return;
+            }
+            this.activeMailbox = mailboxKind;
+            this.imap.openBox(folderName, true, (err, box) => {
+                if (err) {
+                    console.error(`❌ Error opening mailbox "${folderName}":`, err);
+                    if (isSpam) {
+                        this.activeMailbox = "INBOX";
+                    }
+                    finishReject(err);
+                    return;
+                }
+                this.activeMailbox = mailboxKind;
+                void handleBox(box.uidnext, Number(box.uidvalidity) || 0);
+            });
         });
     }
     captureEmailMessage(msg, seqno) {
@@ -731,36 +1167,37 @@ class SimpleEmailTicketSystem {
             });
         });
     }
-    processCapturedEmail(captured, seqno) {
-        return __awaiter(this, void 0, void 0, function* () {
+    processCapturedEmail(captured_1, seqno_1) {
+        return __awaiter(this, arguments, void 0, function* (captured, seqno, mailboxKind = "INBOX") {
             const { uid: messageUid, internalDate: imapInternalDate, rawBuffer, error } = captured;
+            const processedSet = mailboxKind === "SPAM" ? this.spamProcessedUids : this.processedUids;
             if (error || !rawBuffer || rawBuffer.length === 0) {
-                console.error(`❌ Incomplete email payload for #${seqno} (UID: ${messageUid}) — will retry`, error || "empty body");
+                console.error(`❌ Incomplete ${mailboxKind} email payload for #${seqno} (UID: ${messageUid}) — will retry`, error || "empty body");
                 return { uid: messageUid, ok: false };
             }
             try {
                 if (imapInternalDate && this.isBeforeStartCutoff(imapInternalDate)) {
-                    console.log(`⏭️ Skipping back email #${seqno} (UID: ${messageUid}, date: ${imapInternalDate.toISOString()})`);
+                    console.log(`⏭️ Skipping back email in ${mailboxKind} #${seqno} (UID: ${messageUid}, date: ${imapInternalDate.toISOString()})`);
                     return { uid: messageUid, ok: true };
                 }
-                if (messageUid !== null && this.processedUids.has(messageUid)) {
+                if (messageUid !== null && processedSet.has(messageUid)) {
                     return { uid: messageUid, ok: true };
                 }
                 const parsedEmail = (yield (0, mailparser_1.simpleParser)(rawBuffer));
                 if (imapInternalDate) {
                     parsedEmail.internalDate = imapInternalDate;
                 }
-                yield this.handleParsedEmail(parsedEmail);
+                yield this.handleParsedEmail(parsedEmail, mailboxKind);
                 if (messageUid !== null) {
-                    if (this.processedUids.size > 500) {
-                        this.processedUids.clear();
+                    if (processedSet.size > 500) {
+                        processedSet.clear();
                     }
-                    this.processedUids.add(messageUid);
+                    processedSet.add(messageUid);
                 }
                 return { uid: messageUid, ok: true };
             }
             catch (err) {
-                console.error(`❌ Error processing email #${seqno} (UID: ${messageUid}):`, err);
+                console.error(`❌ Error processing ${mailboxKind} email #${seqno} (UID: ${messageUid}):`, err);
                 return { uid: messageUid, ok: false };
             }
         });
@@ -1133,9 +1570,60 @@ class SimpleEmailTicketSystem {
         }
         return null;
     }
-    handleParsedEmail(email) {
+    isCrossFolderDuplicate(messageId, isFromSpam) {
         return __awaiter(this, void 0, void 0, function* () {
             var _a, _b, _c;
+            if (!messageId)
+                return false;
+            const truncatedId = messageId.trim().slice(0, 255);
+            if (!truncatedId)
+                return false;
+            try {
+                const [existingTicket, existingComment] = yield Promise.all([
+                    prisma.tickets.findFirst({
+                        where: { original_email_message_id: truncatedId },
+                        select: { id: true, ticket_number: true, tags: true },
+                    }),
+                    prisma.ticket_comments.findFirst({
+                        where: { email_message_id: truncatedId },
+                        select: {
+                            id: true,
+                            ticket_comments: { select: { ticket_number: true, tags: true } },
+                        },
+                    }),
+                ]);
+                if (isFromSpam) {
+                    if (existingTicket) {
+                        console.log(`⏭️ Skipping Spam email already ingested as ticket #${existingTicket.ticket_number} (Message-ID: ${truncatedId})`);
+                        return true;
+                    }
+                    if (existingComment) {
+                        console.log(`⏭️ Skipping Spam reply already ingested on ticket #${((_a = existingComment.ticket_comments) === null || _a === void 0 ? void 0 : _a.ticket_number) || "?"} (Message-ID: ${truncatedId})`);
+                        return true;
+                    }
+                    return false;
+                }
+                // If an admin marks a previously-ingested Spam email as "Not Spam" in Gmail/webmail,
+                // it moves to INBOX with the same Message-ID — avoid creating a duplicate ticket/comment.
+                if (existingTicket && (0, ticketTags_1.hasSpamTag)(existingTicket.tags)) {
+                    console.log(`⏭️ Skipping INBOX email already ingested from Spam as ticket #${existingTicket.ticket_number} (Message-ID: ${truncatedId})`);
+                    return true;
+                }
+                if (existingComment && (0, ticketTags_1.hasSpamTag)((_b = existingComment.ticket_comments) === null || _b === void 0 ? void 0 : _b.tags)) {
+                    console.log(`⏭️ Skipping INBOX reply already ingested from Spam on ticket #${((_c = existingComment.ticket_comments) === null || _c === void 0 ? void 0 : _c.ticket_number) || "?"} (Message-ID: ${truncatedId})`);
+                    return true;
+                }
+            }
+            catch (err) {
+                console.warn("⚠️ Cross-folder duplicate check failed; continuing safely:", err);
+            }
+            return false;
+        });
+    }
+    handleParsedEmail(email_1) {
+        return __awaiter(this, arguments, void 0, function* (email, mailboxKind = "INBOX") {
+            var _a, _b, _c;
+            const isFromSpam = mailboxKind === "SPAM";
             try {
                 const effectiveEmailDate = email.internalDate || email.date;
                 if (this.isBeforeStartCutoff(effectiveEmailDate)) {
@@ -1162,6 +1650,9 @@ class SimpleEmailTicketSystem {
                     return;
                 }
                 const messageId = ((_b = email.messageId) === null || _b === void 0 ? void 0 : _b.trim()) || undefined;
+                if (yield this.isCrossFolderDuplicate(messageId, isFromSpam)) {
+                    return;
+                }
                 const senderName = resolvedSender.name ||
                     senderEmail.split("@")[0] ||
                     "Unknown Sender";
@@ -1222,12 +1713,12 @@ class SimpleEmailTicketSystem {
                     }
                 }
                 if (existingTicket) {
-                    console.log(`✅ Adding reply to existing ticket #${existingTicket.ticket_number}`);
-                    yield this.createCommentFromEmail(existingTicket, senderEmail, body, bodyText, messageId, attachments);
+                    console.log(`✅ Adding reply${isFromSpam ? " [SPAM]" : ""} to existing ticket #${existingTicket.ticket_number}`);
+                    yield this.createCommentFromEmail(existingTicket, senderEmail, body, bodyText, messageId, attachments, isFromSpam);
                     return;
                 }
-                const ticket = yield this.createTicket(customer, subject, body, bodyText, senderEmail, messageId, threadId || "", email, senderName, attachments);
-                console.log(`🎫 Ticket created: #${ticket.ticket_number} for ${customer
+                const ticket = yield this.createTicket(customer, subject, body, bodyText, senderEmail, messageId, threadId || "", email, senderName, attachments, isFromSpam);
+                console.log(`🎫 Ticket created${isFromSpam ? " [SPAM]" : ""}: #${ticket.ticket_number} for ${customer
                     ? `${customer.first_name} ${customer.last_name}`
                     : senderEmail}`);
             }
@@ -1244,6 +1735,7 @@ class SimpleEmailTicketSystem {
                 if (candidateThreadIds.length > 0) {
                     const byThread = yield prisma.tickets.findFirst({
                         where: {
+                            is_deleted: false,
                             OR: [
                                 { email_thread_id: { in: candidateThreadIds } },
                                 { original_email_message_id: { in: candidateThreadIds } },
@@ -1274,7 +1766,10 @@ class SimpleEmailTicketSystem {
                         upperMatched.replace(/^(TCKT|ZEN|ZD)(\d+)$/, "$1-$2"),
                     ]));
                     const byNumber = yield prisma.tickets.findFirst({
-                        where: { ticket_number: { in: candidateNumbers } },
+                        where: {
+                            is_deleted: false,
+                            ticket_number: { in: candidateNumbers },
+                        },
                         include: {
                             customers: true,
                             cc_of_ticket: {
@@ -1319,8 +1814,8 @@ class SimpleEmailTicketSystem {
             }
         });
     }
-    createCommentFromEmail(ticket, senderEmail, body, bodyText, messageId, attachments) {
-        return __awaiter(this, void 0, void 0, function* () {
+    createCommentFromEmail(ticket_1, senderEmail_1, body_1, bodyText_1, messageId_1, attachments_1) {
+        return __awaiter(this, arguments, void 0, function* (ticket, senderEmail, body, bodyText, messageId, attachments, isFromSpam = false) {
             var _a, _b, _c, _d, _e, _f;
             const normalizedSender = (senderEmail || "").trim().toLowerCase();
             const isCustomerEmail = ((_b = (_a = ticket.customers) === null || _a === void 0 ? void 0 : _a.email) === null || _b === void 0 ? void 0 : _b.trim().toLowerCase()) === normalizedSender ||
@@ -1357,6 +1852,11 @@ class SimpleEmailTicketSystem {
                 updated_at: new Date(),
                 sort_comment: sortComment,
             };
+            if (isFromSpam && !(0, ticketTags_1.hasSpamTag)(ticket.tags)) {
+                const updatedTags = (0, ticketTags_1.appendTicketTag)(ticket.tags, ticketTags_1.SPAM_TAG);
+                updateData.tags = updatedTags;
+                ticket.tags = updatedTags;
+            }
             // Zendesk behavior: reopen or resume SLA when customer replies
             const shouldReopen = isCustomerEmail &&
                 ["Waiting for Customer Response", "Resolved", "Closed"].includes(ticket.status);
@@ -1398,28 +1898,31 @@ class SimpleEmailTicketSystem {
                 authorUserId: isCustomerReply ? null : (agentUser === null || agentUser === void 0 ? void 0 : agentUser.id) || null,
                 isCustomerReply,
                 isInternal: false,
+                isFromSpam,
             })
                 .catch((err) => console.error("❌ Failed to notify recipients of email reply:", err)));
             yield Promise.all(postTasks);
-            (0, realtime_1.emitTicketUpdated)(ticket, "email_comment");
+            (0, realtime_1.emitTicketUpdated)(ticket, isFromSpam ? "email_comment_spam" : "email_comment");
             if (isCustomerReply) {
-                void groupNotification_service_1.default.notifyGroupByPurpose("customer_reply_received", {
-                    ticket,
-                    customerName: isCustomerEmail ? custDisplayName : senderDisplayName,
-                    customerEmail: normalizedSender,
-                    performedByName: isCustomerEmail ? custDisplayName : senderDisplayName,
-                    performedByEmail: normalizedSender,
-                    actionSummary: `Customer reply received on Ticket #${ticket.ticket_number} from ${isCustomerEmail ? custDisplayName : senderDisplayName}.`,
-                    detailsHtml: cleanedBody,
-                });
+                void groupNotification_service_1.default.notifyGroupByPurpose("customer_reply_received", Object.assign(Object.assign({ ticket, customerName: isCustomerEmail ? custDisplayName : senderDisplayName, customerEmail: normalizedSender, performedByName: isCustomerEmail ? custDisplayName : senderDisplayName, performedByEmail: normalizedSender }, (isFromSpam
+                    ? {
+                        extraFields: [
+                            { label: "Folder", value: "Spam" },
+                            { label: "Tag", value: ticketTags_1.SPAM_TAG },
+                        ],
+                    }
+                    : {})), { actionSummary: `Customer reply received${isFromSpam ? " (from Spam folder)" : ""} on Ticket #${ticket.ticket_number} from ${isCustomerEmail ? custDisplayName : senderDisplayName}.`, detailsHtml: cleanedBody }));
             }
             else {
                 void groupNotification_service_1.default.notifyGroupByPurpose("ticket_comment_added", {
                     ticket,
                     performedByName: senderDisplayName,
                     performedByEmail: normalizedSender,
-                    extraFields: [{ label: "Comment Type", value: "Email Reply" }],
-                    actionSummary: `Email reply added to Ticket #${ticket.ticket_number} by ${senderDisplayName}.`,
+                    extraFields: [
+                        { label: "Comment Type", value: "Email Reply" },
+                        ...(isFromSpam ? [{ label: "Folder", value: "Spam" }] : []),
+                    ],
+                    actionSummary: `Email reply added${isFromSpam ? " (from Spam folder)" : ""} to Ticket #${ticket.ticket_number} by ${senderDisplayName}.`,
                     detailsHtml: cleanedBody,
                 });
             }
@@ -1544,8 +2047,8 @@ class SimpleEmailTicketSystem {
             return slaConfig.id;
         });
     }
-    createTicket(customer, subject, body, bodyText, senderEmail, emailMessageId, threadId, fullEmail, senderNames, attachments) {
-        return __awaiter(this, void 0, void 0, function* () {
+    createTicket(customer_1, subject_1, body_1, bodyText_1, senderEmail_1, emailMessageId_1, threadId_1, fullEmail_1, senderNames_1, attachments_1) {
+        return __awaiter(this, arguments, void 0, function* (customer, subject, body, bodyText, senderEmail, emailMessageId, threadId, fullEmail, senderNames, attachments, isFromSpam = false) {
             var _a, _b;
             // Use a collision-free temporary ticket_number because batch processing runs up to 5 emails in parallel
             const ticketNumber = `TMP-${Date.now()}-${crypto_1.default.randomBytes(4).toString("hex")}`;
@@ -1570,6 +2073,7 @@ class SimpleEmailTicketSystem {
                     category_id: (customer === null || customer === void 0 ? void 0 : customer.support_type) || undefined,
                     status: "New",
                     source: "Email",
+                    tags: isFromSpam ? ticketTags_1.SPAM_TAG : undefined,
                     original_email_message_id: emailMessageId ? emailMessageId.slice(0, 255) : undefined,
                     email_thread_id: (threadId || emailMessageId)
                         ? String(threadId || emailMessageId).slice(0, 255)
@@ -1598,9 +2102,14 @@ class SimpleEmailTicketSystem {
             const requesterEmail = ((customer === null || customer === void 0 ? void 0 : customer.email) || senderEmail).trim().toLowerCase();
             const isSupportMailboxRequester = this.isSupportMailboxAddress(requesterEmail) ||
                 this.isSupportMailboxAddress(senderEmail);
-            if (this.autoReplyEnabled &&
+            const allowAutoReply = this.autoReplyEnabled &&
                 process.env.DISABLE_CUSTOMER_EMAILS !== "true" &&
-                !isSupportMailboxRequester) {
+                !isSupportMailboxRequester &&
+                (!isFromSpam || this.isSpamAutoReplyEnabled());
+            if (isFromSpam && !this.isSpamAutoReplyEnabled()) {
+                console.log(`🚫 Skipping auto-reply for Spam-folder ticket #${finalTicketNumber} (set EMAIL_AUTO_REPLY_SPAM=true to enable)`);
+            }
+            if (allowAutoReply) {
                 // Dispatch auto-reply concurrently with post-create DB tasks so neither stalls the other
                 void (0, sendCreatedResponse_1.sendTicketCreatedEmail)({
                     ticketId: createdTicket.id,
@@ -1633,17 +2142,18 @@ class SimpleEmailTicketSystem {
                 customerEmail: senderEmail,
                 source: "Email",
                 actorUserId: null,
+                isFromSpam,
             });
-            void groupNotification_service_1.default.notifyGroupByPurpose("ticket_created", {
-                ticket: updatedTicket,
-                customerName: senderNames || "",
-                customerEmail: senderEmail,
-                source: "Email",
-                performedByName: senderNames || senderEmail,
-                performedByEmail: senderEmail,
-                actionSummary: `New ticket #${updatedTicket.ticket_number} created from inbound email by ${senderNames || senderEmail}.`,
-                detailsHtml: updatedTicket.description || bodyText,
-            });
+            void groupNotification_service_1.default.notifyGroupByPurpose("ticket_created", Object.assign(Object.assign({ ticket: updatedTicket, customerName: senderNames || "", customerEmail: senderEmail, source: "Email", performedByName: senderNames || senderEmail, performedByEmail: senderEmail }, (isFromSpam
+                ? {
+                    extraFields: [
+                        { label: "Folder", value: "Spam" },
+                        { label: "Tag", value: ticketTags_1.SPAM_TAG },
+                    ],
+                }
+                : {})), { actionSummary: isFromSpam
+                    ? `New ticket #${updatedTicket.ticket_number} created from an email in the Spam folder by ${senderNames || senderEmail}.`
+                    : `New ticket #${updatedTicket.ticket_number} created from inbound email by ${senderNames || senderEmail}.`, detailsHtml: updatedTicket.description || bodyText }));
             return updatedTicket;
         });
     }
@@ -1832,6 +2342,9 @@ class SimpleEmailTicketSystem {
         this.isStopped = true;
         this.isConnected = false;
         this.isConnecting = false;
+        this.pendingFetch = false;
+        this.pendingSpamFetch = false;
+        this.activeMailbox = "INBOX";
         this.stopPolling();
         if (this.reconnectTimeout) {
             clearTimeout(this.reconnectTimeout);
@@ -1847,6 +2360,21 @@ class SimpleEmailTicketSystem {
 }
 exports.SimpleEmailTicketSystem = SimpleEmailTicketSystem;
 SimpleEmailTicketSystem.SLA_CACHE_TTL_MS = 5 * 60 * 1000;
+SimpleEmailTicketSystem.SPAM_REDISCOVERY_INTERVAL_MS = 5 * 60 * 1000;
+SimpleEmailTicketSystem.SPAM_FOLDER_FALLBACKS = [
+    "[gmail]/spam",
+    "[google mail]/spam",
+    "spam",
+    "junk",
+    "junk email",
+    "junk e-mail",
+    "bulk mail",
+    "bulk",
+    "inbox.spam",
+    "inbox.junk",
+    "inbox/spam",
+    "inbox/junk",
+];
 SimpleEmailTicketSystem.MAX_UID_RETRIES = 3;
 SimpleEmailTicketSystem.SYSTEM_MESSAGE_ID_REGEX = /^<(?:ticket-\d+-(?:created|comment|internal|zendesk|feedback)|dcc-(?:system|reset))-[^>]+>$/i;
 let emailSystemInstance = null;

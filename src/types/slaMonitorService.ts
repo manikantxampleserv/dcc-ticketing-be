@@ -29,6 +29,7 @@ class SLAMonitor {
     try {
       const tickets = await prisma.tickets.findMany({
         where: {
+          is_deleted: false,
           status: { notIn: ["Closed", "Resolved"] },
           sla_deadline: { not: null },
         },

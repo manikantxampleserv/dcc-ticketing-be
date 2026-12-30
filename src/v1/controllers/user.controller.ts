@@ -289,7 +289,7 @@ export async function getUserReport(req: Request, res: Response): Promise<void> 
 
     const [tickets, commentsCount] = await Promise.all([
       prisma.tickets.findMany({
-        where: { assigned_agent_id: id },
+        where: { assigned_agent_id: id, is_deleted: false },
         orderBy: { created_at: "desc" },
         select: {
           id: true,

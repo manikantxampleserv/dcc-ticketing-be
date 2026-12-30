@@ -38,6 +38,9 @@ router.get("/ticket-for-customer", auth_1.authenticateToken, ticketController_co
 router.get("/ticket-list", auth_1.authenticateToken, ticketController_controller_1.ticketController.getListTicket);
 router.get("/ticket-unsolved-by-user", auth_1.authenticateToken, ticketController_controller_1.ticketController.getUnsolvedTicketsByUser);
 router.delete("/ticket", auth_1.authenticateToken, auth_1.requireAdmin, validate_1.validate, ticketController_controller_1.ticketController.deleteTicket);
+router.get("/deleted-tickets", auth_1.authenticateToken, auth_1.requireAdmin, ticketController_controller_1.ticketController.getDeletedTickets);
+router.post("/deleted-tickets/restore", auth_1.authenticateToken, auth_1.requireAdmin, ticketController_controller_1.ticketController.restoreTicket);
+router.delete("/deleted-tickets/permanent", auth_1.authenticateToken, auth_1.requireAdmin, ticketController_controller_1.ticketController.permanentlyDeleteTicket);
 router.post("/remove-duplicate", auth_1.authenticateToken, auth_1.requireAdmin, (req, res) => __awaiter(void 0, void 0, void 0, function* () {
     try {
         yield cleanDuplicateTickets();
@@ -194,6 +197,7 @@ const cleanDuplicateTickets = () => __awaiter(void 0, void 0, void 0, function* 
         by: ["zendesk_ticket_id"],
         where: {
             zendesk_ticket_id: { not: null },
+            is_deleted: false,
         },
         _count: { zendesk_ticket_id: true },
         having: {
@@ -208,6 +212,7 @@ const cleanDuplicateTickets = () => __awaiter(void 0, void 0, void 0, function* 
         const tickets = yield prisma_config_1.default.tickets.findMany({
             where: {
                 zendesk_ticket_id: group.zendesk_ticket_id,
+                is_deleted: false,
             },
             select: {
                 id: true,

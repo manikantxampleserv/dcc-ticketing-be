@@ -1,4 +1,5 @@
 import { Server as SocketIOServer } from "socket.io";
+import { hasSpamTag } from "./ticketTags";
 
 let ioInstance: SocketIOServer | null = null;
 
@@ -25,6 +26,8 @@ export function emitTicketCreated(ticket: any): void {
     customer_email: ticket.customer_email || ticket.customers?.email || "",
     source: ticket.source || "Email",
     status: ticket.status || "Open",
+    tags: ticket.tags || null,
+    is_spam: hasSpamTag(ticket.tags),
     created_at: ticket.created_at || new Date().toISOString(),
   });
 }

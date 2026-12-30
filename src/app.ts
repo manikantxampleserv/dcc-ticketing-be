@@ -7,6 +7,7 @@ import rateLimit from "express-rate-limit";
 import routes from "./routes";
 import { responseHandler } from "./middlewares/responseHandler";
 import { BusinessHoursAwareSLAMonitoringService } from "./utils/SLAMonitoringService";
+import { ensureTicketSoftDeleteColumns } from "./utils/ticketSoftDelete";
 
 export const createApp = (): Application => {
   // Create Express application
@@ -74,8 +75,10 @@ export const createApp = (): Application => {
   // Custom response handler middleware
   app.use(responseHandler);
 
-  // Start Business Hours SLA Monitoring
-  BusinessHoursAwareSLAMonitoringService.startMonitoring();
+  // Ensure soft-delete columns exist before SLA monitoring / API queries run
+  void ensureTicketSoftDeleteColumns().finally(() => {
+    BusinessHoursAwareSLAMonitoringService.startMonitoring();
+  });
 
   // Mount API routes
   app.use("/api", routes);

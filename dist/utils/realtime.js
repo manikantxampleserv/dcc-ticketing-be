@@ -4,6 +4,7 @@ exports.setSocketIO = setSocketIO;
 exports.getSocketIO = getSocketIO;
 exports.emitTicketCreated = emitTicketCreated;
 exports.emitTicketUpdated = emitTicketUpdated;
+const ticketTags_1 = require("./ticketTags");
 let ioInstance = null;
 function setSocketIO(io) {
     ioInstance = io;
@@ -25,6 +26,8 @@ function emitTicketCreated(ticket) {
         customer_email: ticket.customer_email || ((_c = ticket.customers) === null || _c === void 0 ? void 0 : _c.email) || "",
         source: ticket.source || "Email",
         status: ticket.status || "Open",
+        tags: ticket.tags || null,
+        is_spam: (0, ticketTags_1.hasSpamTag)(ticket.tags),
         created_at: ticket.created_at || new Date().toISOString(),
     });
 }

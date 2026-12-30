@@ -42,6 +42,7 @@ model users {
   ticket_reopens                           ticket_reopens[]
   agents_user                              tickets[]                    @relation("TicketAgent")
   tickets                                  tickets[]                    @relation("TicketAssignee")
+  deleted_tickets                          tickets[]                    @relation("TicketDeletedBy")
   user_permissions_granted_by_to_users     user_permissions[]           @relation("UserPermissions_GrantedByToUsers")
   user_permissions_user_id_to_users        user_permissions[]           @relation("UserPermissions_UserIDToUsers")
   user_sessions                            user_sessions[]
@@ -279,6 +280,9 @@ model tickets {
   sort_comment                              String?
   sla_taken_time_sec                        Int?
   sla_paused_at                             DateTime?
+  is_deleted                                Boolean                    @default(false)
+  deleted_at                                DateTime?
+  deleted_by                                Int?
   cc_of_ticket                              cc_of_ticket[]
   ticket_sla_history                        sla_history[]
   support_ticket_responses                  support_ticket_responses[]
@@ -292,6 +296,7 @@ model tickets {
   agents                                    agents?                    @relation(fields: [agentsId], references: [id])
   agents_user                               users?                     @relation("TicketAgent", fields: [assigned_agent_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
   users                                     users?                     @relation("TicketAssignee", fields: [assigned_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  deleted_by_user                           users?                     @relation("TicketDeletedBy", fields: [deleted_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
   categories                                categories?                @relation(fields: [category_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
   customers                                 customers?                 @relation(fields: [customer_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
   tickets                                   tickets?                   @relation("TicketsToTickets", fields: [merged_into_ticket_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
@@ -311,6 +316,7 @@ model tickets {
   @@index([ticket_number])
   @@index([email_thread_id])
   @@index([original_email_message_id])
+  @@index([is_deleted, deleted_at(sort: Desc)])
 }
 
 model ticket_comments {
@@ -515,6 +521,9 @@ model email_configurations {
   log_inst           Int?
   last_uid           Int?      @default(0)
   uid_validity       BigInt?   @default(0)
+  spam_folder        String?   @db.NVarChar(255)
+  spam_last_uid      Int?      @default(0)
+  spam_uid_validity  BigInt?   @default(0)
 }
 
 model email_queue {

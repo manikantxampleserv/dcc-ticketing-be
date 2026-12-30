@@ -105,8 +105,12 @@ export const ticketAttachmentController = {
 
       const ticketRecord = await prisma.tickets.findUnique({
         where: { id: Number(ticket_id) },
-        select: { ticket_number: true },
+        select: { ticket_number: true, is_deleted: true },
       });
+      if (!ticketRecord || ticketRecord.is_deleted) {
+        res.error("Ticket not found or is currently in Deleted Tickets", 404);
+        return;
+      }
       const ticketStorageRef =
         ticketRecord?.ticket_number || `id-${Number(ticket_id)}`;
       const fileName = buildBackblazeFilePath(
@@ -250,8 +254,12 @@ export const ticketAttachmentController = {
           attachmentData.response_id ?? existingAttachment.response_id;
         const ticketRecord = await prisma.tickets.findUnique({
           where: { id: targetTicketId },
-          select: { ticket_number: true },
+          select: { ticket_number: true, is_deleted: true },
         });
+        if (!ticketRecord || ticketRecord.is_deleted) {
+          res.error("Ticket not found or is currently in Deleted Tickets", 404);
+          return;
+        }
         const ticketStorageRef =
           ticketRecord?.ticket_number || `id-${targetTicketId}`;
         const fileName = buildBackblazeFilePath(

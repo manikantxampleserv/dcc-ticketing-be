@@ -279,7 +279,7 @@ function getUserReport(req, res) {
             }
             const [tickets, commentsCount] = yield Promise.all([
                 prisma_config_1.default.tickets.findMany({
-                    where: { assigned_agent_id: id },
+                    where: { assigned_agent_id: id, is_deleted: false },
                     orderBy: { created_at: "desc" },
                     select: {
                         id: true,

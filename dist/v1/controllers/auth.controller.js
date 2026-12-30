@@ -339,6 +339,7 @@ function getProfile(req, res) {
                 return;
             }
             const userTicketsWhere = {
+                is_deleted: false,
                 OR: [{ assigned_agent_id: userId }, { assigned_by: userId }],
             };
             const userTicketsForStats = yield prisma_config_1.default.tickets.findMany({

@@ -341,7 +341,9 @@ function gatherTicketingContext(question, userId, previousUserQuestion) {
         });
         const roleName = ((_a = user === null || user === void 0 ? void 0 : user.user_role) === null || _a === void 0 ? void 0 : _a.name) || "";
         const isPrivileged = (0, rolePermissions_1.isPrivilegedRoleName)(roleName);
-        const scopeWhere = isPrivileged ? {} : { assigned_agent_id: userId };
+        const scopeWhere = isPrivileged
+            ? { is_deleted: false }
+            : { assigned_agent_id: userId, is_deleted: false };
         const now = new Date();
         const parsed = (0, aivaQueryParser_1.parseAivaQuestion)(question, now, previousUserQuestion);
         const qLower = question.toLowerCase();

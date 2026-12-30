@@ -14,6 +14,7 @@ import { ensureNotificationGroupTables } from "./groupNotification.service";
 import emailService from "../../types/sendEmailComment";
 import { normalizeUniqueEmails } from "../../utils/emailWhitelist";
 import { stripHtmlForPreview } from "../../utils/notificationText";
+import { hasSpamTag } from "../../utils/ticketTags";
 
 export interface NewTicketNotificationParams {
   ticket: {
@@ -22,6 +23,7 @@ export interface NewTicketNotificationParams {
     subject?: string | null;
     status?: string | null;
     source?: string | null;
+    tags?: string | null;
     assigned_agent_id?: number | string | null;
     customer_name?: string | null;
     customer_email?: string | null;
@@ -35,6 +37,7 @@ export interface NewTicketNotificationParams {
   customerEmail?: string | null;
   source?: string | null;
   actorUserId?: number | null;
+  isFromSpam?: boolean;
 }
 
 export interface NewCommentNotificationParams {
@@ -52,6 +55,7 @@ export interface NewCommentNotificationParams {
   authorUserId?: number | null;
   isCustomerReply: boolean;
   isInternal?: boolean;
+  isFromSpam?: boolean;
   mentionedUserIds?: number[];
 }
 
@@ -221,9 +225,11 @@ class NotificationService {
    */
   async notifyNewTicket(params: NewTicketNotificationParams): Promise<void> {
     try {
-      const { ticket, customerName, customerEmail, source, actorUserId } = params;
+      const { ticket, customerName, customerEmail, source, actorUserId, isFromSpam } = params;
       const ticketId = Number(ticket?.id || 0);
       if (!ticketId) return;
+
+      const spamOrigin = Boolean(isFromSpam) || hasSpamTag(ticket?.tags);
 
       const assignedAgentId = Number(ticket?.assigned_agent_id || 0);
       const { recipients } = await this.resolveEscalatedRecipients({
@@ -246,12 +252,17 @@ class NotificationService {
       const safeSubject = (ticket?.subject || "").trim() || "New Support Request";
       const safeSource = (source || ticket?.source || "").trim();
 
-      const title = `New Ticket #${ticketNumber}`;
-      const message = customerDisplay
+      const title = spamOrigin
+        ? `New Ticket #${ticketNumber} [Spam]`
+        : `New Ticket #${ticketNumber}`;
+      const baseMessage = customerDisplay
         ? `${customerDisplay}: ${safeSubject}`
         : safeSource
           ? `${safeSubject} (${safeSource})`
           : safeSubject;
+      const message = spamOrigin
+        ? `${baseMessage} (fetched from Spam folder)`
+        : baseMessage;
 
       await Promise.all(
         recipients.map(async (recipient) => {
@@ -287,6 +298,7 @@ class NotificationService {
         authorUserId,
         isCustomerReply,
         isInternal = false,
+        isFromSpam = false,
         mentionedUserIds = [],
       } = params;
 
@@ -310,15 +322,19 @@ class NotificationService {
       const ticketNumber = ticket?.ticket_number || ticketId;
       const safeAuthor =
         (authorName || "").trim() || (isCustomerReply ? "Customer" : "Agent");
+      const spamSuffix = isFromSpam ? " [Spam]" : "";
       const title = isCustomerReply
-        ? `${safeAuthor} replied on #${ticketNumber}`
+        ? `${safeAuthor} replied on #${ticketNumber}${spamSuffix}`
         : isInternal
-          ? `${safeAuthor} added an internal note on #${ticketNumber}`
-          : `${safeAuthor} commented on #${ticketNumber}`;
+          ? `${safeAuthor} added an internal note on #${ticketNumber}${spamSuffix}`
+          : `${safeAuthor} commented on #${ticketNumber}${spamSuffix}`;
 
       const preview = stripHtmlForPreview(commentText);
-      const message =
+      const baseMessage =
         preview || ticket?.subject || "Open the ticket to view the new comment.";
+      const message = isFromSpam
+        ? `[From Spam folder] ${baseMessage}`
+        : baseMessage;
 
       await Promise.all(
         recipients.map(async (recipient) => {
@@ -365,6 +381,7 @@ class NotificationService {
           ["Ticket", `#${ticketNumber}`],
           ["Subject", ticket?.subject || "Support Ticket"],
           ["From", safeAuthor],
+          ...(isFromSpam ? [["Folder", "Spam"] as [string, string]] : []),
           ["Assignment", assignmentLabel],
           ...(ticket?.status ? [["Status", String(ticket.status)] as [string, string]] : []),
           ["Time", formatEmailDate(new Date()) || new Date().toISOString()],

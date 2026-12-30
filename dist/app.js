@@ -13,6 +13,7 @@ const express_rate_limit_1 = __importDefault(require("express-rate-limit"));
 const routes_1 = __importDefault(require("./routes"));
 const responseHandler_1 = require("./middlewares/responseHandler");
 const SLAMonitoringService_1 = require("./utils/SLAMonitoringService");
+const ticketSoftDelete_1 = require("./utils/ticketSoftDelete");
 const createApp = () => {
     // Create Express application
     const app = (0, express_1.default)();
@@ -63,8 +64,10 @@ const createApp = () => {
     }));
     // Custom response handler middleware
     app.use(responseHandler_1.responseHandler);
-    // Start Business Hours SLA Monitoring
-    SLAMonitoringService_1.BusinessHoursAwareSLAMonitoringService.startMonitoring();
+    // Ensure soft-delete columns exist before SLA monitoring / API queries run
+    void (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)().finally(() => {
+        SLAMonitoringService_1.BusinessHoursAwareSLAMonitoringService.startMonitoring();
+    });
     // Mount API routes
     app.use("/api", routes_1.default);
     return app;

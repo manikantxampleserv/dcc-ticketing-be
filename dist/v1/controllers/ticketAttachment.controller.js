@@ -81,8 +81,12 @@ exports.ticketAttachmentController = {
                 }
                 const ticketRecord = yield prisma.tickets.findUnique({
                     where: { id: Number(ticket_id) },
-                    select: { ticket_number: true },
+                    select: { ticket_number: true, is_deleted: true },
                 });
+                if (!ticketRecord || ticketRecord.is_deleted) {
+                    res.error("Ticket not found or is currently in Deleted Tickets", 404);
+                    return;
+                }
                 const ticketStorageRef = (ticketRecord === null || ticketRecord === void 0 ? void 0 : ticketRecord.ticket_number) || `id-${Number(ticket_id)}`;
                 const fileName = (0, blackbaze_1.buildBackblazeFilePath)(response_id ? "ticket-comment-attachment" : "ticket-attachment", ticketStorageRef, req.file.originalname);
                 const fileUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);
@@ -195,8 +199,12 @@ exports.ticketAttachmentController = {
                     const targetResponseId = (_a = attachmentData.response_id) !== null && _a !== void 0 ? _a : existingAttachment.response_id;
                     const ticketRecord = yield prisma.tickets.findUnique({
                         where: { id: targetTicketId },
-                        select: { ticket_number: true },
+                        select: { ticket_number: true, is_deleted: true },
                     });
+                    if (!ticketRecord || ticketRecord.is_deleted) {
+                        res.error("Ticket not found or is currently in Deleted Tickets", 404);
+                        return;
+                    }
                     const ticketStorageRef = (ticketRecord === null || ticketRecord === void 0 ? void 0 : ticketRecord.ticket_number) || `id-${targetTicketId}`;
                     const fileName = (0, blackbaze_1.buildBackblazeFilePath)(targetResponseId ? "ticket-comment-attachment" : "ticket-attachment", ticketStorageRef, req.file.originalname);
                     const fileUrl = yield (0, blackbaze_1.uploadFile)(req.file.buffer, fileName, req.file.mimetype);

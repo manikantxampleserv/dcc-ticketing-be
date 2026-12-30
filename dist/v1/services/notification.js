@@ -21,6 +21,7 @@ const groupNotification_service_1 = require("./groupNotification.service");
 const sendEmailComment_1 = __importDefault(require("../../types/sendEmailComment"));
 const emailWhitelist_1 = require("../../utils/emailWhitelist");
 const notificationText_1 = require("../../utils/notificationText");
+const ticketTags_1 = require("../../utils/ticketTags");
 // Email configuration
 const transporter = nodemailer_1.default.createTransport({
     host: process.env.SMTP_HOST,
@@ -152,10 +153,11 @@ class NotificationService {
         return __awaiter(this, void 0, void 0, function* () {
             var _a, _b, _c;
             try {
-                const { ticket, customerName, customerEmail, source, actorUserId } = params;
+                const { ticket, customerName, customerEmail, source, actorUserId, isFromSpam } = params;
                 const ticketId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.id) || 0);
                 if (!ticketId)
                     return;
+                const spamOrigin = Boolean(isFromSpam) || (0, ticketTags_1.hasSpamTag)(ticket === null || ticket === void 0 ? void 0 : ticket.tags);
                 const assignedAgentId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.assigned_agent_id) || 0);
                 const { recipients } = yield this.resolveEscalatedRecipients({
                     groupPurpose: "ticket_created",
@@ -174,12 +176,17 @@ class NotificationService {
                     "";
                 const safeSubject = ((ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "").trim() || "New Support Request";
                 const safeSource = (source || (ticket === null || ticket === void 0 ? void 0 : ticket.source) || "").trim();
-                const title = `New Ticket #${ticketNumber}`;
-                const message = customerDisplay
+                const title = spamOrigin
+                    ? `New Ticket #${ticketNumber} [Spam]`
+                    : `New Ticket #${ticketNumber}`;
+                const baseMessage = customerDisplay
                     ? `${customerDisplay}: ${safeSubject}`
                     : safeSource
                         ? `${safeSubject} (${safeSource})`
                         : safeSubject;
+                const message = spamOrigin
+                    ? `${baseMessage} (fetched from Spam folder)`
+                    : baseMessage;
                 yield Promise.all(recipients.map((recipient) => __awaiter(this, void 0, void 0, function* () {
                     const created = yield prisma_config_1.default.notifications.create({
                         data: {
@@ -207,7 +214,7 @@ class NotificationService {
     notifyNewComment(params) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                const { ticket, commentText, authorName, authorUserId, isCustomerReply, isInternal = false, mentionedUserIds = [], } = params;
+                const { ticket, commentText, authorName, authorUserId, isCustomerReply, isInternal = false, isFromSpam = false, mentionedUserIds = [], } = params;
                 const ticketId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.id) || 0);
                 if (!ticketId)
                     return;
@@ -224,13 +231,17 @@ class NotificationService {
                     return;
                 const ticketNumber = (ticket === null || ticket === void 0 ? void 0 : ticket.ticket_number) || ticketId;
                 const safeAuthor = (authorName || "").trim() || (isCustomerReply ? "Customer" : "Agent");
+                const spamSuffix = isFromSpam ? " [Spam]" : "";
                 const title = isCustomerReply
-                    ? `${safeAuthor} replied on #${ticketNumber}`
+                    ? `${safeAuthor} replied on #${ticketNumber}${spamSuffix}`
                     : isInternal
-                        ? `${safeAuthor} added an internal note on #${ticketNumber}`
-                        : `${safeAuthor} commented on #${ticketNumber}`;
+                        ? `${safeAuthor} added an internal note on #${ticketNumber}${spamSuffix}`
+                        : `${safeAuthor} commented on #${ticketNumber}${spamSuffix}`;
                 const preview = (0, notificationText_1.stripHtmlForPreview)(commentText);
-                const message = preview || (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Open the ticket to view the new comment.";
+                const baseMessage = preview || (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Open the ticket to view the new comment.";
+                const message = isFromSpam
+                    ? `[From Spam folder] ${baseMessage}`
+                    : baseMessage;
                 yield Promise.all(recipients.map((recipient) => __awaiter(this, void 0, void 0, function* () {
                     const created = yield prisma_config_1.default.notifications.create({
                         data: {
@@ -267,6 +278,7 @@ class NotificationService {
                         ["Ticket", `#${ticketNumber}`],
                         ["Subject", (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"],
                         ["From", safeAuthor],
+                        ...(isFromSpam ? [["Folder", "Spam"]] : []),
                         ["Assignment", assignmentLabel],
                         ...((ticket === null || ticket === void 0 ? void 0 : ticket.status) ? [["Status", String(ticket.status)]] : []),
                         ["Time", (0, emailTemplate_1.formatEmailDate)(new Date()) || new Date().toISOString()],

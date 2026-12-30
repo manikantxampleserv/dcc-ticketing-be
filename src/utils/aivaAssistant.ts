@@ -466,7 +466,9 @@ async function gatherTicketingContext(
 
   const roleName = user?.user_role?.name || "";
   const isPrivileged = isPrivilegedRoleName(roleName);
-  const scopeWhere: any = isPrivileged ? {} : { assigned_agent_id: userId };
+  const scopeWhere: any = isPrivileged
+    ? { is_deleted: false }
+    : { assigned_agent_id: userId, is_deleted: false };
 
   const now = new Date();
   const parsed = parseAivaQuestion(question, now, previousUserQuestion);

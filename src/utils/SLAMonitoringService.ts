@@ -96,6 +96,7 @@ export class BusinessHoursAwareSLAMonitoringService {
   static async monitorBusinessHoursSLAs() {
     const tickets = await prisma.tickets.findMany({
       where: {
+        is_deleted: false,
         status: { notIn: ["Closed", "Resolved"] },
         sla_status: { notIn: ["Breached", "Met"] },
         sla_priority: { business_hours_only: true, is_active: true },
@@ -121,6 +122,7 @@ export class BusinessHoursAwareSLAMonitoringService {
   static async monitorAllActiveTickets() {
     const tickets = await prisma.tickets.findMany({
       where: {
+        is_deleted: false,
         status: { notIn: ["Closed", "Resolved"] },
         sla_status: { notIn: ["Breached", "Met"] },
       },
@@ -145,6 +147,7 @@ export class BusinessHoursAwareSLAMonitoringService {
   static async monitorCriticalTickets() {
     const tickets = await prisma.tickets.findMany({
       where: {
+        is_deleted: false,
         status: { notIn: ["Closed", "Resolved"] },
         sla_status: { notIn: ["Breached", "Met", "Paused"] },
         sla_priority: {
@@ -565,11 +568,12 @@ export class BusinessHoursAwareSLAMonitoringService {
         pendingSLAs,
       ] = await Promise.all([
         prisma.tickets.count({
-          where: { status: { notIn: ["Closed", "Resolved"] } },
+          where: { is_deleted: false, status: { notIn: ["Closed", "Resolved"] } },
         }),
 
         prisma.tickets.count({
           where: {
+            is_deleted: false,
             status: { notIn: ["Closed", "Resolved"] },
             sla_status: "Breached",
           },
@@ -577,6 +581,7 @@ export class BusinessHoursAwareSLAMonitoringService {
 
         prisma.tickets.count({
           where: {
+            is_deleted: false,
             status: { notIn: ["Closed", "Resolved"] },
             sla_status: "Within",
           },
@@ -584,6 +589,7 @@ export class BusinessHoursAwareSLAMonitoringService {
 
         prisma.tickets.count({
           where: {
+            is_deleted: false,
             status: { notIn: ["Closed", "Resolved"] },
             sla_priority: { business_hours_only: true },
           },
@@ -593,6 +599,7 @@ export class BusinessHoursAwareSLAMonitoringService {
           where: {
             status: "Pending",
             ticket_sla_history: {
+              is_deleted: false,
               status: { notIn: ["Closed", "Resolved"] },
             },
           },

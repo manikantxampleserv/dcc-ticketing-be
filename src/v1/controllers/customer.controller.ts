@@ -560,8 +560,11 @@ export const customerController = {
       }
 
       const baseWhere: any = customer.email
-        ? { OR: [{ customer_id: customerId }, { customer_email: customer.email }] }
-        : { customer_id: customerId };
+        ? {
+          is_deleted: false,
+          OR: [{ customer_id: customerId }, { customer_email: customer.email }],
+        }
+        : { customer_id: customerId, is_deleted: false };
 
       const filteredWhere: any =
         status && String(status).toLowerCase() !== "all"
@@ -644,8 +647,11 @@ export const customerController = {
       }
 
       const baseWhere: any = customer.email
-        ? { OR: [{ customer_id: customerId }, { customer_email: customer.email }] }
-        : { customer_id: customerId };
+        ? {
+          is_deleted: false,
+          OR: [{ customer_id: customerId }, { customer_email: customer.email }],
+        }
+        : { customer_id: customerId, is_deleted: false };
 
       const tickets = await prisma.tickets.findMany({
         where: baseWhere,
@@ -841,6 +847,7 @@ export const customerController = {
       if (exportType === "not_customer" || exportType === "all") {
         const nonCustomerTickets = await prisma.tickets.findMany({
           where: {
+            is_deleted: false,
             customer_id: null,
             customer_email: { not: null },
           },
