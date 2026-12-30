@@ -1,5 +1,5 @@
 import { Server as SocketIOServer } from "socket.io";
-import { hasSpamTag } from "./ticketTags";
+import { isSpamFlagged } from "./ticketTags";
 
 let ioInstance: SocketIOServer | null = null;
 
@@ -27,9 +27,8 @@ export function emitTicketCreated(ticket: any): void {
     source: ticket.source || "Email",
     status: ticket.status || "Open",
     tags: ticket.tags || null,
-    is_spam:
-      hasSpamTag(ticket.tags) ||
-      String(ticket.status || "").trim().toLowerCase() === "spam",
+    isSpam: isSpamFlagged(ticket) ? "Y" : "N",
+    is_spam: isSpamFlagged(ticket),
     created_at: ticket.created_at || new Date().toISOString(),
   });
 }

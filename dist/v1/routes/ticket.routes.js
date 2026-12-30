@@ -32,6 +32,7 @@ router.put("/ticket/:id", auth_1.authenticateToken, (0, fileUpload_1.uploadSingl
 router.put("/ticket-action/:id", auth_1.authenticateToken, ticketController_controller_1.ticketController.actionsTicket);
 router.put("/ticket-merge/:id", auth_1.authenticateToken, ticketController_controller_1.ticketController.mergeTicket);
 router.put("/ticket-cc-add/:id", auth_1.authenticateToken, ticketController_controller_1.ticketController.addCCTicket);
+router.put("/ticket/:id/unspam", auth_1.authenticateToken, ticketController_controller_1.ticketController.unspamTicket);
 router.get("/ticket/:id", auth_1.authenticateToken, ticketController_controller_1.ticketController.getTicketById);
 router.get("/ticket", auth_1.authenticateToken, ticketController_controller_1.ticketController.getAllTicket);
 router.get("/ticket-for-customer", auth_1.authenticateToken, ticketController_controller_1.ticketController.getAllTicketForCutomer);

@@ -14,6 +14,7 @@ const routes_1 = __importDefault(require("./routes"));
 const responseHandler_1 = require("./middlewares/responseHandler");
 const SLAMonitoringService_1 = require("./utils/SLAMonitoringService");
 const ticketSoftDelete_1 = require("./utils/ticketSoftDelete");
+const ticketSpam_1 = require("./utils/ticketSpam");
 const createApp = () => {
     // Create Express application
     const app = (0, express_1.default)();
@@ -64,8 +65,11 @@ const createApp = () => {
     }));
     // Custom response handler middleware
     app.use(responseHandler_1.responseHandler);
-    // Ensure soft-delete columns exist before SLA monitoring / API queries run
-    void (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)().finally(() => {
+    // Ensure soft-delete and isSpam columns exist before SLA monitoring / API queries run
+    void Promise.all([
+        (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)(),
+        (0, ticketSpam_1.ensureTicketSpamColumn)(),
+    ]).finally(() => {
         SLAMonitoringService_1.BusinessHoursAwareSLAMonitoringService.startMonitoring();
     });
     // Mount API routes

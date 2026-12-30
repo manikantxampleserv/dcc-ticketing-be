@@ -266,6 +266,7 @@ model tickets {
   customer_feedback                         String?                    @db.NText
   support_level_id                          String?
   tags                                      String?                    @db.NVarChar(500)
+  isSpam                                    String                     @default("N") @db.Char(1)
   created_at                                DateTime?                  @default(now(), map: "DF__Tickets__Created__49C3F6B7")
   updated_at                                DateTime?                  @default(now(), map: "DF__Tickets__Updated__4AB81AF0")
   merged_into_ticket_id                     Int?

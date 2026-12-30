@@ -27,8 +27,8 @@ function emitTicketCreated(ticket) {
         source: ticket.source || "Email",
         status: ticket.status || "Open",
         tags: ticket.tags || null,
-        is_spam: (0, ticketTags_1.hasSpamTag)(ticket.tags) ||
-            String(ticket.status || "").trim().toLowerCase() === "spam",
+        isSpam: (0, ticketTags_1.isSpamFlagged)(ticket) ? "Y" : "N",
+        is_spam: (0, ticketTags_1.isSpamFlagged)(ticket),
         created_at: ticket.created_at || new Date().toISOString(),
     });
 }

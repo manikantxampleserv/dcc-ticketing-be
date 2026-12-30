@@ -23,11 +23,12 @@ import { stripQuotedPlainText as stripQuotedReplyPlainText } from "../utils/noti
 import { loadEnv } from "../utils/env";
 import groupNotificationService from "../v1/services/groupNotification.service";
 import {
-  SPAM_STATUS,
   SPAM_TAG,
   appendTicketTag,
   hasSpamTag,
+  isSpamFlagged,
 } from "../utils/ticketTags";
+import { ensureTicketSpamColumn } from "../utils/ticketSpam";
 
 loadEnv();
 
@@ -308,6 +309,7 @@ class SimpleEmailTicketSystem {
       await Promise.all([
         this.loadLastUid(),
         this.loadSpamCursor(),
+        ensureTicketSpamColumn(),
         this.getDefaultSlaConfigId().catch((err) =>
           console.warn("⚠️ SLA cache pre-warm warning:", err),
         ),
@@ -2022,13 +2024,15 @@ class SimpleEmailTicketSystem {
       const [existingTicket, existingComment] = await Promise.all([
         prisma.tickets.findFirst({
           where: { original_email_message_id: truncatedId },
-          select: { id: true, ticket_number: true, tags: true },
+          select: { id: true, ticket_number: true, tags: true, isSpam: true },
         }),
         prisma.ticket_comments.findFirst({
           where: { email_message_id: truncatedId },
           select: {
             id: true,
-            ticket_comments: { select: { ticket_number: true, tags: true } },
+            ticket_comments: {
+              select: { ticket_number: true, tags: true, isSpam: true },
+            },
           },
         }),
       ]);
@@ -2051,13 +2055,13 @@ class SimpleEmailTicketSystem {
 
       // If an admin marks a previously-ingested Spam email as "Not Spam" in Gmail/webmail,
       // it moves to INBOX with the same Message-ID — avoid creating a duplicate ticket/comment.
-      if (existingTicket && hasSpamTag(existingTicket.tags)) {
+      if (existingTicket && isSpamFlagged(existingTicket)) {
         console.log(
           `⏭️ Skipping INBOX email already ingested from Spam as ticket #${existingTicket.ticket_number} (Message-ID: ${truncatedId})`,
         );
         return true;
       }
-      if (existingComment && hasSpamTag(existingComment.ticket_comments?.tags)) {
+      if (existingComment && isSpamFlagged(existingComment.ticket_comments)) {
         console.log(
           `⏭️ Skipping INBOX reply already ingested from Spam on ticket #${existingComment.ticket_comments?.ticket_number || "?"} (Message-ID: ${truncatedId})`,
         );
@@ -2449,10 +2453,14 @@ class SimpleEmailTicketSystem {
       sort_comment: sortComment,
     };
 
-    if (isFromSpam && !hasSpamTag(ticket.tags)) {
-      const updatedTags = appendTicketTag(ticket.tags, SPAM_TAG);
-      updateData.tags = updatedTags;
-      ticket.tags = updatedTags;
+    if (isFromSpam) {
+      updateData.isSpam = "Y";
+      ticket.isSpam = "Y";
+      if (!hasSpamTag(ticket.tags)) {
+        const updatedTags = appendTicketTag(ticket.tags, SPAM_TAG);
+        updateData.tags = updatedTags;
+        ticket.tags = updatedTags;
+      }
     }
 
     // Zendesk behavior: reopen or resume SLA when customer replies
@@ -2788,9 +2796,10 @@ class SimpleEmailTicketSystem {
         sort_description: sortDescription,
         priority: slaPriorityId,
         category_id: customer?.support_type || undefined,
-        status: isFromSpam ? SPAM_STATUS : "New",
+        status: "New",
         source: "Email",
         tags: isFromSpam ? SPAM_TAG : undefined,
+        isSpam: isFromSpam ? "Y" : "N",
         original_email_message_id: emailMessageId ? emailMessageId.slice(0, 255) : undefined,
         email_thread_id: (threadId || emailMessageId)
           ? String(threadId || emailMessageId).slice(0, 255)

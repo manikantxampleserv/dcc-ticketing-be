@@ -26,6 +26,8 @@ const emailImageExtractor_1 = require("../../types/emailImageExtractor");
 const realtime_1 = require("../../utils/realtime");
 const customerColumns_1 = require("../../utils/customerColumns");
 const ticketSoftDelete_1 = require("../../utils/ticketSoftDelete");
+const ticketSpam_1 = require("../../utils/ticketSpam");
+const ticketTags_1 = require("../../utils/ticketTags");
 const rolePermissions_1 = require("../../utils/rolePermissions");
 const groupNotification_service_1 = __importDefault(require("../services/groupNotification.service"));
 const prisma = new client_1.PrismaClient();
@@ -103,7 +105,7 @@ const enrichTicketsWithReplyStatus = (tickets) => __awaiter(void 0, void 0, void
 });
 const serializeTicket = (ticket, includeDates = false) => {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s;
-    return (Object.assign(Object.assign({ id: Number(ticket.id), ticket_number: ticket.ticket_number, customer_id: ticket.customer_id, customer_name: ticket.customer_name, customer_email: ticket.customer_email, assigned_agent_id: ticket.assigned_agent_id, category_id: ticket.category_id, subject: ticket.subject, description: ticket.description, priority: ticket.priority, status: ticket.status, source: ticket.source, sla_deadline: ticket.sla_deadline, sla_status: ticket.sla_status, first_response_at: ticket.first_response_at, resolved_at: ticket.resolved_at, closed_at: ticket.closed_at, assigned_by: ticket.assigned_by, is_merged: ticket.is_merged, reopen_count: ticket.reopen_count, sla_taken_time_sec: ticket.sla_taken_time_sec, sla_paused_at: ticket.sla_paused_at, time_spent_minutes: ticket.time_spent_minutes, last_reopened_at: ticket.last_reopened_at, customer_satisfaction_rating: ticket.customer_satisfaction_rating, customer_feedback: ticket.customer_feedback, tags: ticket.tags, is_deleted: Boolean(ticket.is_deleted), deleted_at: ticket.deleted_at || null, deleted_by: ticket.deleted_by || null, deleted_by_user: ticket.deleted_by_user
+    return (Object.assign(Object.assign({ id: Number(ticket.id), ticket_number: ticket.ticket_number, customer_id: ticket.customer_id, customer_name: ticket.customer_name, customer_email: ticket.customer_email, assigned_agent_id: ticket.assigned_agent_id, category_id: ticket.category_id, subject: ticket.subject, description: ticket.description, priority: ticket.priority, status: ticket.status, source: ticket.source, sla_deadline: ticket.sla_deadline, sla_status: ticket.sla_status, first_response_at: ticket.first_response_at, resolved_at: ticket.resolved_at, closed_at: ticket.closed_at, assigned_by: ticket.assigned_by, is_merged: ticket.is_merged, reopen_count: ticket.reopen_count, sla_taken_time_sec: ticket.sla_taken_time_sec, sla_paused_at: ticket.sla_paused_at, time_spent_minutes: ticket.time_spent_minutes, last_reopened_at: ticket.last_reopened_at, customer_satisfaction_rating: ticket.customer_satisfaction_rating, customer_feedback: ticket.customer_feedback, tags: ticket.tags, isSpam: (0, ticketTags_1.isSpamFlagged)(ticket) ? "Y" : "N", is_deleted: Boolean(ticket.is_deleted), deleted_at: ticket.deleted_at || null, deleted_by: ticket.deleted_by || null, deleted_by_user: ticket.deleted_by_user
             ? {
                 id: ticket.deleted_by_user.id,
                 first_name: ticket.deleted_by_user.first_name,
@@ -675,6 +677,7 @@ exports.ticketController = {
                     "customer_satisfaction_rating",
                     "customer_feedback",
                     "tags",
+                    "isSpam",
                     "merged_into_ticket_id",
                     "support_level_id",
                 ];
@@ -684,6 +687,10 @@ exports.ticketController = {
                     if (req.body[field] !== undefined) {
                         dataToUpdate[field] = req.body[field];
                     }
+                }
+                if (dataToUpdate.isSpam !== undefined) {
+                    dataToUpdate.isSpam =
+                        String(dataToUpdate.isSpam).trim().toUpperCase() === "Y" ? "Y" : "N";
                 }
                 // Coerce numeric fields when sent via multipart/form-data
                 for (const numField of [
@@ -1736,6 +1743,7 @@ exports.ticketController = {
                 yield Promise.all([
                     (0, customerColumns_1.ensureCustomerExtendedColumns)(),
                     (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)(),
+                    (0, ticketSpam_1.ensureTicketSpamColumn)(),
                 ]);
                 const id = Number(req.params.id);
                 const ticket = yield prisma.tickets.findUnique({
@@ -2077,19 +2085,125 @@ exports.ticketController = {
             }
         });
     },
+    unspamTicket(req, res) {
+        return __awaiter(this, void 0, void 0, function* () {
+            var _a, _b, _c, _d;
+            try {
+                yield Promise.all([
+                    (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)(),
+                    (0, ticketSpam_1.ensureTicketSpamColumn)(),
+                ]);
+                const ticketId = Number(req.params.id);
+                if (!Number.isInteger(ticketId) || ticketId <= 0) {
+                    res.error("Invalid ticket ID", 400);
+                    return;
+                }
+                const ticket = yield prisma.tickets.findUnique({
+                    where: { id: ticketId },
+                    select: {
+                        id: true,
+                        ticket_number: true,
+                        status: true,
+                        tags: true,
+                        isSpam: true,
+                        is_deleted: true,
+                    },
+                });
+                if (!ticket) {
+                    res.error("Ticket not found", 404);
+                    return;
+                }
+                if (ticket.is_deleted) {
+                    res.error("This ticket is in Deleted Tickets. Restore it before removing the Spam flag.", 400);
+                    return;
+                }
+                if (!(0, ticketTags_1.isSpamFlagged)(ticket) && String(ticket.status || "").toLowerCase() !== "spam") {
+                    res.success(`Ticket #${ticket.ticket_number} is already marked as not Spam`, {
+                        id: ticket.id,
+                        ticket_number: ticket.ticket_number,
+                        isSpam: "N",
+                        tags: ticket.tags,
+                        status: ticket.status,
+                    }, 200);
+                    return;
+                }
+                const actorUserId = Number((_a = req.user) === null || _a === void 0 ? void 0 : _a.id) || null;
+                const actorName = `${((_b = req.user) === null || _b === void 0 ? void 0 : _b.first_name) || ""} ${((_c = req.user) === null || _c === void 0 ? void 0 : _c.last_name) || ""}`.trim() ||
+                    ((_d = req.user) === null || _d === void 0 ? void 0 : _d.email) ||
+                    "Agent";
+                const escapedActor = actorName
+                    .replace(/&/g, "&amp;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;");
+                const cleanedTags = (0, ticketTags_1.removeTicketTag)(ticket.tags, ticketTags_1.SPAM_TAG);
+                const nextStatus = String(ticket.status || "").trim().toLowerCase() === "spam"
+                    ? "New"
+                    : ticket.status;
+                const [updated] = yield prisma.$transaction([
+                    prisma.tickets.update({
+                        where: { id: ticketId },
+                        data: {
+                            isSpam: "N",
+                            tags: cleanedTags,
+                            status: nextStatus,
+                            updated_at: new Date(),
+                        },
+                        select: {
+                            id: true,
+                            ticket_number: true,
+                            isSpam: true,
+                            tags: true,
+                            status: true,
+                        },
+                    }),
+                    prisma.ticket_comments.create({
+                        data: {
+                            ticket_id: ticketId,
+                            user_id: actorUserId,
+                            comment_text: `Ticket removed from Spam (Unspammed) by <strong>${escapedActor}</strong>.`,
+                            comment_type: "System",
+                            is_internal: true,
+                        },
+                    }),
+                ]);
+                (0, realtime_1.emitTicketUpdated)(ticketId, "unspammed");
+                res.success(`Ticket #${ticket.ticket_number} unmarked as Spam`, updated, 200);
+            }
+            catch (error) {
+                res.error(error.message, 500);
+            }
+        });
+    },
     getDeletedTickets(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                yield (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)();
-                const { page = "1", limit = "10", search = "", tags = "", sort_by = "", sort_order = "", } = req.query;
+                yield Promise.all([
+                    (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)(),
+                    (0, ticketSpam_1.ensureTicketSpamColumn)(),
+                ]);
+                const { page = "1", limit = "10", search = "", tags = "", isSpam = "", sort_by = "", sort_order = "", } = req.query;
                 const page_num = Math.max(1, parseInt(page, 10) || 1);
                 const limit_num = Math.max(1, parseInt(limit, 10) || 10);
                 const searchTerm = String(search || "").toLowerCase().trim();
+                const spamFilter = String(isSpam || "").trim().toUpperCase();
                 const tagList = String(tags || "")
                     .split(",")
                     .map((t) => t.trim())
                     .filter((t) => t && t.toLowerCase() !== "all");
                 const andClauses = [{ is_deleted: true }];
+                if (spamFilter === "Y") {
+                    andClauses.push({
+                        OR: [{ isSpam: "Y" }, { tags: { contains: "Spam" } }],
+                    });
+                }
+                else if (spamFilter === "N") {
+                    andClauses.push({
+                        AND: [
+                            { isSpam: "N" },
+                            { OR: [{ tags: null }, { NOT: { tags: { contains: "Spam" } } }] },
+                        ],
+                    });
+                }
                 if (searchTerm) {
                     andClauses.push({
                         OR: [
@@ -2153,6 +2267,7 @@ exports.ticketController = {
                         status: true,
                         source: true,
                         tags: true,
+                        isSpam: true,
                         sla_status: true,
                         priority: true,
                         support_level_id: true,
@@ -2365,8 +2480,11 @@ exports.ticketController = {
     getAllTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                yield (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)();
-                const { page = "1", limit = "10", search = "", status = "", reopen_count = "", priority = "", sla_status = "", assigned_agent_id = "", assigned_to = "", customer_id = "", support_level_id = "", tags = "", end_date = "", start_date = "", sort_by = "", sort_order = "", } = req.query;
+                yield Promise.all([
+                    (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)(),
+                    (0, ticketSpam_1.ensureTicketSpamColumn)(),
+                ]);
+                const { page = "1", limit = "10", search = "", status = "", reopen_count = "", priority = "", sla_status = "", assigned_agent_id = "", assigned_to = "", customer_id = "", support_level_id = "", tags = "", isSpam = "", end_date = "", start_date = "", sort_by = "", sort_order = "", } = req.query;
                 const page_num = Math.max(1, parseInt(page, 10) || 1);
                 const limit_num = Math.max(1, parseInt(limit, 10) || 10);
                 const searchTerm = search.toLowerCase().trim();
@@ -2382,6 +2500,7 @@ exports.ticketController = {
                     .split(",")
                     .map((s) => s.trim())
                     .filter((s) => s && s.toLowerCase() !== "all");
+                const spamFilter = String(isSpam || "").trim().toUpperCase();
                 const tagList = String(tags || "")
                     .split(",")
                     .map((t) => t.trim())
@@ -2499,7 +2618,7 @@ exports.ticketController = {
                         else if (item.toLowerCase() === "spam") {
                             statusOrClauses.push({
                                 OR: [
-                                    { status: { equals: "Spam" } },
+                                    { isSpam: "Y" },
                                     { tags: { contains: "Spam" } },
                                 ],
                             });
@@ -2642,6 +2761,19 @@ exports.ticketController = {
                         })),
                     });
                 }
+                if (spamFilter === "Y") {
+                    andClauses.push({
+                        OR: [{ isSpam: "Y" }, { tags: { contains: "Spam" } }],
+                    });
+                }
+                else if (spamFilter === "N") {
+                    andClauses.push({
+                        AND: [
+                            { isSpam: "N" },
+                            { OR: [{ tags: null }, { NOT: { tags: { contains: "Spam" } } }] },
+                        ],
+                    });
+                }
                 // ===== DATE RANGE FILTER =====
                 if (start_date || end_date) {
                     const dateRange = {};
@@ -2702,6 +2834,7 @@ exports.ticketController = {
                         customer_satisfaction_rating: true,
                         customer_feedback: true,
                         tags: true,
+                        isSpam: true,
                         email_thread_id: true,
                         original_email_message_id: true,
                         merged_into_ticket_id: true,
@@ -2854,7 +2987,10 @@ exports.ticketController = {
     getAllTicketForCutomer(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                yield (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)();
+                yield Promise.all([
+                    (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)(),
+                    (0, ticketSpam_1.ensureTicketSpamColumn)(),
+                ]);
                 const { page = "1", limit = "10", search = "", status = "", reopen_count = "", priority = "", assigned_agent_id = "", customer_id = "", support_level_id = "", end_date = "", start_date = "", } = req.query;
                 const page_num = parseInt(page, 10);
                 const limit_num = parseInt(limit, 10);
@@ -3066,6 +3202,7 @@ exports.ticketController = {
                         customer_satisfaction_rating: true,
                         customer_feedback: true,
                         tags: true,
+                        isSpam: true,
                         // email_thread_id: true,
                         // original_email_message_id: true,
                         merged_into_ticket_id: true,
@@ -3209,7 +3346,10 @@ exports.ticketController = {
     getListTicket(req, res) {
         return __awaiter(this, void 0, void 0, function* () {
             try {
-                yield (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)();
+                yield Promise.all([
+                    (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)(),
+                    (0, ticketSpam_1.ensureTicketSpamColumn)(),
+                ]);
                 const { page = "1", limit = "10", search = "", status = "", priority = "", assigned_agent_id = "", } = req.query;
                 const page_num = parseInt(page, 10);
                 const limit_num = parseInt(limit, 10);
@@ -3360,6 +3500,7 @@ exports.ticketController = {
                         customer_satisfaction_rating: true,
                         customer_feedback: true,
                         tags: true,
+                        isSpam: true,
                         email_thread_id: true,
                         original_email_message_id: true,
                         merged_into_ticket_id: true,
@@ -3814,7 +3955,10 @@ exports.ticketController = {
         return __awaiter(this, void 0, void 0, function* () {
             var _a, _b, _c, _d, _e, _f, _g;
             try {
-                yield (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)();
+                yield Promise.all([
+                    (0, ticketSoftDelete_1.ensureTicketSoftDeleteColumns)(),
+                    (0, ticketSpam_1.ensureTicketSpamColumn)(),
+                ]);
                 const whereClause = {
                     is_deleted: false,
                     status: { notIn: ["Closed", "Resolved", "Merged"] },
@@ -3830,6 +3974,7 @@ exports.ticketController = {
                             status: true,
                             sla_status: true,
                             tags: true,
+                            isSpam: true,
                             created_at: true,
                             updated_at: true,
                             customer_name: true,
@@ -3960,6 +4105,7 @@ exports.ticketController = {
                         status: t.status,
                         sla_status: t.sla_status || "Within",
                         tags: t.tags || null,
+                        isSpam: (0, ticketTags_1.isSpamFlagged)(t) ? "Y" : "N",
                         priority: ((_e = t.sla_priority) === null || _e === void 0 ? void 0 : _e.priority) || "Medium",
                         customer_name: customerName,
                         customer_email: ((_f = t.customers) === null || _f === void 0 ? void 0 : _f.email) || t.customer_email || "",

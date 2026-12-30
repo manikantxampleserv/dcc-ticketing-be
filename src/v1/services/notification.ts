@@ -14,7 +14,7 @@ import { ensureNotificationGroupTables } from "./groupNotification.service";
 import emailService from "../../types/sendEmailComment";
 import { normalizeUniqueEmails } from "../../utils/emailWhitelist";
 import { stripHtmlForPreview } from "../../utils/notificationText";
-import { hasSpamTag } from "../../utils/ticketTags";
+import { isSpamFlagged } from "../../utils/ticketTags";
 
 export interface NewTicketNotificationParams {
   ticket: {
@@ -24,6 +24,7 @@ export interface NewTicketNotificationParams {
     status?: string | null;
     source?: string | null;
     tags?: string | null;
+    isSpam?: string | null;
     assigned_agent_id?: number | string | null;
     customer_name?: string | null;
     customer_email?: string | null;
@@ -229,10 +230,7 @@ class NotificationService {
       const ticketId = Number(ticket?.id || 0);
       if (!ticketId) return;
 
-      const spamOrigin =
-        Boolean(isFromSpam) ||
-        hasSpamTag(ticket?.tags) ||
-        String(ticket?.status || "").trim().toLowerCase() === "spam";
+      const spamOrigin = Boolean(isFromSpam) || isSpamFlagged(ticket);
 
       const assignedAgentId = Number(ticket?.assigned_agent_id || 0);
       const { recipients } = await this.resolveEscalatedRecipients({

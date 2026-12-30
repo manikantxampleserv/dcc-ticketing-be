@@ -157,9 +157,7 @@ class NotificationService {
                 const ticketId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.id) || 0);
                 if (!ticketId)
                     return;
-                const spamOrigin = Boolean(isFromSpam) ||
-                    (0, ticketTags_1.hasSpamTag)(ticket === null || ticket === void 0 ? void 0 : ticket.tags) ||
-                    String((ticket === null || ticket === void 0 ? void 0 : ticket.status) || "").trim().toLowerCase() === "spam";
+                const spamOrigin = Boolean(isFromSpam) || (0, ticketTags_1.isSpamFlagged)(ticket);
                 const assignedAgentId = Number((ticket === null || ticket === void 0 ? void 0 : ticket.assigned_agent_id) || 0);
                 const { recipients } = yield this.resolveEscalatedRecipients({
                     groupPurpose: "ticket_created",

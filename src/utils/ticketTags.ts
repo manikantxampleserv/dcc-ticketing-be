@@ -1,5 +1,4 @@
 export const SPAM_TAG = "Spam";
-export const SPAM_STATUS = "Spam";
 export const MAX_TICKET_TAGS_LENGTH = 500;
 
 /**
@@ -94,4 +93,31 @@ export function appendTicketTag(
     length = nextLength;
   }
   return preserved.join(",").slice(0, MAX_TICKET_TAGS_LENGTH);
+}
+
+/**
+ * Removes `tagToRemove` (case-insensitive) from an existing ticket `tags` value.
+ * Returns null when no tags remain.
+ */
+export function removeTicketTag(
+  existingTags: unknown,
+  tagToRemove: string,
+): string | null {
+  const target = (tagToRemove || "").trim().toLowerCase();
+  const filtered = parseTicketTagList(existingTags).filter(
+    (tag) => tag.toLowerCase() !== target,
+  );
+  return filtered.length > 0 ? filtered.join(",") : null;
+}
+
+/**
+ * Returns true if a ticket is flagged as Spam via `isSpam === "Y"` or legacy `"Spam"` tag.
+ */
+export function isSpamFlagged(ticket?: {
+  isSpam?: string | null;
+  tags?: unknown;
+} | null): boolean {
+  if (!ticket) return false;
+  if (String(ticket.isSpam || "").trim().toUpperCase() === "Y") return true;
+  return hasSpamTag(ticket.tags);
 }

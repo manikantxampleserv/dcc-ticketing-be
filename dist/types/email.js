@@ -37,6 +37,7 @@ const notificationText_1 = require("../utils/notificationText");
 const env_1 = require("../utils/env");
 const groupNotification_service_1 = __importDefault(require("../v1/services/groupNotification.service"));
 const ticketTags_1 = require("../utils/ticketTags");
+const ticketSpam_1 = require("../utils/ticketSpam");
 (0, env_1.loadEnv)();
 const prisma = new client_1.PrismaClient();
 const emailBatchLimit = (0, p_limit_1.default)(5);
@@ -197,6 +198,7 @@ class SimpleEmailTicketSystem {
                 yield Promise.all([
                     this.loadLastUid(),
                     this.loadSpamCursor(),
+                    (0, ticketSpam_1.ensureTicketSpamColumn)(),
                     this.getDefaultSlaConfigId().catch((err) => console.warn("⚠️ SLA cache pre-warm warning:", err)),
                     (0, sendCreatedResponse_1.warmMailerCache)(),
                 ]);
@@ -1572,7 +1574,7 @@ class SimpleEmailTicketSystem {
     }
     isCrossFolderDuplicate(messageId, isFromSpam) {
         return __awaiter(this, void 0, void 0, function* () {
-            var _a, _b, _c;
+            var _a, _b;
             if (!messageId)
                 return false;
             const truncatedId = messageId.trim().slice(0, 255);
@@ -1582,13 +1584,15 @@ class SimpleEmailTicketSystem {
                 const [existingTicket, existingComment] = yield Promise.all([
                     prisma.tickets.findFirst({
                         where: { original_email_message_id: truncatedId },
-                        select: { id: true, ticket_number: true, tags: true },
+                        select: { id: true, ticket_number: true, tags: true, isSpam: true },
                     }),
                     prisma.ticket_comments.findFirst({
                         where: { email_message_id: truncatedId },
                         select: {
                             id: true,
-                            ticket_comments: { select: { ticket_number: true, tags: true } },
+                            ticket_comments: {
+                                select: { ticket_number: true, tags: true, isSpam: true },
+                            },
                         },
                     }),
                 ]);
@@ -1605,12 +1609,12 @@ class SimpleEmailTicketSystem {
                 }
                 // If an admin marks a previously-ingested Spam email as "Not Spam" in Gmail/webmail,
                 // it moves to INBOX with the same Message-ID — avoid creating a duplicate ticket/comment.
-                if (existingTicket && (0, ticketTags_1.hasSpamTag)(existingTicket.tags)) {
+                if (existingTicket && (0, ticketTags_1.isSpamFlagged)(existingTicket)) {
                     console.log(`⏭️ Skipping INBOX email already ingested from Spam as ticket #${existingTicket.ticket_number} (Message-ID: ${truncatedId})`);
                     return true;
                 }
-                if (existingComment && (0, ticketTags_1.hasSpamTag)((_b = existingComment.ticket_comments) === null || _b === void 0 ? void 0 : _b.tags)) {
-                    console.log(`⏭️ Skipping INBOX reply already ingested from Spam on ticket #${((_c = existingComment.ticket_comments) === null || _c === void 0 ? void 0 : _c.ticket_number) || "?"} (Message-ID: ${truncatedId})`);
+                if (existingComment && (0, ticketTags_1.isSpamFlagged)(existingComment.ticket_comments)) {
+                    console.log(`⏭️ Skipping INBOX reply already ingested from Spam on ticket #${((_b = existingComment.ticket_comments) === null || _b === void 0 ? void 0 : _b.ticket_number) || "?"} (Message-ID: ${truncatedId})`);
                     return true;
                 }
             }
@@ -1879,10 +1883,14 @@ class SimpleEmailTicketSystem {
                 updated_at: new Date(),
                 sort_comment: sortComment,
             };
-            if (isFromSpam && !(0, ticketTags_1.hasSpamTag)(ticket.tags)) {
-                const updatedTags = (0, ticketTags_1.appendTicketTag)(ticket.tags, ticketTags_1.SPAM_TAG);
-                updateData.tags = updatedTags;
-                ticket.tags = updatedTags;
+            if (isFromSpam) {
+                updateData.isSpam = "Y";
+                ticket.isSpam = "Y";
+                if (!(0, ticketTags_1.hasSpamTag)(ticket.tags)) {
+                    const updatedTags = (0, ticketTags_1.appendTicketTag)(ticket.tags, ticketTags_1.SPAM_TAG);
+                    updateData.tags = updatedTags;
+                    ticket.tags = updatedTags;
+                }
             }
             // Zendesk behavior: reopen or resume SLA when customer replies
             const shouldReopen = isCustomerEmail &&
@@ -2098,9 +2106,10 @@ class SimpleEmailTicketSystem {
                     sort_description: sortDescription,
                     priority: slaPriorityId,
                     category_id: (customer === null || customer === void 0 ? void 0 : customer.support_type) || undefined,
-                    status: isFromSpam ? ticketTags_1.SPAM_STATUS : "New",
+                    status: "New",
                     source: "Email",
                     tags: isFromSpam ? ticketTags_1.SPAM_TAG : undefined,
+                    isSpam: isFromSpam ? "Y" : "N",
                     original_email_message_id: emailMessageId ? emailMessageId.slice(0, 255) : undefined,
                     email_thread_id: (threadId || emailMessageId)
                         ? String(threadId || emailMessageId).slice(0, 255)

@@ -59,6 +59,11 @@ router.put(
   authenticateToken,
   ticketController.addCCTicket,
 );
+router.put(
+  "/ticket/:id/unspam",
+  authenticateToken,
+  ticketController.unspamTicket,
+);
 
 router.get("/ticket/:id", authenticateToken, ticketController.getTicketById);
 
