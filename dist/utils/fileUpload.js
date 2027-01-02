@@ -28,19 +28,24 @@ allowedFileTypes.all = [
     ...allowedFileTypes.documents,
     ...allowedFileTypes.videos,
 ];
+const MAX_UPLOAD_FILE_SIZE = parseInt(process.env.MAX_ATTACHMENT_SIZE || String(25 * 1024 * 1024), 10);
 // Configure multer for memory storage (since we're uploading to cloud)
 const multerConfig = (0, multer_1.default)({
     storage: multer_1.default.memoryStorage(),
     limits: {
-        fileSize: 5 * 1024 * 1024, // 5MB limit
+        fileSize: MAX_UPLOAD_FILE_SIZE,
         files: 10, // Maximum 10 files
     },
     fileFilter: (req, file, cb) => {
-        // Get allowed types from request params or default to 'all'
-        const fileType = req.params.fileType || "all";
-        const allowedExtensions = Object.prototype.hasOwnProperty.call(allowedFileTypes, fileType)
-            ? allowedFileTypes[fileType]
-            : allowedFileTypes.all;
+        // Allow all attachment types unless a specific category param is requested
+        const fileType = req.params.fileType;
+        if (!fileType ||
+            fileType === "all" ||
+            !Object.prototype.hasOwnProperty.call(allowedFileTypes, fileType)) {
+            cb(null, true);
+            return;
+        }
+        const allowedExtensions = allowedFileTypes[fileType];
         const fileExtension = path_1.default.extname(file.originalname).toLowerCase();
         if (allowedExtensions.length === 0 ||
             allowedExtensions.includes(fileExtension)) {
@@ -74,7 +79,7 @@ const handleUploadErrors = (error, req, res, next) => {
         let message = "File upload error";
         switch (error.code) {
             case "LIMIT_FILE_SIZE":
-                message = "File too large. Maximum size is 5MB";
+                message = `File too large. Maximum size is ${Math.round(MAX_UPLOAD_FILE_SIZE / (1024 * 1024))}MB`;
                 break;
             case "LIMIT_FILE_COUNT":
                 message = "Too many files. Maximum is 10 files";

@@ -19,6 +19,7 @@ exports.warmMailerCache = warmMailerCache;
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const client_1 = require("@prisma/client");
 const emailWhitelist_1 = require("../utils/emailWhitelist");
+const supportEmail_1 = require("../utils/supportEmail");
 const userSignature_1 = require("../utils/userSignature");
 const emailTemplate_1 = require("../utils/emailTemplate");
 const prisma = new client_1.PrismaClient();
@@ -58,10 +59,14 @@ function refreshMailerConfig() {
                     : 587;
         const user = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.username) || process.env.SMTP_USERNAME || "";
         const pass = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.password) || process.env.SMTP_PASSWORD || "";
-        const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
-        const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
-        const fromEmail = envFromEmail || (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.from_email) || user;
-        const replyTo = envReplyTo || fromEmail;
+        const fromEmail = (0, supportEmail_1.getOfficialSupportEmail)({
+            dbFromEmail: dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.from_email,
+            dbUsername: user,
+        });
+        const replyTo = (0, supportEmail_1.getOfficialReplyToEmail)({
+            fromEmail,
+            dbUsername: user,
+        });
         const fromName = (dbConfig === null || dbConfig === void 0 ? void 0 : dbConfig.from_name) || "Doubleclick Consulting Limited";
         const transportKey = `${host}:${port}:${user}:${pass}`;
         if (!cachedTransporter || cachedTransportKey !== transportKey) {
@@ -226,7 +231,7 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
             console.log(`⏭️ Skipping auto-reply for #${ticketNumber}: ${requesterEmail} is not in ALLOWED_TICKET_EMAILS`);
             return null;
         }
-        const allowedCc = cc ? (0, emailWhitelist_1.filterAllowedEmails)(cc) : [];
+        const allowedCc = cc ? (0, supportEmail_1.stripInternalMailboxEmails)((0, emailWhitelist_1.filterAllowedEmails)(cc)) : [];
         const [{ transporter, fromEmail, fromName, replyTo, autoReplyMessage }, companySignature, companyFooter,] = yield Promise.all([
             getMailer(),
             (0, userSignature_1.getCompanySignature)({ companyId, requesterEmail }),
@@ -245,11 +250,8 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
         const formattedDescriptionHtml = (0, emailTemplate_1.formatEmailFragmentHtml)(description);
         const descriptionBlock = formattedDescriptionHtml
             ? `
-        <div style="margin:14px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
-          <div style="margin:0 0 6px 0; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b;">
-            Request Summary
-          </div>
-          <div class="dcc-prose" style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
+        <div style="margin:10px 0; padding-top:10px; border-top:1px solid #e5e7eb;">
+          <div class="dcc-prose" style="font-size:13px; color:#333333; line-height:1.45; word-break:break-word;">
             ${formattedDescriptionHtml}
           </div>
         </div>`
@@ -258,30 +260,21 @@ const sendTicketCreatedEmail = (_a) => __awaiter(void 0, [_a], void 0, function*
         const companyFooterHtml = (0, userSignature_1.formatCompanyFooterHtml)(companyFooter);
         const bodySectionsHtml = `
       <tr>
-        <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
-          <p style="margin:0 0 10px 0;">Hi ${(0, emailTemplate_1.escapeEmailHtml)(requesterName || "Customer")},</p>
+        <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:14px; line-height:1.5; color:#222222;">
+          <p style="margin:0 0 6px 0;">Hi ${(0, emailTemplate_1.escapeEmailHtml)(requesterName || "Customer")},</p>
           ${customReplyBlock}
-          <p style="margin:0 0 10px 0;">Your request has been logged as <strong>Ticket #${(0, emailTemplate_1.escapeEmailHtml)(ticketNumber)}</strong>. Our team will review it and respond shortly.</p>
+          <p style="margin:0 0 6px 0;">Your request has been logged as <strong>Ticket #${(0, emailTemplate_1.escapeEmailHtml)(ticketNumber)}</strong>. Our team will review it and respond shortly.</p>
           ${descriptionBlock}
-          <p style="margin:0; color:#475569;">Simply <strong style="color:#1e293b;">reply directly to this email</strong> to add comments or attachments to this ticket.</p>
+          <p style="margin:0; color:#444444;">Reply directly to this email to add comments or attachments.</p>
           ${companySignatureHtml}
         </td>
       </tr>`;
-        const htmlContent = (0, emailTemplate_1.renderEmailDocument)({
+        const htmlContent = (0, supportEmail_1.sanitizeCustomerFacingEmailContent)((0, emailTemplate_1.renderEmailDocument)({
             title: `Ticket #${ticketNumber} - ${subject}`,
             emailType: "ticket-created-reply",
-            accentColor: "#2563eb",
-            ticketNumber,
-            subject,
-            headerBadge: {
-                label: "RECEIVED",
-                bg: "#dbeafe",
-                color: "#1d4ed8",
-                border: "#bfdbfe",
-            },
             bodySectionsHtml,
-            cardFooterHtml: `Please keep the ticket reference <strong style="color:#334155;">[#${(0, emailTemplate_1.escapeEmailHtml)(ticketNumber)}]</strong> in the subject line when replying.${companyFooterHtml}`,
-        });
+            cardFooterHtml: `Please keep [#${(0, emailTemplate_1.escapeEmailHtml)(ticketNumber)}] in the subject line when replying.${companyFooterHtml}`,
+        }));
         const cleanSub = subject.replace(/^(Re:|RE:)\s*/i, "").trim();
         const threadedSubject = cleanSub.includes(`[#${ticketNumber}]`)
             ? `Re: ${cleanSub}`

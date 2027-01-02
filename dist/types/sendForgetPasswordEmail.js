@@ -16,6 +16,7 @@ exports.sendSystemEmail = sendSystemEmail;
 const crypto_1 = __importDefault(require("crypto"));
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const client_1 = require("@prisma/client");
+const supportEmail_1 = require("../utils/supportEmail");
 const prisma = new client_1.PrismaClient();
 function sendSystemEmail(_a) {
     return __awaiter(this, arguments, void 0, function* ({ to, subject, html, }) {
@@ -44,13 +45,16 @@ function sendSystemEmail(_a) {
                 pass: process.env.SMTP_PASSWORD,
             },
         });
-        const fromEmail = (process.env.SMTP_FROM_EMAIL ||
-            process.env.SMTP_USERNAME ||
-            "").trim();
-        const replyToEmail = (process.env.SMTP_REPLY_TO || fromEmail).trim();
+        const fromEmail = (0, supportEmail_1.getOfficialSupportEmail)({
+            dbUsername: process.env.SMTP_USERNAME,
+        });
+        const replyToEmail = (0, supportEmail_1.getOfficialReplyToEmail)({
+            fromEmail,
+            dbUsername: process.env.SMTP_USERNAME,
+        });
         const domain = fromEmail.includes("@")
             ? fromEmail.split("@")[1]
-            : "dcctz.com";
+            : "doubleclick.co.tz";
         const systemMessageId = `<dcc-reset-${Date.now()}-${crypto_1.default.randomBytes(6).toString("hex")}@${domain}>`;
         yield transporter.sendMail(Object.assign(Object.assign({ from: `Doubleclick Consulting Limited <${fromEmail}>` }, (replyToEmail ? { replyTo: replyToEmail } : {})), { to,
             subject,

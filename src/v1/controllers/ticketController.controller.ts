@@ -2578,6 +2578,364 @@ export const ticketController = {
     }
   },
 
+  async getSuspendedTickets(req: Request, res: Response): Promise<void> {
+    try {
+      await Promise.all([
+        ensureTicketSoftDeleteColumns(),
+        ensureTicketSpamColumn(),
+      ]);
+      const {
+        page = "1",
+        limit = "10",
+        search = "",
+        sort_by = "",
+        sort_order = "",
+      } = req.query;
+
+      const page_num = Math.max(1, parseInt(page as string, 10) || 1);
+      const limit_num = Math.min(
+        5000,
+        Math.max(1, parseInt(limit as string, 10) || 10),
+      );
+      const searchTerm = String(search || "").toLowerCase().trim();
+
+      const andClauses: any[] = [
+        { is_deleted: false },
+        {
+          OR: [{ isSpam: "Y" }, { tags: { contains: "Spam" } }],
+        },
+      ];
+
+      if (searchTerm) {
+        andClauses.push({
+          OR: [
+            { subject: { contains: searchTerm } },
+            { ticket_number: { contains: searchTerm } },
+            { customer_name: { contains: searchTerm } },
+            { customer_email: { contains: searchTerm } },
+            { tags: { contains: searchTerm } },
+            {
+              customers: {
+                OR: [
+                  { first_name: { contains: searchTerm } },
+                  { last_name: { contains: searchTerm } },
+                  { email: { contains: searchTerm } },
+                ],
+              },
+            },
+          ],
+        });
+      }
+
+      const allowedSortFields = new Set([
+        "created_at",
+        "updated_at",
+        "ticket_number",
+        "subject",
+        "customer_email",
+        "status",
+      ]);
+      const requestedSortBy = String(sort_by || "").trim();
+      const requestedSortOrder =
+        String(sort_order || "").trim().toLowerCase() === "asc" ? "asc" : "desc";
+      const orderBy = allowedSortFields.has(requestedSortBy)
+        ? { [requestedSortBy]: requestedSortOrder }
+        : { created_at: "desc" as const };
+
+      const { data, pagination } = await paginate({
+        model: prisma.tickets,
+        filters: { AND: andClauses },
+        page: page_num,
+        limit: limit_num,
+        orderBy,
+        select: {
+          id: true,
+          ticket_number: true,
+          subject: true,
+          status: true,
+          source: true,
+          tags: true,
+          isSpam: true,
+          sla_status: true,
+          priority: true,
+          support_level_id: true,
+          customer_id: true,
+          customer_name: true,
+          customer_email: true,
+          assigned_agent_id: true,
+          created_at: true,
+          updated_at: true,
+          is_deleted: true,
+          sla_priority: { select: { id: true, priority: true } },
+          customers: {
+            select: {
+              id: true,
+              first_name: true,
+              last_name: true,
+              email: true,
+            },
+          },
+          agents_user: {
+            select: {
+              id: true,
+              first_name: true,
+              last_name: true,
+              email: true,
+            },
+          },
+          _count: {
+            select: {
+              ticket_comments: true,
+              ticket_attachments: true,
+            },
+          },
+        },
+      });
+
+      const enriched = data.map((row: any) => ({
+        ...row,
+        isSpam: "Y",
+        cause: "Detected as spam",
+      }));
+
+      res.success(
+        "Suspended tickets fetched successfully",
+        enriched,
+        200,
+        pagination,
+      );
+    } catch (error: any) {
+      res.error(error.message, 500);
+    }
+  },
+
+  async recoverSuspendedTickets(req: any, res: Response): Promise<void> {
+    try {
+      await Promise.all([
+        ensureTicketSoftDeleteColumns(),
+        ensureTicketSpamColumn(),
+      ]);
+      const { id, ids } = req.body;
+      const actorUserId = Number(req?.user?.id) || null;
+      const actorName =
+        `${req?.user?.first_name || ""} ${req?.user?.last_name || ""}`.trim() ||
+        req?.user?.email ||
+        "Agent";
+
+      const rawIds =
+        id && !isNaN(Number(id))
+          ? [Number(id)]
+          : Array.isArray(ids)
+            ? ids.map((item: any) => Number(item))
+            : [];
+
+      const numericIds = Array.from(
+        new Set(rawIds.filter((n) => Number.isInteger(n) && n > 0)),
+      );
+
+      if (numericIds.length === 0) {
+        res.error("Please provide a valid 'id' or 'ids[]' in the request body", 400);
+        return;
+      }
+
+      const existingSpam = await prisma.tickets.findMany({
+        where: {
+          id: { in: numericIds },
+          is_deleted: false,
+          OR: [{ isSpam: "Y" }, { tags: { contains: "Spam" } }],
+        },
+        select: {
+          id: true,
+          ticket_number: true,
+          status: true,
+          tags: true,
+        },
+      });
+
+      if (existingSpam.length === 0) {
+        res.error("No matching suspended (Spam) tickets found to recover", 404);
+        return;
+      }
+
+      const recoveredAt = new Date();
+      const escapedActor = actorName
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+
+      await prisma.$transaction(
+        existingSpam.flatMap((ticket) => {
+          const cleanedTags = removeTicketTag(ticket.tags, SPAM_TAG);
+          const nextStatus =
+            String(ticket.status || "").trim().toLowerCase() === "spam"
+              ? "New"
+              : ticket.status;
+          return [
+            prisma.tickets.update({
+              where: { id: ticket.id },
+              data: {
+                isSpam: "N",
+                tags: cleanedTags,
+                status: nextStatus,
+                updated_at: recoveredAt,
+              },
+            }),
+            prisma.ticket_comments.create({
+              data: {
+                ticket_id: ticket.id,
+                user_id: actorUserId,
+                comment_text: `Ticket recovered from Suspended Tickets (Spam) by <strong>${escapedActor}</strong>.`,
+                comment_type: "System",
+                is_internal: true,
+              },
+            }),
+          ];
+        }),
+      );
+
+      const validIds = existingSpam.map((t) => t.id);
+      validIds.forEach((tid) => emitTicketUpdated(tid, "unspammed"));
+
+      res.success(
+        existingSpam.length === 1
+          ? `Ticket #${existingSpam[0].ticket_number} recovered successfully`
+          : `${existingSpam.length} ticket(s) recovered successfully`,
+        { recovered_count: existingSpam.length, recovered_ids: validIds },
+        200,
+      );
+    } catch (error: any) {
+      res.error(error.message, 500);
+    }
+  },
+
+  async permanentlyDeleteSuspendedTickets(
+    req: Request,
+    res: Response,
+  ): Promise<void> {
+    try {
+      await Promise.all([
+        ensureTicketSoftDeleteColumns(),
+        ensureTicketSpamColumn(),
+      ]);
+      const { id, ids } = req.body;
+      const actorName = `${(req as any)?.user?.first_name || ""} ${(req as any)?.user?.last_name || ""}`.trim();
+
+      const rawIds =
+        id && !isNaN(Number(id))
+          ? [Number(id)]
+          : Array.isArray(ids)
+            ? ids.map((item: any) => Number(item))
+            : [];
+
+      const numericIds = Array.from(
+        new Set(rawIds.filter((n) => Number.isInteger(n) && n > 0)),
+      );
+
+      if (numericIds.length === 0) {
+        res.error("Please provide a valid 'id' or 'ids[]' in the request body", 400);
+        return;
+      }
+
+      // Strictly scope permanent deletion here to active suspended (Spam) tickets
+      const existingTickets = await prisma.tickets.findMany({
+        where: {
+          id: { in: numericIds },
+          is_deleted: false,
+          OR: [{ isSpam: "Y" }, { tags: { contains: "Spam" } }],
+        },
+        select: {
+          id: true,
+          ticket_number: true,
+          subject: true,
+          status: true,
+          customer_name: true,
+          customer_email: true,
+          attachment_urls: true,
+          description: true,
+          ticket_attachments: { select: { file_path: true } },
+          ticket_comments: {
+            select: { attachment_urls: true, comment_text: true },
+          },
+        },
+      });
+
+      if (existingTickets.length === 0) {
+        res.error(
+          "No matching suspended (Spam) tickets found to permanently delete",
+          404,
+        );
+        return;
+      }
+
+      const validIds = existingTickets.map((t) => t.id);
+      const filesToDelete = collectTicketFilesFromRecords(existingTickets);
+
+      await prisma.$transaction([
+        prisma.tickets.updateMany({
+          where: { merged_into_ticket_id: { in: validIds } },
+          data: { merged_into_ticket_id: null },
+        }),
+        prisma.ticket_allocations.deleteMany({
+          where: { ticket_id: { in: validIds } },
+        }),
+        prisma.ticket_merges.deleteMany({
+          where: {
+            OR: [
+              { parent_ticket_id: { in: validIds } },
+              { child_ticket_id: { in: validIds } },
+            ],
+          },
+        }),
+        prisma.ticket_reopens.deleteMany({
+          where: { ticket_id: { in: validIds } },
+        }),
+        prisma.notifications.deleteMany({
+          where: { ticket_id: { in: validIds } },
+        }),
+        prisma.tickets.deleteMany({
+          where: {
+            id: { in: validIds },
+            is_deleted: false,
+            OR: [{ isSpam: "Y" }, { tags: { contains: "Spam" } }],
+          },
+        }),
+      ]);
+
+      await deleteFilesFromBackblaze(filesToDelete);
+
+      existingTickets.forEach((t) =>
+        emitTicketUpdated(t.id, "permanently_deleted"),
+      );
+
+      for (const t of existingTickets) {
+        void groupNotificationService.notifyGroupByPurpose("ticket_deleted", {
+          ticketId: t.id,
+          ticketNumber: t.ticket_number,
+          subject: t.subject,
+          status: t.status,
+          customerName: t.customer_name,
+          customerEmail: t.customer_email,
+          performedByName: actorName || undefined,
+          performedByEmail: (req as any)?.user?.email || undefined,
+          extraFields: [
+            { label: "Action", value: "Permanently Deleted from Suspended Tickets" },
+          ],
+          actionSummary: `Suspended ticket #${t.ticket_number} ("${t.subject}") was permanently deleted.`,
+        });
+      }
+
+      res.success(
+        existingTickets.length === 1
+          ? `Suspended ticket #${existingTickets[0].ticket_number} permanently deleted`
+          : `${existingTickets.length} suspended ticket(s) permanently deleted`,
+        { deleted_count: existingTickets.length, deleted_ids: validIds },
+        200,
+      );
+    } catch (error: any) {
+      res.error(error.message, 500);
+    }
+  },
+
   async getDeletedTickets(req: Request, res: Response): Promise<void> {
     try {
       await Promise.all([

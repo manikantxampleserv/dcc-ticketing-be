@@ -16,15 +16,15 @@ import {
   getCompanyFooter,
 } from "./userSignature";
 import {
+  sanitizeCustomerFacingEmailContent,
+  stripInternalMailboxEmails,
+} from "./supportEmail";
+import {
   escapeEmailHtml,
   formatEmailDate,
   formatEmailFragmentHtml,
-  getInitials,
-  getStatusBadgeStyle,
   parseAttachmentUrlList,
-  renderAvatarCircle,
   renderEmailDocument,
-  renderPillBadge,
   renderThreadAttachmentLinks,
 } from "./emailTemplate";
 
@@ -1294,14 +1294,16 @@ export class ZendeskTicketImportService {
       };
     }
 
-    const externalCcs = filterAllowedEmails(
-      (ticket.cc_of_ticket || [])
-        .map((cc) => cc.others_of_ticket_cc)
-        .filter((e): e is string => Boolean(e)),
-    ).filter(
-      (email) =>
-        email !== recipientEmail &&
-        this.isEligibleCustomerRecipient(email, internalInboxSet, agentEmailSet!),
+    const externalCcs = stripInternalMailboxEmails(
+      filterAllowedEmails(
+        (ticket.cc_of_ticket || [])
+          .map((cc) => cc.others_of_ticket_cc)
+          .filter((e): e is string => Boolean(e)),
+      ).filter(
+        (email) =>
+          email !== recipientEmail &&
+          this.isEligibleCustomerRecipient(email, internalInboxSet, agentEmailSet!),
+      ),
     );
 
     const [{ transporter, fromEmail, fromName, replyTo }, companyFooter] =
@@ -1383,20 +1385,6 @@ export class ZendeskTicketImportService {
           ? `${c.ticket_comment_customers.first_name || ""} ${c.ticket_comment_customers.last_name || ""}`.trim()
           : requesterDisplay;
       const authorLabel = authorName || (isAgent ? "Support Team" : requesterDisplay);
-      const borderColor = isAgent ? "#2563eb" : "#16a34a";
-      const badge = isAgent
-        ? renderPillBadge({
-            label: "Support",
-            bg: "#eff6ff",
-            color: "#1d4ed8",
-            border: "#bfdbfe",
-          })
-        : renderPillBadge({
-            label: "Customer",
-            bg: "#f0fdf4",
-            color: "#15803d",
-            border: "#bbf7d0",
-          });
       const dateStr = formatEmailDate(c.created_at);
       const bodyHtml = formatEmailFragmentHtml(c.comment_text);
       const attHtml = renderThreadAttachmentLinks(
@@ -1407,38 +1395,18 @@ export class ZendeskTicketImportService {
 
       threadCards.push(`
         <tr>
-          <td>
-            <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid ${borderColor}; border-radius:8px; overflow:hidden;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                <tr>
-                  <td class="dcc-thread-card" style="padding:14px 18px;">
-                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                      <tr>
-                        <td width="28" valign="middle" style="width:28px; vertical-align:middle;">
-                          ${renderAvatarCircle(getInitials(authorLabel), borderColor, 28)}
-                        </td>
-                        <td valign="middle" style="padding-left:10px; vertical-align:middle;">
-                          <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
-                            ${escapeEmailHtml(authorLabel)}${badge}
-                          </div>
-                          ${
-                            dateStr
-                              ? `<div style="font-size:11px; color:#64748b; line-height:1.3; margin-top:1px;">${escapeEmailHtml(dateStr)}</div>`
-                              : ""
-                          }
-                        </td>
-                      </tr>
-                    </table>
-                    ${
-                      bodyHtml
-                        ? `<div class="dcc-prose" style="padding-top:10px; font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">${bodyHtml}</div>`
-                        : ""
-                    }
-                    ${attHtml}
-                  </td>
-                </tr>
-              </table>
+          <td style="padding:10px 0; border-top:1px solid #e5e7eb;">
+            <div style="font-size:12px; color:#6b7280; margin-bottom:4px; line-height:1.35;">
+              <strong style="color:#222222;">${escapeEmailHtml(authorLabel)}</strong>${
+                dateStr ? ` &middot; ${escapeEmailHtml(dateStr)}` : ""
+              }
             </div>
+            ${
+              bodyHtml
+                ? `<div class="dcc-prose" style="font-size:13px; color:#333333; line-height:1.45; word-break:break-word;">${bodyHtml}</div>`
+                : ""
+            }
+            ${attHtml}
           </td>
         </tr>`);
     }
@@ -1451,95 +1419,48 @@ export class ZendeskTicketImportService {
       );
       threadCards.push(`
         <tr>
-          <td>
-            <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid #64748b; border-radius:8px; overflow:hidden;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                <tr>
-                  <td class="dcc-thread-card" style="padding:14px 18px;">
-                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                      <tr>
-                        <td width="28" valign="middle" style="width:28px; vertical-align:middle;">
-                          ${renderAvatarCircle(getInitials(requesterDisplay), "#475569", 28)}
-                        </td>
-                        <td valign="middle" style="padding-left:10px; vertical-align:middle;">
-                          <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
-                            ${escapeEmailHtml(requesterDisplay)}${renderPillBadge({
-                              label: "Original Request",
-                              bg: "#f1f5f9",
-                              color: "#475569",
-                              border: "#cbd5e1",
-                            })}
-                          </div>
-                          ${
-                            origDate
-                              ? `<div style="font-size:11px; color:#64748b; line-height:1.3; margin-top:1px;">${escapeEmailHtml(origDate)}</div>`
-                              : ""
-                          }
-                        </td>
-                      </tr>
-                    </table>
-                    <div class="dcc-prose" style="padding-top:10px; font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
-                      ${originalDescriptionHtml}
-                    </div>
-                    ${origAttHtml}
-                  </td>
-                </tr>
-              </table>
+          <td style="padding:10px 0; border-top:1px solid #e5e7eb;">
+            <div style="font-size:12px; color:#6b7280; margin-bottom:4px; line-height:1.35;">
+              <strong style="color:#222222;">${escapeEmailHtml(requesterDisplay)}</strong>${
+                origDate ? ` &middot; ${escapeEmailHtml(origDate)}` : ""
+              }
             </div>
+            <div class="dcc-prose" style="font-size:13px; color:#333333; line-height:1.45; word-break:break-word;">
+              ${originalDescriptionHtml}
+            </div>
+            ${origAttHtml}
           </td>
         </tr>`);
     }
 
-    const threadSeparatorRow = `
-      <tr>
-        <td height="10" style="height:10px; line-height:10px; font-size:0;">&nbsp;</td>
-      </tr>`;
-
-    const belowCardTitle =
-      commentsToShow.length > 0
-        ? includeHistory === "full"
-          ? "Conversation History"
-          : "Latest Update & Original Request"
-        : "Original Request";
-
     const belowCardHtml =
       threadCards.length > 0
-        ? `
-          <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.7px; color:#64748b; padding:0 2px 10px 2px;">
-            ${belowCardTitle}
-          </div>
-          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-            ${threadCards.join(threadSeparatorRow)}
+        ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+            ${threadCards.join("")}
           </table>`
         : "";
 
     const companyFooterHtml = formatCompanyFooterHtml(companyFooter);
     const bodySectionsHtml = `
       <tr>
-        <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
-          <p style="margin:0 0 10px 0;">Hi ${escapeEmailHtml(requesterDisplay)},</p>
-          <div class="dcc-prose" style="margin:0 0 12px 0;">${introHtml}</div>
-          <div style="margin:12px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; font-size:13px; color:#334155;">
-            <div><strong>New Reference:</strong> #${escapeEmailHtml(ticket.ticket_number)}</div>
-            <div><strong>Previous Zendesk ID:</strong> #${escapeEmailHtml(ticket.zendesk_ticket_id)}</div>
-            <div><strong>Current Status:</strong> ${escapeEmailHtml(ticket.status)}</div>
-          </div>
-          <p style="margin:0; color:#475569;">Please <strong style="color:#1e293b;">reply directly to this email</strong> (keeping <strong>[#${escapeEmailHtml(ticket.ticket_number)}]</strong> in the subject line) to continue this conversation or send attachments.</p>
+        <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:14px; line-height:1.5; color:#222222;">
+          <p style="margin:0 0 6px 0;">Hi ${escapeEmailHtml(requesterDisplay)},</p>
+          <div class="dcc-prose" style="margin:0 0 8px 0;">${introHtml}</div>
+          <p style="margin:0 0 6px 0; font-size:13px; color:#444444;">New Reference: <strong>#${escapeEmailHtml(ticket.ticket_number)}</strong> &middot; Previous Zendesk ID: #${escapeEmailHtml(ticket.zendesk_ticket_id)} &middot; Status: ${escapeEmailHtml(ticket.status)}</p>
+          <p style="margin:0; color:#444444;">Reply directly to this email (keeping [#${escapeEmailHtml(ticket.ticket_number)}] in the subject line) to continue this conversation or send attachments.</p>
           ${companyFooterHtml}
         </td>
       </tr>`;
 
-    const html = renderEmailDocument({
-      title: `Ticket #${ticket.ticket_number} - ${cleanSub}`,
-      emailType: "zendesk-continuation",
-      accentColor: "#2563eb",
-      ticketNumber: ticket.ticket_number,
-      subject: cleanSub,
-      headerBadge: getStatusBadgeStyle(ticket.status),
-      bodySectionsHtml,
-      cardFooterHtml: `Please keep the reference <strong style="color:#334155;">[#${escapeEmailHtml(ticket.ticket_number)}]</strong> in the subject line so your reply threads directly onto this ticket.`,
-      belowCardHtml,
-    });
+    const html = sanitizeCustomerFacingEmailContent(
+      renderEmailDocument({
+        title: `Ticket #${ticket.ticket_number} - ${cleanSub}`,
+        emailType: "zendesk-continuation",
+        bodySectionsHtml,
+        cardFooterHtml: `Please keep [#${escapeEmailHtml(ticket.ticket_number)}] in the subject line so your reply threads directly onto this ticket.`,
+        belowCardHtml,
+      }),
+    );
 
     await transporter.sendMail({
       from: `"${safeFromName}" <${fromEmail}>`,

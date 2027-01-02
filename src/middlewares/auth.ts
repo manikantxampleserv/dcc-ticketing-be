@@ -187,6 +187,9 @@ export function authorizeSectionOrAdmin(sectionKey: string) {
   };
 }
 
+export const requireSuspendedTicketsAccess =
+  authorizeSectionOrAdmin("suspended-tickets");
+
 export const requireDeletedTicketsAccess =
   authorizeSectionOrAdmin("deleted-tickets");
 

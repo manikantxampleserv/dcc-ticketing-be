@@ -15,6 +15,7 @@ exports.renderAvatarCircle = renderAvatarCircle;
 exports.renderPillBadge = renderPillBadge;
 exports.renderAttachmentsBlock = renderAttachmentsBlock;
 exports.renderThreadAttachmentLinks = renderThreadAttachmentLinks;
+exports.renderMetadataTable = renderMetadataTable;
 exports.renderEmailDocument = renderEmailDocument;
 /**
  * Escapes HTML special characters for safe interpolation of plain strings.
@@ -199,7 +200,7 @@ function mapQuillAndMentionStyles(html) {
             }
         }
         if (/\bdata-type\s*=\s*["']mention["']/i.test(nextAttrs)) {
-            additions.push("font-weight: 600; color: #1d4ed8; background-color: #eff6ff; padding: 1px 5px; border-radius: 4px;");
+            additions.push("font-weight: 600; color: #222222;");
         }
         if (additions.length === 0)
             return full;
@@ -256,8 +257,8 @@ function formatEmailFragmentHtml(raw, options = {}) {
     html = html.replace(/(?:<(?:p|div)(?:\s[^>]*)?>(?:\s|&nbsp;|&#160;|<br\s*\/?>)*<\/(?:p|div)>\s*){2,}/gi, "<br />");
     html = html.replace(/(?:<br\s*\/?>\s*){3,}/gi, "<br /><br />");
     html = mapQuillAndMentionStyles(html);
-    const pGap = options.compact ? 4 : 8;
-    const hGap = options.compact ? 4 : 6;
+    const pGap = options.compact ? 2 : 6;
+    const hGap = options.compact ? 2 : 4;
     // Give <p> tags compact inline margins so Gmail/Outlook don't apply 1em (~16px) gaps
     html = html.replace(/<p(\b[^>]*)>/gi, (_m, attrs) => {
         const nextAttrs = injectOrPrependInlineStyle(attrs || "", `margin: 0 0 ${pGap}px 0;`, /\bmargin(?:-top|-bottom)?\s*:/i);
@@ -314,45 +315,28 @@ function renderPillBadge(options, marginLeft = 6) {
     return `<span style="display:inline-block; background-color:${options.bg}; color:${options.color}; ${borderRule} padding:2px 8px; border-radius:999px; font-size:10px; font-weight:700; letter-spacing:0.3px; line-height:1.4; white-space:nowrap; vertical-align:middle;${marginLeft > 0 ? ` margin-left:${marginLeft}px;` : ""}">${escapeEmailHtml(options.label)}</span>`;
 }
 /**
- * Renders email-safe attachment cards (table layout; works in Outlook, Gmail, Apple Mail).
+ * Renders plain, underlined attachment links without bordered card chrome.
  */
 function renderAttachmentsBlock(urls) {
     if (!urls || urls.length === 0)
         return "";
-    const rows = urls
+    const items = urls
         .map((url) => {
         const safeUrl = escapeEmailHtml(url);
         const fileName = formatAttachmentName(url);
-        return `
-        <tr>
-          <td style="padding:3px 0;">
-            <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate; border-spacing:0; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:6px;">
-              <tr>
-                <td style="padding:8px 12px; font-size:13px; line-height:1.4; vertical-align:middle;">
-                  <span style="color:#64748b; margin-right:6px;">&#128206;</span>
-                  <a href="${safeUrl}" target="_blank" style="color:#1d4ed8; font-weight:500; text-decoration:none; word-break:break-all;">${fileName}</a>
-                </td>
-                <td align="right" valign="middle" style="padding:8px 12px; white-space:nowrap;">
-                  <a href="${safeUrl}" target="_blank" style="font-size:12px; font-weight:600; color:#2563eb; text-decoration:none;">Open</a>
-                </td>
-              </tr>
-            </table>
-          </td>
-        </tr>`;
+        return `<div style="margin:2px 0; font-size:12px; line-height:1.4;"><a href="${safeUrl}" target="_blank" style="color:#1a73e8; text-decoration:underline; word-break:break-all;">${fileName}</a></div>`;
     })
         .join("");
     return `
-    <div style="margin-top:14px; padding-top:12px; border-top:1px solid #f1f5f9;">
-      <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b; margin-bottom:6px;">
+    <div style="margin-top:8px; padding-top:6px; border-top:1px solid #e5e7eb;">
+      <div style="font-size:11px; font-weight:600; color:#555555; margin-bottom:2px;">
         Attachments (${urls.length})
       </div>
-      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse;">
-        ${rows}
-      </table>
+      ${items}
     </div>`;
 }
 /**
- * Renders compact inline attachment pills for thread history cards.
+ * Renders compact inline underlined attachment links for thread history entries.
  */
 function renderThreadAttachmentLinks(urls) {
     if (!urls || urls.length === 0)
@@ -361,49 +345,57 @@ function renderThreadAttachmentLinks(urls) {
         .map((url) => {
         const safeUrl = escapeEmailHtml(url);
         const fileName = formatAttachmentName(url);
-        return `<a href="${safeUrl}" target="_blank" style="display:inline-block; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:4px 9px; font-size:12px; color:#2563eb; text-decoration:none; margin:6px 6px 0 0; word-break:break-all;">&#128206; ${fileName}</a>`;
+        return `<a href="${safeUrl}" target="_blank" style="display:inline-block; font-size:12px; color:#1a73e8; text-decoration:underline; margin:4px 10px 0 0; word-break:break-all;">${fileName}</a>`;
     })
         .join("");
-    return `<div style="margin-top:4px;">${items}</div>`;
+    return `<div style="margin-top:2px;">${items}</div>`;
 }
 /**
- * Wraps ticketing email content in a consistent, responsive, full-width card shell.
+ * Renders a compact Zendesk-style metadata table with right-aligned bold labels
+ * and left-aligned values, with no outer box or background fill.
+ */
+function renderMetadataTable(rows) {
+    const validRows = (rows || []).filter(([label, value]) => Boolean(String(label || "").trim() && String(value || "").trim()));
+    if (validRows.length === 0)
+        return "";
+    const rowsHtml = validRows
+        .map(([label, value]) => `
+        <tr>
+          <td align="right" valign="top" style="padding:2px 10px 2px 0; font-size:12px; font-weight:600; color:#333333; white-space:nowrap; width:1%; line-height:1.45;">${escapeEmailHtml(label)}</td>
+          <td valign="top" style="padding:2px 0; font-size:12px; color:#444444; word-break:break-word; line-height:1.45;">${escapeEmailHtml(value)}</td>
+        </tr>`)
+        .join("");
+    return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse; margin-top:10px;">${rowsHtml}</table>`;
+}
+/**
+ * Wraps ticketing email content in a simple, clean, flat white HTML layout
+ * inspired by Zendesk emails (no heavy cards, colored banners, or pill clutter).
  */
 function renderEmailDocument(options) {
-    const { title, emailType, accentColor = "#2563eb", ticketNumber, subject, headerBadge, headerTitle, headerSubtitle, bodySectionsHtml, cardFooterHtml, belowCardHtml, } = options;
-    const hasTicketBar = Boolean(ticketNumber || subject || headerTitle);
-    const badgeHtml = headerBadge ? renderPillBadge(headerBadge, 0) : "";
-    const leftHeaderHtml = ticketNumber
-        ? `
-      <span style="display:inline-block; background-color:#eff6ff; color:#1d4ed8; border:1px solid #dbeafe; padding:2px 8px; border-radius:5px; font-size:12px; font-weight:700; letter-spacing:0.2px; vertical-align:middle;">#${escapeEmailHtml(ticketNumber)}</span>${subject
-            ? `<span style="font-size:14px; font-weight:600; color:#0f172a; margin-left:8px; vertical-align:middle; word-break:break-word;">${escapeEmailHtml(subject)}</span>`
-            : ""}`
-        : `
-      <div style="font-size:15px; font-weight:700; color:#0f172a; line-height:1.3;">${escapeEmailHtml(headerTitle || title)}</div>${headerSubtitle
-            ? `<div style="font-size:12px; color:#64748b; margin-top:2px; line-height:1.4;">${escapeEmailHtml(headerSubtitle)}</div>`
-            : ""}`;
-    const headerRowHtml = hasTicketBar
+    const { title, emailType, headerTitle, headerSubtitle, bodySectionsHtml, cardFooterHtml, belowCardHtml, } = options;
+    const headerRowHtml = headerTitle
         ? `
       <tr>
-        <td class="dcc-card-header" style="background-color:#f8fafc; border-bottom:1px solid #e2e8f0; padding:14px 24px;">
-          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-            <tr>
-              <td valign="middle" style="vertical-align:middle; line-height:1.45;">
-                ${leftHeaderHtml}
-              </td>
-              ${badgeHtml
-            ? `<td class="dcc-stack-right" align="right" valign="middle" style="text-align:right; vertical-align:middle; padding-left:12px; white-space:nowrap;">${badgeHtml}</td>`
+        <td style="padding:0 0 10px 0; border-bottom:1px solid #e5e7eb;">
+          <div style="font-size:15px; font-weight:600; color:#222222; line-height:1.35;">${escapeEmailHtml(headerTitle)}</div>${headerSubtitle
+            ? `<div style="font-size:12px; color:#6b7280; margin-top:2px; line-height:1.35;">${escapeEmailHtml(headerSubtitle)}</div>`
             : ""}
-            </tr>
-          </table>
         </td>
       </tr>`
         : "";
     const footerRowHtml = cardFooterHtml
         ? `
       <tr>
-        <td class="dcc-card-footer" style="background-color:#f8fafc; border-top:1px solid #e2e8f0; padding:14px 24px; font-size:12px; color:#64748b; line-height:1.5;">
+        <td style="padding:10px 0 0 0; border-top:1px solid #e5e7eb; font-size:12px; color:#6b7280; line-height:1.45;">
           ${cardFooterHtml}
+        </td>
+      </tr>`
+        : "";
+    const belowRowHtml = belowCardHtml
+        ? `
+      <tr>
+        <td style="padding:10px 0 0 0;">
+          ${belowCardHtml}
         </td>
       </tr>`
         : "";
@@ -425,51 +417,37 @@ function renderEmailDocument(options) {
   </noscript>
   <![endif]-->
   <style>
-    body { margin:0; padding:0; background-color:#f4f6f9; width:100% !important; -webkit-text-size-adjust:100%; -ms-text-size-adjust:100%; }
+    body { margin:0; padding:0; background-color:#ffffff; width:100% !important; color:#222222; -webkit-text-size-adjust:100%; -ms-text-size-adjust:100%; }
     table { border-collapse:collapse; mso-table-lspace:0pt; mso-table-rspace:0pt; }
     img { border:0; outline:none; text-decoration:none; max-width:100%; -ms-interpolation-mode:bicubic; }
-    a { color:#2563eb; }
-    .dcc-prose p { margin:0 0 8px 0; }
+    a { color:#1a73e8; }
+    .dcc-prose p { margin:0 0 6px 0; }
     .dcc-prose p:last-child { margin-bottom:0; }
-    .dcc-prose ul, .dcc-prose ol { margin:4px 0 8px 0; padding-left:20px; }
-    .dcc-prose li { margin:0 0 3px 0; }
-    .dcc-prose blockquote { margin:6px 0; padding-left:12px; border-left:3px solid #cbd5e1; color:#475569; }
-    .dcc-prose pre { white-space:pre-wrap; word-break:break-word; font-family:inherit; margin:0 0 8px 0; }
-    .dcc-signature p { margin:0 0 3px 0 !important; line-height:1.45 !important; }
+    .dcc-prose ul, .dcc-prose ol { margin:4px 0 6px 0; padding-left:20px; }
+    .dcc-prose li { margin:0 0 2px 0; }
+    .dcc-prose blockquote { margin:4px 0; padding-left:10px; border-left:2px solid #d1d5db; color:#555555; }
+    .dcc-prose pre { white-space:pre-wrap; word-break:break-word; font-family:inherit; margin:0 0 6px 0; }
+    .dcc-signature p { margin:0 0 2px 0 !important; line-height:1.4 !important; }
     .dcc-signature p:last-child { margin-bottom:0 !important; }
-    .dcc-signature h1, .dcc-signature h2, .dcc-signature h3, .dcc-signature h4 { margin:0 0 4px 0 !important; line-height:1.3 !important; }
+    .dcc-signature h1, .dcc-signature h2, .dcc-signature h3, .dcc-signature h4 { margin:0 0 3px 0 !important; line-height:1.3 !important; }
     .dcc-signature table { border-collapse:collapse !important; margin:0 !important; }
-    .dcc-footer p { margin:0 0 3px 0 !important; line-height:1.45 !important; }
+    .dcc-footer p { margin:0 0 2px 0 !important; line-height:1.4 !important; }
     .dcc-footer p:last-child { margin-bottom:0 !important; }
     @media only screen and (max-width: 600px) {
-      .dcc-outer-pad { padding:10px 8px !important; }
-      .dcc-card-header, .dcc-card-body, .dcc-card-footer { padding-left:15px !important; padding-right:15px !important; }
-      .dcc-thread-card { padding:12px 14px !important; }
-      .dcc-stack-right { display:block !important; width:100% !important; text-align:left !important; padding-left:0 !important; padding-top:8px !important; }
-      .dcc-btn { display:block !important; width:100% !important; box-sizing:border-box !important; text-align:center !important; }
-      .dcc-btn-spacer { display:block !important; width:100% !important; height:8px !important; }
+      .dcc-outer-pad { padding:8px !important; }
+      .dcc-card-body { padding-left:0 !important; padding-right:0 !important; }
     }
   </style>
 </head>
-<body style="margin:0; padding:0; background-color:#f4f6f9; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif; color:#1e293b;">
-  <table role="presentation" data-dcc-email="${escapeEmailHtml(emailType)}" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#f4f6f9;">
+<body style="margin:0; padding:0; background-color:#ffffff; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; font-size:14px; line-height:1.5; color:#222222;">
+  <table role="presentation" data-dcc-email="${escapeEmailHtml(emailType)}" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; background-color:#ffffff;">
     <tr>
-      <td class="dcc-outer-pad" style="padding:16px 20px;">
-        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; margin:0;">
-          <tr>
-            <td>
-              <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-top:3px solid ${accentColor}; border-radius:10px; overflow:hidden;">
-                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; border-collapse:collapse; background-color:#ffffff;">
-                  ${headerRowHtml}
-                  ${bodySectionsHtml}
-                  ${footerRowHtml}
-                </table>
-              </div>
-            </td>
-          </tr>
-          ${belowCardHtml
-        ? `<tr><td style="padding-top:14px;">${belowCardHtml}</td></tr>`
-        : ""}
+      <td class="dcc-outer-pad" style="padding:10px 14px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%; max-width:740px; border-collapse:collapse; background-color:#ffffff;">
+          ${headerRowHtml}
+          ${bodySectionsHtml}
+          ${footerRowHtml}
+          ${belowRowHtml}
         </table>
       </td>
     </tr>

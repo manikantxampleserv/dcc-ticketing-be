@@ -7,6 +7,12 @@ import {
   normalizeUniqueEmails,
 } from "../utils/emailWhitelist";
 import {
+  getOfficialReplyToEmail,
+  getOfficialSupportEmail,
+  sanitizeCustomerFacingEmailContent,
+  stripInternalMailboxEmails,
+} from "../utils/supportEmail";
+import {
   formatCompanyFooterHtml,
   formatUserSignatureHtml,
   getCompanyFooter,
@@ -16,13 +22,10 @@ import {
   escapeEmailHtml,
   formatEmailDate,
   formatEmailFragmentHtml,
-  getInitials,
-  getStatusBadgeStyle,
   parseAttachmentUrlList,
   renderAttachmentsBlock,
-  renderAvatarCircle,
   renderEmailDocument,
-  renderPillBadge,
+  renderMetadataTable,
   renderThreadAttachmentLinks,
 } from "../utils/emailTemplate";
 const prisma = new PrismaClient();
@@ -193,8 +196,9 @@ class EmailService {
           smtp_server: envHost,
           smtp_port: envPort,
           enable_tls: true,
-          from_email:
-            process.env.SMTP_FROM_EMAIL || process.env.SMTP_USERNAME || "",
+          from_email: getOfficialSupportEmail({
+            dbUsername: process.env.SMTP_USERNAME,
+          }),
           from_name: "Doubleclick Consulting Limited",
         };
         this.configFetchedAt = now;
@@ -319,21 +323,20 @@ class EmailService {
       }
 
       const config = await this.loadEmailConfiguration();
-      const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
-      const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
-      const fromEmail =
-        envFromEmail ||
-        config.from_email ||
-        config.username ||
-        process.env.SMTP_USERNAME ||
-        "";
-      const replyToEmail = envReplyTo || fromEmail;
+      const fromEmail = getOfficialSupportEmail({
+        dbFromEmail: config.from_email,
+        dbUsername: config.username,
+      });
+      const replyToEmail = getOfficialReplyToEmail({
+        fromEmail,
+        dbUsername: config.username,
+      });
       const fromName = (
         config.from_name || "Doubleclick Consulting Limited"
       ).replace(/[\r\n"]+/g, "");
       const domain = fromEmail.includes("@")
         ? fromEmail.split("@")[1]
-        : "dcctz.com";
+        : "doubleclick.co.tz";
 
       const cleanSub = (ticket.subject || "Support Ticket")
         .replace(/^(Re:|RE:)\s*/i, "")
@@ -390,16 +393,40 @@ class EmailService {
           png: "image/png",
           gif: "image/gif",
           webp: "image/webp",
+          bmp: "image/bmp",
+          tif: "image/tiff",
+          tiff: "image/tiff",
+          heic: "image/heic",
+          svg: "image/svg+xml",
           pdf: "application/pdf",
           doc: "application/msword",
           docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          rtf: "application/rtf",
+          odt: "application/vnd.oasis.opendocument.text",
           xls: "application/vnd.ms-excel",
           xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          ods: "application/vnd.oasis.opendocument.spreadsheet",
           ppt: "application/vnd.ms-powerpoint",
           pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
           txt: "text/plain",
+          md: "text/markdown",
+          log: "text/plain",
+          sql: "text/plain",
           csv: "text/csv",
+          json: "application/json",
+          xml: "application/xml",
           zip: "application/zip",
+          rar: "application/x-rar-compressed",
+          "7z": "application/x-7z-compressed",
+          tar: "application/x-tar",
+          gz: "application/gzip",
+          eml: "message/rfc822",
+          msg: "application/vnd.ms-outlook",
+          mp3: "audio/mpeg",
+          wav: "audio/wav",
+          mp4: "video/mp4",
+          avi: "video/x-msvideo",
+          mov: "video/quicktime",
         };
         return mimeTypes[extension || ""] || "application/octet-stream";
       };
@@ -463,7 +490,10 @@ class EmailService {
         : null;
       const companyFooterHtml = formatCompanyFooterHtml(companyFooter);
 
-      const MAX_OUTBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+      const MAX_OUTBOUND_ATTACHMENT_BYTES = parseInt(
+        process.env.MAX_ATTACHMENT_SIZE || String(25 * 1024 * 1024),
+        10,
+      );
       const [downloadedAttachments, customerHtml, internalHtml] =
         await Promise.all([
           Promise.all(
@@ -545,22 +575,34 @@ class EmailService {
       const sendTasks: Promise<any>[] = [];
 
       if (hasCustomerRecipients) {
-        const custTo = customerToList.length > 0 ? customerToList : customerCcList;
-        const custCc = customerToList.length > 0 ? customerCcList : [];
-        const customerMailOptions: any = {
-          from: `"${fromName}" <${fromEmail}>`,
-          replyTo: replyToEmail,
-          to: custTo,
-          ...(custCc.length > 0 ? { cc: custCc } : {}),
-          subject,
-          html: customerHtml,
-          messageId: newMessageId,
-          headers: buildHeaders(newMessageId),
-        };
-        if (emailAttachments.length > 0) {
-          customerMailOptions.attachments = emailAttachments;
+        const custTo = stripInternalMailboxEmails(
+          customerToList.length > 0 ? customerToList : customerCcList,
+          config.username,
+        );
+        const custCc = stripInternalMailboxEmails(
+          customerToList.length > 0 ? customerCcList : [],
+          config.username,
+        );
+        const safeCustomerHtml = sanitizeCustomerFacingEmailContent(
+          customerHtml,
+          config.username,
+        );
+        if (custTo.length > 0 || custCc.length > 0) {
+          const customerMailOptions: any = {
+            from: `"${fromName}" <${fromEmail}>`,
+            replyTo: replyToEmail,
+            to: custTo.length > 0 ? custTo : custCc,
+            ...(custTo.length > 0 && custCc.length > 0 ? { cc: custCc } : {}),
+            subject,
+            html: safeCustomerHtml,
+            messageId: newMessageId,
+            headers: buildHeaders(newMessageId),
+          };
+          if (emailAttachments.length > 0) {
+            customerMailOptions.attachments = emailAttachments;
+          }
+          sendTasks.push(this.transporter.sendMail(customerMailOptions));
         }
-        sendTasks.push(this.transporter.sendMail(customerMailOptions));
       }
 
       if (hasInternalRecipients) {
@@ -682,21 +724,6 @@ class EmailService {
       const currentDate = formatEmailDate(
         comment?.created_at || new Date().toISOString(),
       );
-      const accentColor = isInternalNote ? "#d97706" : "#2563eb";
-      const noteBg = isInternalNote ? "#fffdf5" : "#ffffff";
-      const rolePill = isInternalNote
-        ? renderPillBadge({
-            label: "INTERNAL NOTE",
-            bg: "#fef3c7",
-            color: "#b45309",
-            border: "#fde68a",
-          })
-        : renderPillBadge({
-            label: "Support",
-            bg: "#eff6ff",
-            color: "#1d4ed8",
-            border: "#bfdbfe",
-          });
 
       const requesterDisplay =
         ticket.customer_name ||
@@ -717,65 +744,29 @@ class EmailService {
             : pc.ticket_comment_users
               ? `${pc.ticket_comment_users.first_name || ""} ${pc.ticket_comment_users.last_name || ""}`.trim()
               : "";
-          const authorLabel = rawAuthor || (isCustomer ? requesterDisplay : "Support Team");
+          const authorLabel =
+            rawAuthor || (isCustomer ? requesterDisplay : "Support Team");
           const date = formatEmailDate(pc.created_at);
-          const itemAvatarBg = isCustomer ? "#16a34a" : "#2563eb";
-          const threadBorderColor = isCustomer ? "#16a34a" : "#2563eb";
-          const roleTag = isCustomer
-            ? renderPillBadge({
-                label: "Customer",
-                bg: "#f0fdf4",
-                color: "#15803d",
-                border: "#bbf7d0",
-              })
-            : renderPillBadge({
-                label: "Support",
-                bg: "#eff6ff",
-                color: "#1d4ed8",
-                border: "#bfdbfe",
-              });
-
           const attHtml = renderThreadAttachmentLinks(
             parseAttachmentUrlList(pc.attachment_urls),
           );
           const itemBodyHtml = formatEmailFragmentHtml(pc.comment_text);
+          if (!itemBodyHtml && !attHtml) continue;
 
           threadItems.push(`
             <tr>
-              <td>
-                <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid ${threadBorderColor}; border-radius:8px; overflow:hidden;">
-                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                    <tr>
-                      <td class="dcc-thread-card" style="padding:14px 18px;">
-                        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                          <tr>
-                            <td width="28" valign="middle" style="width:28px; vertical-align:middle;">
-                              ${renderAvatarCircle(getInitials(authorLabel), itemAvatarBg, 28)}
-                            </td>
-                            <td valign="middle" style="padding-left:10px; vertical-align:middle;">
-                              <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
-                                ${escapeEmailHtml(authorLabel)}${roleTag}
-                              </div>
-                              ${
-                                date
-                                  ? `<div style="font-size:11px; color:#64748b; line-height:1.3; margin-top:1px;">${escapeEmailHtml(
-                                      date,
-                                    )}</div>`
-                                  : ""
-                              }
-                            </td>
-                          </tr>
-                        </table>
-                        ${
-                          itemBodyHtml
-                            ? `<div class="dcc-prose" style="padding-top:10px; font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">${itemBodyHtml}</div>`
-                            : ""
-                        }
-                        ${attHtml}
-                      </td>
-                    </tr>
-                  </table>
+              <td style="padding:10px 0; border-top:1px solid #e5e7eb;">
+                <div style="font-size:12px; color:#6b7280; margin-bottom:4px; line-height:1.35;">
+                  <strong style="color:#222222;">${escapeEmailHtml(authorLabel)}</strong>${
+                    date ? ` &middot; ${escapeEmailHtml(date)}` : ""
+                  }
                 </div>
+                ${
+                  itemBodyHtml
+                    ? `<div class="dcc-prose" style="font-size:13px; color:#333333; line-height:1.45; word-break:break-word;">${itemBodyHtml}</div>`
+                    : ""
+                }
+                ${attHtml}
               </td>
             </tr>`);
         }
@@ -785,97 +776,93 @@ class EmailService {
       if (formattedDescription) {
         threadItems.push(`
           <tr>
-            <td>
-              <div style="background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid #64748b; border-radius:8px; overflow:hidden;">
-                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                  <tr>
-                    <td class="dcc-thread-card" style="padding:14px 18px;">
-                      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                        <tr>
-                          <td width="28" valign="middle" style="width:28px; vertical-align:middle;">
-                            ${renderAvatarCircle(getInitials(requesterDisplay), "#475569", 28)}
-                          </td>
-                          <td valign="middle" style="padding-left:10px; vertical-align:middle;">
-                            <div style="font-size:13px; font-weight:600; color:#0f172a; line-height:1.3;">
-                              ${escapeEmailHtml(requesterDisplay)}${renderPillBadge({
-                                label: "Original Request",
-                                bg: "#f1f5f9",
-                                color: "#475569",
-                                border: "#cbd5e1",
-                              })}
-                            </div>
-                            ${
-                              requesterDate
-                                ? `<div style="font-size:11px; color:#64748b; line-height:1.3; margin-top:1px;">${escapeEmailHtml(
-                                    requesterDate,
-                                  )}</div>`
-                                : ""
-                            }
-                          </td>
-                        </tr>
-                      </table>
-                      <div class="dcc-prose" style="padding-top:10px; font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
-                        ${formattedDescription}
-                      </div>
-                    </td>
-                  </tr>
-                </table>
+            <td style="padding:10px 0; border-top:1px solid #e5e7eb;">
+              <div style="font-size:12px; color:#6b7280; margin-bottom:4px; line-height:1.35;">
+                <strong style="color:#222222;">${escapeEmailHtml(requesterDisplay)}</strong>${
+                  requesterDate ? ` &middot; ${escapeEmailHtml(requesterDate)}` : ""
+                }
+              </div>
+              <div class="dcc-prose" style="font-size:13px; color:#333333; line-height:1.45; word-break:break-word;">
+                ${formattedDescription}
               </div>
             </td>
           </tr>`);
       }
 
-      const threadSeparatorRow = `
-        <tr>
-          <td height="10" style="height:10px; line-height:10px; font-size:0;">&nbsp;</td>
-        </tr>`;
+      const metadataHtml = showStatus
+        ? renderMetadataTable([
+            ["Ticket #", String(ticket.ticket_number || "")],
+            ["Status", String(ticket.status || "")],
+            ["Requester", requesterDisplay],
+            [
+              "Assignee",
+              ticket?.agents_user
+                ? `${ticket.agents_user.first_name || ""} ${ticket.agents_user.last_name || ""}`.trim() ||
+                  ticket.agents_user.email ||
+                  ""
+                : "",
+            ],
+          ])
+        : "";
 
       const belowCardHtml =
-        threadItems.length > 0
+        threadItems.length > 0 || metadataHtml
           ? `
-            <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.7px; color:#64748b; padding:0 2px 10px 2px;">
-              Ticket Thread
-            </div>
-            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-              ${threadItems.join(threadSeparatorRow)}
-            </table>`
+            ${
+              threadItems.length > 0
+                ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
+                    ${threadItems.join("")}
+                  </table>`
+                : ""
+            }
+            ${metadataHtml}`
+          : "";
+
+      const introLine =
+        showStatus || isInternalNote
+          ? `<div style="font-size:13px; color:#222222; margin:0 0 8px 0; line-height:1.45;">${
+              isInternalNote
+                ? `<strong>Internal note</strong> on Ticket #${escapeEmailHtml(
+                    ticket.ticket_number,
+                  )} by ${escapeEmailHtml(displayAgentName)}.`
+                : `${escapeEmailHtml(displayAgentName)} replied on Ticket #${escapeEmailHtml(
+                    ticket.ticket_number,
+                  )}.`
+            }</div>`
           : "";
 
       const bodySectionsHtml = `
         <tr>
-          <td class="dcc-card-body" style="padding:20px 22px; background-color:${noteBg};">
-            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-              <tr>
-                <td width="38" valign="middle" style="width:38px; vertical-align:middle;">
-                  ${renderAvatarCircle(getInitials(displayAgentName), accentColor, 38)}
-                </td>
-                <td valign="middle" style="padding-left:12px; vertical-align:middle;">
-                  <div style="font-size:14px; font-weight:700; color:#0f172a; line-height:1.3;">
-                    ${escapeEmailHtml(displayAgentName)}${rolePill}
-                  </div>
-                  ${
-                    currentDate
-                      ? `<div style="font-size:12px; color:#64748b; line-height:1.3; margin-top:2px;">${escapeEmailHtml(
-                          currentDate,
-                        )}</div>`
-                      : ""
-                  }
-                </td>
-              </tr>
-            </table>
-            ${
-              commentBodyHtml
-                ? `<div class="dcc-prose" style="padding-top:14px; font-size:14px; line-height:1.6; color:#1e293b; word-break:break-word;">${commentBodyHtml}</div>`
-                : ""
-            }
-            ${imageHtml || ""}
-            ${signatureHtml || ""}
-            ${!isInternalNote ? companyFooterHtml || "" : ""}
+          <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff;">
+            ${introLine}
+            <div style="padding:${introLine ? "10px 0 0 0; border-top:1px solid #e5e7eb;" : "0;"}">
+              ${
+                !showStatus && !isInternalNote
+                  ? `<div style="font-size:12px; color:#6b7280; margin-bottom:6px; line-height:1.35;">
+                      <strong style="color:#222222;">${escapeEmailHtml(displayAgentName)}</strong>${
+                        currentDate ? ` &middot; ${escapeEmailHtml(currentDate)}` : ""
+                      }
+                    </div>`
+                  : currentDate
+                    ? `<div style="font-size:11px; color:#6b7280; margin-bottom:6px; line-height:1.35;">${escapeEmailHtml(
+                        currentDate,
+                      )}</div>`
+                    : ""
+              }
+              ${
+                commentBodyHtml
+                  ? `<div class="dcc-prose" style="font-size:14px; line-height:1.5; color:#222222; word-break:break-word;">${commentBodyHtml}</div>`
+                  : ""
+              }
+              ${imageHtml || ""}
+              ${signatureHtml || ""}
+              ${!isInternalNote ? companyFooterHtml || "" : ""}
+            </div>
           </td>
         </tr>`;
 
       const cardFooterHtml = !isInternalNote
-        ? `Simply <strong style="color:#334155;">reply directly to this email</strong> to add comments or attachments to Ticket #${escapeEmailHtml(
+        ? `Reply directly to this email to add a comment to Ticket #${escapeEmailHtml(
             ticket.ticket_number,
           )}.`
         : "";
@@ -883,10 +870,6 @@ class EmailService {
       return renderEmailDocument({
         title: `Ticket #${ticket.ticket_number} - ${ticket.subject || "Support Ticket"}`,
         emailType: "ticket-comment",
-        accentColor,
-        ticketNumber: ticket.ticket_number,
-        subject: ticket.subject || "Support Ticket",
-        headerBadge: showStatus ? getStatusBadgeStyle(ticket.status) : null,
         bodySectionsHtml,
         cardFooterHtml,
         belowCardHtml,
@@ -945,21 +928,20 @@ class EmailService {
         throw new Error("Email transporter not available");
       }
       const config = await this.loadEmailConfiguration();
-      const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
-      const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
-      const fromEmail =
-        envFromEmail ||
-        config.from_email ||
-        config.username ||
-        process.env.SMTP_USERNAME ||
-        "";
-      const replyToEmail = envReplyTo || fromEmail;
+      const fromEmail = getOfficialSupportEmail({
+        dbFromEmail: config.from_email,
+        dbUsername: config.username,
+      });
+      const replyToEmail = getOfficialReplyToEmail({
+        fromEmail,
+        dbUsername: config.username,
+      });
       const fromName = (
         config.from_name || "Doubleclick Consulting Limited"
       ).replace(/[\r\n"]+/g, "");
       const domain = fromEmail.includes("@")
         ? fromEmail.split("@")[1]
-        : "dcctz.com";
+        : "doubleclick.co.tz";
 
       const subject = `Ticket Created: ${ticket.subject} [#${ticket.ticket_number}]`;
 
@@ -971,12 +953,21 @@ class EmailService {
       // For new tickets, this will be the thread starter
       const threadId = ticket.email_thread_id || newMessageId;
 
-      const htmlContent = await this.ticketCreationEmailTemplate(ticket);
+      const htmlContent = sanitizeCustomerFacingEmailContent(
+        await this.ticketCreationEmailTemplate(ticket),
+        config.username,
+      );
+
+      const safeAllowedTo = stripInternalMailboxEmails(allowedTo, config.username);
+      const safeAllowedCc = stripInternalMailboxEmails(allowedCc, config.username);
+      if (safeAllowedTo.length === 0 && safeAllowedCc.length === 0) {
+        return null;
+      }
 
       const mailOptions: any = {
         from: `"${fromName}" <${fromEmail}>`,
         replyTo: replyToEmail,
-        to: allowedTo,
+        to: safeAllowedTo.length > 0 ? safeAllowedTo : safeAllowedCc,
         subject,
         html: htmlContent,
         messageId: newMessageId,
@@ -991,8 +982,8 @@ class EmailService {
       };
 
       // If ticket has CC users in ALLOWED_TICKET_EMAILS, include them
-      if (allowedCc.length > 0) {
-        mailOptions.cc = allowedCc;
+      if (safeAllowedTo.length > 0 && safeAllowedCc.length > 0) {
+        mailOptions.cc = safeAllowedCc;
       }
 
       await this.transporter.sendMail(mailOptions);
@@ -1018,11 +1009,8 @@ class EmailService {
 
     const descriptionBlock = formattedDescription
       ? `
-        <div style="margin-top:14px; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
-          <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b; margin-bottom:6px;">
-            Request Details
-          </div>
-          <div class="dcc-prose" style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
+        <div style="margin-top:10px; padding-top:10px; border-top:1px solid #e5e7eb;">
+          <div class="dcc-prose" style="font-size:13px; color:#333333; line-height:1.45; word-break:break-word;">
             ${formattedDescription}
           </div>
         </div>`
@@ -1030,15 +1018,13 @@ class EmailService {
 
     const bodySectionsHtml = `
       <tr>
-        <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff;">
-          <div style="font-size:14px; line-height:1.6; color:#1e293b;">
-            <p style="margin:0 0 10px 0;">Your support ticket <strong>#${escapeEmailHtml(
-              ticket.ticket_number,
-            )}</strong> has been created${
-              ticketDate ? ` on ${escapeEmailHtml(ticketDate)}` : ""
-            }.</p>
-            <p style="margin:0; color:#475569;">Our support team has received your request and will respond shortly.</p>
-          </div>
+        <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:14px; line-height:1.5; color:#222222;">
+          <p style="margin:0 0 6px 0;">Your support ticket <strong>#${escapeEmailHtml(
+            ticket.ticket_number,
+          )}</strong> has been created${
+            ticketDate ? ` on ${escapeEmailHtml(ticketDate)}` : ""
+          }.</p>
+          <p style="margin:0; color:#444444;">Our support team has received your request and will respond shortly.</p>
           ${descriptionBlock}
         </td>
       </tr>`;
@@ -1046,14 +1032,10 @@ class EmailService {
     return renderEmailDocument({
       title: `Support Ticket Created - #${ticket.ticket_number}`,
       emailType: "ticket-created",
-      accentColor: "#2563eb",
-      ticketNumber: ticket.ticket_number,
-      subject: ticket.subject || "Support Ticket",
-      headerBadge: getStatusBadgeStyle(ticket.status),
       bodySectionsHtml,
-      cardFooterHtml: `Simply <strong style="color:#334155;">reply directly to this email</strong> with additional details. Keep <strong style="color:#334155;">[#${escapeEmailHtml(
+      cardFooterHtml: `Reply directly to this email with additional details. Keep [#${escapeEmailHtml(
         ticket.ticket_number,
-      )}]</strong> in the subject line.`,
+      )}] in the subject line.`,
     });
   }
 
@@ -1337,22 +1319,20 @@ class EmailService {
       }
 
       const config = await this.loadEmailConfiguration();
-      const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
-      const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
-      const fromEmail =
-        envFromEmail ||
-        config.from_email ||
-        config.username ||
-        process.env.SMTP_FROM_EMAIL ||
-        process.env.SMTP_USERNAME ||
-        "";
-      const replyToEmail = envReplyTo || fromEmail;
+      const fromEmail = getOfficialSupportEmail({
+        dbFromEmail: config.from_email,
+        dbUsername: config.username,
+      });
+      const replyToEmail = getOfficialReplyToEmail({
+        fromEmail,
+        dbUsername: config.username,
+      });
       const fromName = (
         config.from_name || "Doubleclick Consulting Limited"
       ).replace(/[\r\n"]+/g, "");
       const domain = fromEmail.includes("@")
         ? fromEmail.split("@")[1]
-        : "dcctz.com";
+        : "doubleclick.co.tz";
       const systemMessageId = `<dcc-system-${Date.now()}-${crypto.randomBytes(6).toString("hex")}@${domain}>`;
 
       await this.transporter.sendMail({
@@ -1360,7 +1340,7 @@ class EmailService {
         replyTo: replyToEmail,
         to: recipients,
         subject: options.subject,
-        html: options.html,
+        html: sanitizeCustomerFacingEmailContent(options.html, config.username),
         messageId: systemMessageId,
         ...(options.text ? { text: options.text } : {}),
         headers: {

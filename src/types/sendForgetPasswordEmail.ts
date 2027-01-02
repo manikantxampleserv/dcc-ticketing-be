@@ -1,6 +1,10 @@
 import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { PrismaClient } from "@prisma/client";
+import {
+  getOfficialReplyToEmail,
+  getOfficialSupportEmail,
+} from "../utils/supportEmail";
 
 const prisma = new PrismaClient();
 
@@ -41,15 +45,16 @@ export async function sendSystemEmail({
     },
   });
 
-  const fromEmail = (
-    process.env.SMTP_FROM_EMAIL ||
-    process.env.SMTP_USERNAME ||
-    ""
-  ).trim();
-  const replyToEmail = (process.env.SMTP_REPLY_TO || fromEmail).trim();
+  const fromEmail = getOfficialSupportEmail({
+    dbUsername: process.env.SMTP_USERNAME,
+  });
+  const replyToEmail = getOfficialReplyToEmail({
+    fromEmail,
+    dbUsername: process.env.SMTP_USERNAME,
+  });
   const domain = fromEmail.includes("@")
     ? fromEmail.split("@")[1]
-    : "dcctz.com";
+    : "doubleclick.co.tz";
   const systemMessageId = `<dcc-reset-${Date.now()}-${crypto.randomBytes(6).toString("hex")}@${domain}>`;
 
   await transporter.sendMail({

@@ -6,6 +6,7 @@ import {
   formatEmailDate,
   formatEmailFragmentHtml,
   renderEmailDocument,
+  renderMetadataTable,
 } from "../../utils/emailTemplate";
 import {
   getGroupPurposeDefinition,
@@ -221,9 +222,25 @@ class GroupNotificationService {
       const supportLevel =
         payload.supportLevel || ticketRecord?.support_level_id || "";
 
+      const custLabel =
+        customerName && customerEmail && customerName !== customerEmail
+          ? `${customerName} (${customerEmail})`
+          : customerName || customerEmail;
+      const agentLabel =
+        assignedAgentName &&
+        assignedAgentEmail &&
+        assignedAgentName !== assignedAgentEmail
+          ? `${assignedAgentName} (${assignedAgentEmail})`
+          : assignedAgentName || assignedAgentEmail;
+      const actorLabel =
+        payload.performedByName &&
+        payload.performedByEmail &&
+        payload.performedByName !== payload.performedByEmail
+          ? `${payload.performedByName} (${payload.performedByEmail})`
+          : payload.performedByName || payload.performedByEmail || "";
+
       const summaryRows: Array<[string, string]> = [];
-      if (ticketNumber) summaryRows.push(["Ticket", `#${ticketNumber}`]);
-      if (ticketSubject) summaryRows.push(["Subject", ticketSubject]);
+      if (ticketNumber) summaryRows.push(["Ticket #", String(ticketNumber)]);
       if (status) {
         summaryRows.push([
           "Status",
@@ -231,6 +248,12 @@ class GroupNotificationService {
             ? `${payload.previousStatus} → ${status}`
             : status,
         ]);
+      }
+      if (custLabel) summaryRows.push(["Requester", custLabel]);
+      if (agentLabel) {
+        summaryRows.push(["Assignee", agentLabel]);
+      } else if (purpose === "ticket_created") {
+        summaryRows.push(["Assignee", "Unassigned"]);
       }
       if (priority) {
         summaryRows.push([
@@ -240,35 +263,14 @@ class GroupNotificationService {
             : priority,
         ]);
       }
-      if (customerName || customerEmail) {
-        const custLabel =
-          customerName && customerEmail && customerName !== customerEmail
-            ? `${customerName} (${customerEmail})`
-            : customerName || customerEmail;
-        summaryRows.push(["Customer", custLabel]);
-      }
-      if (assignedAgentName || assignedAgentEmail) {
-        const agentLabel =
-          assignedAgentName &&
-          assignedAgentEmail &&
-          assignedAgentName !== assignedAgentEmail
-            ? `${assignedAgentName} (${assignedAgentEmail})`
-            : assignedAgentName || assignedAgentEmail;
-        summaryRows.push(["Assigned To", agentLabel]);
-      } else if (purpose === "ticket_created") {
-        summaryRows.push(["Assigned To", "Unassigned"]);
-      }
       if (supportType) summaryRows.push(["Support Type", supportType]);
       if (supportLevel) summaryRows.push(["Support Level", String(supportLevel)]);
-      if (source) summaryRows.push(["Source", source]);
-      if (payload.performedByName || payload.performedByEmail) {
-        const actorLabel =
-          payload.performedByName &&
-          payload.performedByEmail &&
-          payload.performedByName !== payload.performedByEmail
-            ? `${payload.performedByName} (${payload.performedByEmail})`
-            : payload.performedByName || payload.performedByEmail || "";
-        if (actorLabel) summaryRows.push(["Action By", actorLabel]);
+      if (source) summaryRows.push(["Channel", source]);
+      if (
+        actorLabel &&
+        actorLabel.toLowerCase() !== custLabel.toLowerCase()
+      ) {
+        summaryRows.push(["Action By", actorLabel]);
       }
       if (payload.remarks) summaryRows.push(["Remarks", payload.remarks]);
       if (Array.isArray(payload.extraFields)) {
@@ -278,22 +280,8 @@ class GroupNotificationService {
           }
         }
       }
-      summaryRows.push(["Event Time", formatEmailDate(new Date()) || new Date().toISOString()]);
 
-      const summaryRowsHtml = summaryRows
-        .map(
-          ([label, val]) => `
-            <tr>
-              <td style="padding:5px 0; font-size:13px; color:#64748b; width:120px; vertical-align:top;">${escapeEmailHtml(
-                label,
-              )}</td>
-              <td style="padding:5px 0; font-size:13px; color:#0f172a; font-weight:600; vertical-align:top; word-break:break-word;">${escapeEmailHtml(
-                val,
-              )}</td>
-            </tr>`,
-        )
-        .join("");
-
+      const eventTime = formatEmailDate(new Date());
       const rawDetails =
         payload.detailsHtml ||
         payload.detailsText ||
@@ -301,13 +289,20 @@ class GroupNotificationService {
           ? ticketRecord?.description || ticketRecord?.email_body_text
           : "");
       const formattedDetailsHtml = formatEmailFragmentHtml(rawDetails);
+      const detailsAuthor = actorLabel || custLabel || "";
       const detailsBlock = formattedDetailsHtml
         ? `
-          <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid ${purposeDef.accentColor}; border-radius:8px;">
-            <div style="margin:0 0 6px 0; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b;">
-              Details
-            </div>
-            <div class="dcc-prose" style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
+          <div style="margin:8px 0 0 0; padding:10px 0 0 0; border-top:1px solid #e5e7eb;">
+            ${
+              detailsAuthor || eventTime
+                ? `<div style="font-size:12px; color:#6b7280; margin-bottom:4px; line-height:1.35;">
+                    ${detailsAuthor ? `<strong style="color:#222222;">${escapeEmailHtml(detailsAuthor)}</strong>` : ""}${
+                      detailsAuthor && eventTime ? " &middot; " : ""
+                    }${eventTime ? escapeEmailHtml(eventTime) : ""}
+                  </div>`
+                : ""
+            }
+            <div class="dcc-prose" style="font-size:13px; color:#222222; line-height:1.45; word-break:break-word;">
               ${formattedDetailsHtml}
             </div>
           </div>`
@@ -325,29 +320,19 @@ class GroupNotificationService {
 
       const bodySectionsHtml = `
         <tr>
-          <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
-            <div style="margin:0 0 14px 0; padding:8px 12px; background-color:#f1f5f9; border:1px solid #e2e8f0; border-radius:8px; font-size:12px; color:#334155;">
-              <strong>Group:</strong> ${escapeEmailHtml(group.group_name)} &nbsp;&bull;&nbsp;
-              <strong>Purpose:</strong> ${escapeEmailHtml(purposeDef.label)}
-            </div>
-            <p style="margin:0 0 14px 0; font-size:14px; color:#0f172a;">
+          <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:13px; line-height:1.5; color:#222222;">
+            <p style="margin:0; font-size:13px; color:#222222;">
               ${escapeEmailHtml(actionSummary)}
             </p>
-            <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                ${summaryRowsHtml}
-              </table>
-            </div>
             ${detailsBlock}
-            ${
-              viewTicketUrl
-                ? `<a href="${escapeEmailHtml(
-                    viewTicketUrl,
-                  )}" style="display:inline-block; background-color:${purposeDef.accentColor}; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket</a>`
-                : ""
-            }
           </td>
         </tr>`;
+
+      const cardFooterHtml = viewTicketUrl
+        ? `Notification for ${escapeEmailHtml(group.group_name)} &middot; <a href="${escapeEmailHtml(
+            viewTicketUrl,
+          )}" style="color:#1a73e8; text-decoration:underline;">View ticket</a>`
+        : `Notification for ${escapeEmailHtml(group.group_name)}.`;
 
       const emailSubject = ticketNumber
         ? `[${purposeDef.label}] Ticket #${ticketNumber}: ${ticketSubject}`
@@ -356,19 +341,9 @@ class GroupNotificationService {
       const html = renderEmailDocument({
         title: emailSubject,
         emailType: `group-${purpose}`,
-        accentColor: purposeDef.accentColor,
-        ticketNumber: ticketNumber || undefined,
-        subject: ticketSubject,
-        headerBadge: {
-          label: purposeDef.badgeLabel,
-          bg: purposeDef.badgeBg,
-          color: purposeDef.badgeColor,
-          border: purposeDef.badgeBorder,
-        },
         bodySectionsHtml,
-        cardFooterHtml: `You received this email because you are a member of the <strong>${escapeEmailHtml(
-          group.group_name,
-        )}</strong> notification group (${escapeEmailHtml(purposeDef.label)}).`,
+        cardFooterHtml,
+        belowCardHtml: renderMetadataTable(summaryRows),
       });
 
       const sent = await emailService.sendDirectEmail({

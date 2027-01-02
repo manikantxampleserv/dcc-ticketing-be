@@ -3,6 +3,7 @@ import {
   authenticateToken,
   requireAdmin,
   requireDeletedTicketsAccess,
+  requireSuspendedTicketsAccess,
 } from "../../middlewares/auth";
 import { validate } from "../../middlewares/validate";
 import {
@@ -86,6 +87,24 @@ router.delete(
   requireAdmin,
   validate,
   ticketController.deleteTicket,
+);
+router.get(
+  "/suspended-tickets",
+  authenticateToken,
+  requireSuspendedTicketsAccess,
+  ticketController.getSuspendedTickets,
+);
+router.post(
+  "/suspended-tickets/recover",
+  authenticateToken,
+  requireSuspendedTicketsAccess,
+  ticketController.recoverSuspendedTickets,
+);
+router.delete(
+  "/suspended-tickets/permanent",
+  authenticateToken,
+  requireSuspendedTicketsAccess,
+  ticketController.permanentlyDeleteSuspendedTickets,
 );
 router.get(
   "/deleted-tickets",

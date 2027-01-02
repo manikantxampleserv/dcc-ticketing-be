@@ -224,7 +224,7 @@ function formatUserSignatureHtml(signature) {
     if (!contentHtml)
         return "";
     return `
-    <div class="dcc-signature" style="margin-top:16px; padding-top:12px; border-top:1px dashed #e2e8f0; font-size:13px; color:#475569; line-height:1.45;">
+    <div class="dcc-signature" style="margin-top:10px; padding-top:8px; border-top:1px solid #e5e7eb; font-size:13px; color:#444444; line-height:1.4;">
       ${contentHtml}
     </div>
   `;
@@ -237,7 +237,7 @@ function formatCompanyFooterHtml(footer) {
     if (!contentHtml)
         return "";
     return `
-    <div class="dcc-footer" style="margin-top:8px; padding-top:8px; border-top:1px solid #e2e8f0; font-size:11px; color:#64748b; line-height:1.5;">
+    <div class="dcc-footer" style="margin-top:8px; padding-top:6px; border-top:1px solid #e5e7eb; font-size:11px; color:#6b7280; line-height:1.4;">
       ${contentHtml}
     </div>
   `;

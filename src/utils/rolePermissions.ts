@@ -81,6 +81,12 @@ export const APP_SECTIONS: AppSectionDefinition[] = [
     routes: ["/group-by"],
   },
   {
+    key: "suspended-tickets",
+    label: "Suspended Tickets",
+    description: "View, recover, and permanently delete suspended (Spam) tickets",
+    routes: ["/suspended-tickets"],
+  },
+  {
     key: "deleted-tickets",
     label: "Deleted Tickets",
     description: "View, restore, and permanently delete soft-deleted tickets",

@@ -140,7 +140,7 @@ export async function uploadFile(
     uploadAuthToken: authorizationToken,
     fileName,
     data: fileBuffer,
-    mime: mimeType,
+    mime: mimeType || "application/octet-stream",
   });
 
   return `${process.env.BACKBLAZE_BUCKET_URL}/${fileName}`;

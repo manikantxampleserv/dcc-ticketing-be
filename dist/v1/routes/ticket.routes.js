@@ -39,6 +39,9 @@ router.get("/ticket-for-customer", auth_1.authenticateToken, ticketController_co
 router.get("/ticket-list", auth_1.authenticateToken, ticketController_controller_1.ticketController.getListTicket);
 router.get("/ticket-unsolved-by-user", auth_1.authenticateToken, ticketController_controller_1.ticketController.getUnsolvedTicketsByUser);
 router.delete("/ticket", auth_1.authenticateToken, auth_1.requireAdmin, validate_1.validate, ticketController_controller_1.ticketController.deleteTicket);
+router.get("/suspended-tickets", auth_1.authenticateToken, auth_1.requireSuspendedTicketsAccess, ticketController_controller_1.ticketController.getSuspendedTickets);
+router.post("/suspended-tickets/recover", auth_1.authenticateToken, auth_1.requireSuspendedTicketsAccess, ticketController_controller_1.ticketController.recoverSuspendedTickets);
+router.delete("/suspended-tickets/permanent", auth_1.authenticateToken, auth_1.requireSuspendedTicketsAccess, ticketController_controller_1.ticketController.permanentlyDeleteSuspendedTickets);
 router.get("/deleted-tickets", auth_1.authenticateToken, auth_1.requireDeletedTicketsAccess, ticketController_controller_1.ticketController.getDeletedTickets);
 router.post("/deleted-tickets/restore", auth_1.authenticateToken, auth_1.requireDeletedTicketsAccess, ticketController_controller_1.ticketController.restoreTicket);
 router.delete("/deleted-tickets/permanent", auth_1.authenticateToken, auth_1.requireDeletedTicketsAccess, ticketController_controller_1.ticketController.permanentlyDeleteTicket);

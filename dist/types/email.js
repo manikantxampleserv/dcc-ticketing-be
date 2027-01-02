@@ -1780,7 +1780,7 @@ class SimpleEmailTicketSystem {
                             ? (0, emailImageExtractor_1.replaceBase64ImagesWithUrls)(body, (existingTicket === null || existingTicket === void 0 ? void 0 : existingTicket.ticket_number) || inboundRef, inlineFolder)
                             : Promise.resolve(null),
                         hasRawAttachments
-                            ? this.processEmailAttachments(email, existingTicket === null || existingTicket === void 0 ? void 0 : existingTicket.ticket_number, { attachmentFolder, inlineFolder })
+                            ? this.processEmailAttachments(email, existingTicket === null || existingTicket === void 0 ? void 0 : existingTicket.ticket_number, { attachmentFolder, inlineFolder }, body)
                             : Promise.resolve({ attachments: [], cidUrlMap: {} }),
                     ]);
                     if (base64Result) {
@@ -2068,46 +2068,84 @@ class SimpleEmailTicketSystem {
             }
         });
     }
-    processEmailAttachments(email, ticketNumber, folders) {
-        return __awaiter(this, void 0, void 0, function* () {
+    inferExtensionFromMime(mimeType) {
+        const map = {
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/png": ".png",
+            "image/gif": ".gif",
+            "image/webp": ".webp",
+            "image/bmp": ".bmp",
+            "image/tiff": ".tif",
+            "image/svg+xml": ".svg",
+            "application/pdf": ".pdf",
+            "application/msword": ".doc",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+            "application/vnd.ms-excel": ".xls",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+            "application/vnd.ms-powerpoint": ".ppt",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+            "application/zip": ".zip",
+            "application/x-rar-compressed": ".rar",
+            "application/x-7z-compressed": ".7z",
+            "application/json": ".json",
+            "application/xml": ".xml",
+            "text/plain": ".txt",
+            "text/csv": ".csv",
+            "text/html": ".html",
+            "message/rfc822": ".eml",
+        };
+        return map[mimeType.toLowerCase()] || "";
+    }
+    processEmailAttachments(email_1, ticketNumber_1, folders_1) {
+        return __awaiter(this, arguments, void 0, function* (email, ticketNumber, folders, htmlBody = "") {
             const attachments = [];
             const cidUrlMap = {};
             try {
                 if (email.attachments && email.attachments.length > 0) {
                     console.log(`📎 Processing ${email.attachments.length} attachment(s)`);
-                    const maxSize = parseInt(process.env.MAX_ATTACHMENT_SIZE || "10485760", 10);
-                    yield Promise.all(email.attachments.map((attachment) => attachmentUploadLimit(() => __awaiter(this, void 0, void 0, function* () {
+                    const maxSize = parseInt(process.env.MAX_ATTACHMENT_SIZE || "26214400", 10);
+                    const allowedInlineMimes = new Set([
+                        "image/jpeg",
+                        "image/jpg",
+                        "image/png",
+                        "image/gif",
+                        "image/webp",
+                    ]);
+                    yield Promise.all(email.attachments.map((attachment, idx) => attachmentUploadLimit(() => __awaiter(this, void 0, void 0, function* () {
                         var _a, _b;
                         try {
-                            const isInlineCid = Boolean(attachment.cid) &&
-                                attachment.contentDisposition === "inline";
                             const mimeLower = (attachment.contentType || "")
                                 .trim()
                                 .toLowerCase();
-                            const allowedInlineMimes = new Set([
-                                "image/jpeg",
-                                "image/jpg",
-                                "image/png",
-                                "image/gif",
-                                "image/webp",
-                            ]);
-                            if (isInlineCid) {
-                                if (!allowedInlineMimes.has(mimeLower)) {
-                                    console.warn(`❌ Skipping disallowed inline attachment type: ${attachment.filename} (${mimeLower})`);
-                                    return;
-                                }
-                            }
-                            else if (!this.isAllowedFileType(attachment.filename || "", attachment.contentType || "")) {
-                                console.warn(`❌ Skipping disallowed file type: ${attachment.filename}`);
-                                return;
-                            }
+                            const effectiveMime = mimeLower || "application/octet-stream";
+                            const rawCid = String(attachment.cid || "")
+                                .trim()
+                                .replace(/^<|>$/g, "");
+                            const escapedCid = rawCid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                            const isReferencedInBody = Boolean(rawCid) &&
+                                Boolean(htmlBody) &&
+                                new RegExp(`cid:${escapedCid}`, "i").test(htmlBody);
+                            // Only treat as inline-embedded if the HTML body references its cid
+                            // and it is a renderable image; otherwise preserve it as a downloadable attachment.
+                            const isInlineCid = isReferencedInBody &&
+                                (attachment.contentDisposition === "inline" ||
+                                    attachment.related === true) &&
+                                allowedInlineMimes.has(mimeLower);
                             const actualSize = Math.max(Number(attachment.size) || 0, ((_a = attachment.content) === null || _a === void 0 ? void 0 : _a.length) || 0);
                             if (actualSize > maxSize) {
-                                console.warn(`❌ Skipping oversized file: ${attachment.filename} (${actualSize} bytes)`);
+                                console.warn(`❌ Skipping oversized file: ${attachment.filename} (${actualSize} bytes > ${maxSize} bytes)`);
                                 return;
                             }
-                            const uniquePrefix = `${Date.now()}_${crypto_1.default.randomBytes(3).toString("hex")}`;
-                            const sanitizedName = (attachment.filename || "unknown").replace(/[^a-zA-Z0-9.-]/g, "_");
+                            if (!attachment.content || attachment.content.length === 0) {
+                                console.warn(`⏭️ Skipping empty attachment: ${attachment.filename || `attachment_${idx + 1}`}`);
+                                return;
+                            }
+                            const inferredExt = this.inferExtensionFromMime(effectiveMime);
+                            const originalName = String(attachment.filename || "").trim() ||
+                                `attachment_${idx + 1}${inferredExt}`;
+                            const uniquePrefix = `${Date.now()}_${idx}_${crypto_1.default.randomBytes(3).toString("hex")}`;
+                            const sanitizedName = originalName.replace(/[^a-zA-Z0-9._-]+/g, "_");
                             const targetFolder = isInlineCid
                                 ? (folders === null || folders === void 0 ? void 0 : folders.inlineFolder) ||
                                     (ticketNumber
@@ -2118,16 +2156,16 @@ class SimpleEmailTicketSystem {
                                         ? (0, blackbaze_1.buildBackblazeFolder)("ticket-attachment", ticketNumber)
                                         : (0, blackbaze_1.buildBackblazeFolder)("email-inbound-attachment", "general"));
                             const fileName = `${targetFolder}/${uniquePrefix}_${sanitizedName}`;
-                            const fileUrl = yield (0, blackbaze_1.uploadFile)(attachment.content, fileName, attachment.contentType || "application/octet-stream");
-                            if (isInlineCid && attachment.cid) {
-                                cidUrlMap[attachment.cid] = fileUrl;
+                            const fileUrl = yield (0, blackbaze_1.uploadFile)(attachment.content, fileName, effectiveMime);
+                            if (isInlineCid && rawCid) {
+                                cidUrlMap[rawCid] = fileUrl;
                                 return;
                             }
                             attachments.push({
-                                originalName: attachment.filename || "unknown",
+                                originalName,
                                 fileName,
                                 fileUrl,
-                                mimeType: attachment.contentType || "application/octet-stream",
+                                mimeType: effectiveMime,
                                 size: attachment.size || ((_b = attachment.content) === null || _b === void 0 ? void 0 : _b.length) || 0,
                                 uploadedAt: new Date(),
                             });
@@ -2363,43 +2401,8 @@ class SimpleEmailTicketSystem {
             }
         });
     }
-    isAllowedFileType(filename, mimeType) {
-        const allowedExtensions = [
-            ".jpg",
-            ".jpeg",
-            ".png",
-            ".gif",
-            ".pdf",
-            ".doc",
-            ".docx",
-            ".txt",
-            ".zip",
-            ".xlsx",
-            ".pptx",
-            ".csv",
-        ];
-        const allowedMimeTypes = [
-            "image/jpeg",
-            "image/png",
-            "image/gif",
-            "application/pdf",
-            "application/msword",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "text/plain",
-            "application/zip",
-            "application/vnd.ms-excel",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "application/vnd.ms-powerpoint",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            "text/csv",
-        ];
-        const extension = path_1.default.extname(filename).toLowerCase();
-        const normalizedMime = (mimeType || "").trim().toLowerCase();
-        const extAllowed = allowedExtensions.includes(extension);
-        const mimeAllowed = allowedMimeTypes.includes(normalizedMime) ||
-            normalizedMime === "application/octet-stream" ||
-            normalizedMime === "";
-        return extAllowed && mimeAllowed;
+    isAllowedFileType(_filename, _mimeType) {
+        return true;
     }
     cleanSubject(subject) {
         return (subject

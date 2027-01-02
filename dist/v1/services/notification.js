@@ -263,70 +263,49 @@ class NotificationService {
                 if (directEmails.length > 0) {
                     const baseUrl = (process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
                     const viewTicketUrl = baseUrl ? `${baseUrl}/tickets/${ticketId}` : "";
-                    const accentColor = isCustomerReply ? "#0284c7" : "#0d9488";
                     const badgeLabel = isCustomerReply
                         ? "CUSTOMER REPLY"
                         : isInternal
                             ? "INTERNAL NOTE"
                             : "NEW COMMENT";
-                    const badgeBg = isCustomerReply ? "#e0f2fe" : isInternal ? "#fef3c7" : "#ccfbf1";
-                    const badgeColor = isCustomerReply ? "#0369a1" : isInternal ? "#b45309" : "#0f766e";
-                    const badgeBorder = isCustomerReply ? "#bae6fd" : isInternal ? "#fde68a" : "#99f6e4";
                     const assignmentLabel = assignedAgentId > 0 ? "Assigned" : "Unassigned";
                     const formattedDetails = (0, emailTemplate_1.formatEmailFragmentHtml)(commentText || "");
+                    const eventTime = (0, emailTemplate_1.formatEmailDate)(new Date());
                     const summaryRows = [
-                        ["Ticket", `#${ticketNumber}`],
-                        ["Subject", (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"],
-                        ["From", safeAuthor],
-                        ...(isFromSpam ? [["Folder", "Spam"]] : []),
-                        ["Assignment", assignmentLabel],
+                        ["Ticket #", String(ticketNumber)],
                         ...((ticket === null || ticket === void 0 ? void 0 : ticket.status) ? [["Status", String(ticket.status)]] : []),
-                        ["Time", (0, emailTemplate_1.formatEmailDate)(new Date()) || new Date().toISOString()],
+                        ["Assignee", assignmentLabel],
+                        ...(isFromSpam ? [["Folder", "Spam"]] : []),
                     ];
-                    const summaryHtml = summaryRows
-                        .map(([label, val]) => `
-              <tr>
-                <td style="padding:5px 0; font-size:13px; color:#64748b; width:110px; vertical-align:top;">${(0, emailTemplate_1.escapeEmailHtml)(label)}</td>
-                <td style="padding:5px 0; font-size:13px; color:#0f172a; font-weight:600; vertical-align:top; word-break:break-word;">${(0, emailTemplate_1.escapeEmailHtml)(val)}</td>
-              </tr>`)
-                        .join("");
                     const html = (0, emailTemplate_1.renderEmailDocument)({
                         title: `${title} - ${(ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"}`,
                         emailType: "ticket-new-comment",
-                        accentColor,
-                        ticketNumber: String(ticketNumber),
-                        subject: (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket",
-                        headerBadge: {
-                            label: badgeLabel,
-                            bg: badgeBg,
-                            color: badgeColor,
-                            border: badgeBorder,
-                        },
                         bodySectionsHtml: `
             <tr>
-              <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
-                <p style="margin:0 0 14px 0; font-size:14px; color:#0f172a;">${(0, emailTemplate_1.escapeEmailHtml)(title)}.</p>
-                <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
-                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                    ${summaryHtml}
-                  </table>
-                </div>
+              <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:13px; line-height:1.5; color:#222222;">
+                <p style="margin:0; font-size:13px; color:#222222;">${(0, emailTemplate_1.escapeEmailHtml)(title)}.</p>
                 ${formattedDetails
-                            ? `<div style="margin:0 0 16px 0; padding:12px 14px; background-color:#ffffff; border:1px solid #e2e8f0; border-left:3px solid ${accentColor}; border-radius:8px;">
-                        <div style="margin:0 0 6px 0; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b;">Message</div>
-                        <div class="dcc-prose" style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">${formattedDetails}</div>
+                            ? `<div style="margin:8px 0 0 0; padding:10px 0 0 0; border-top:1px solid #e5e7eb;">
+                        <div style="font-size:12px; color:#6b7280; margin-bottom:4px; line-height:1.35;">
+                          <strong style="color:#222222;">${(0, emailTemplate_1.escapeEmailHtml)(safeAuthor)}</strong>${eventTime ? ` &middot; ${(0, emailTemplate_1.escapeEmailHtml)(eventTime)}` : ""}
+                        </div>
+                        <div class="dcc-prose" style="font-size:13px; color:#222222; line-height:1.45; word-break:break-word;">${formattedDetails}</div>
                       </div>`
-                            : ""}
-                ${viewTicketUrl
-                            ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(viewTicketUrl)}" style="display:inline-block; background-color:${accentColor}; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket</a>`
                             : ""}
               </td>
             </tr>`,
-                        cardFooterHtml: "You received this email as an assigned agent, mentioned user, Admin, or Head Support member.",
+                        cardFooterHtml: viewTicketUrl
+                            ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(viewTicketUrl)}" style="color:#1a73e8; text-decoration:underline;">View ticket</a>`
+                            : "",
+                        belowCardHtml: (0, emailTemplate_1.renderMetadataTable)(summaryRows),
                     });
+                    const ticketSubject = ((ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket").trim() || "Support Ticket";
+                    const emailSubject = isCustomerReply || isInternal
+                        ? `[${badgeLabel}] Ticket #${ticketNumber}: ${ticketSubject}`
+                        : `[Double Click Consulting] ${ticketSubject}`;
                     yield sendEmailComment_1.default.sendDirectEmail({
                         to: directEmails,
-                        subject: `[${badgeLabel}] Ticket #${ticketNumber}: ${(ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"}`,
+                        subject: emailSubject,
                         html,
                         headers: {
                             "X-Notification-Type": "new_comment",
@@ -406,22 +385,14 @@ class NotificationService {
                     const baseUrl = (process.env.FRONTEND_URL || "").trim().replace(/\/+$/, "");
                     const viewTicketUrl = baseUrl ? `${baseUrl}/tickets/${ticketId}` : "";
                     const isUnassigned = actionType === "unassigned";
-                    const accentColor = isUnassigned ? "#d97706" : "#4f46e5";
                     const badgeLabel = isUnassigned
                         ? "UNASSIGNED"
                         : actionType === "reassigned"
                             ? "REASSIGNED"
                             : "ASSIGNED";
-                    const badgeBg = isUnassigned ? "#fef3c7" : "#e0e7ff";
-                    const badgeColor = isUnassigned ? "#b45309" : "#4338ca";
-                    const badgeBorder = isUnassigned ? "#fde68a" : "#c7d2fe";
                     const summaryRows = [
-                        ["Ticket", `#${ticketNumber}`],
-                        ["Subject", (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket"],
-                        [
-                            "Assigned To",
-                            isUnassigned ? "Unassigned" : safeNewAgent,
-                        ],
+                        ["Ticket #", String(ticketNumber)],
+                        ["Assignee", isUnassigned ? "Unassigned" : safeNewAgent],
                         ...(previousAgentName && actionType !== "assigned"
                             ? [["Previous Agent", safePrevAgent]]
                             : []),
@@ -429,42 +400,20 @@ class NotificationService {
                         ...(reason && reason.trim()
                             ? [["Reason", reason.trim()]]
                             : []),
-                        ["Time", (0, emailTemplate_1.formatEmailDate)(new Date()) || new Date().toISOString()],
                     ];
-                    const summaryHtml = summaryRows
-                        .map(([label, val]) => `
-              <tr>
-                <td style="padding:5px 0; font-size:13px; color:#64748b; width:116px; vertical-align:top;">${(0, emailTemplate_1.escapeEmailHtml)(label)}</td>
-                <td style="padding:5px 0; font-size:13px; color:#0f172a; font-weight:600; vertical-align:top; word-break:break-word;">${(0, emailTemplate_1.escapeEmailHtml)(val)}</td>
-              </tr>`)
-                        .join("");
                     const html = (0, emailTemplate_1.renderEmailDocument)({
                         title: `[${badgeLabel}] Ticket #${ticketNumber}`,
                         emailType: "ticket-assignment",
-                        accentColor,
-                        ticketNumber: String(ticketNumber),
-                        subject: (ticket === null || ticket === void 0 ? void 0 : ticket.subject) || "Support Ticket",
-                        headerBadge: {
-                            label: badgeLabel,
-                            bg: badgeBg,
-                            color: badgeColor,
-                            border: badgeBorder,
-                        },
                         bodySectionsHtml: `
             <tr>
-              <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
-                <p style="margin:0 0 14px 0; font-size:14px; color:#0f172a;">${(0, emailTemplate_1.escapeEmailHtml)(message)}</p>
-                <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
-                  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                    ${summaryHtml}
-                  </table>
-                </div>
-                ${viewTicketUrl
-                            ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(viewTicketUrl)}" style="display:inline-block; background-color:${accentColor}; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket</a>`
-                            : ""}
+              <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:13px; line-height:1.5; color:#222222;">
+                <p style="margin:0; font-size:13px; color:#222222;">${(0, emailTemplate_1.escapeEmailHtml)(message)}</p>
               </td>
             </tr>`,
-                        cardFooterHtml: "You received this email as an Admin, Head Support member, or related agent for this ticket.",
+                        cardFooterHtml: viewTicketUrl
+                            ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(viewTicketUrl)}" style="color:#1a73e8; text-decoration:underline;">View ticket</a>`
+                            : "",
+                        belowCardHtml: (0, emailTemplate_1.renderMetadataTable)(summaryRows),
                     });
                     yield sendEmailComment_1.default.sendDirectEmail({
                         to: directEmails,
@@ -569,32 +518,21 @@ class NotificationService {
         if (type === "new_ticket" || type === "ticket_assigned") {
             const isNew = type === "new_ticket";
             const summaryRows = [
-                ["Ticket", `#${data.ticketNumber || ""}`],
-                ["Subject", data.subject || "Support Ticket"],
-                ...(data.customerName ? [["Customer", data.customerName]] : []),
-                ...(data.priority ? [["Priority", data.priority]] : []),
-            ]
-                .map(([label, val]) => `
-            <tr>
-              <td style="padding:5px 0; font-size:13px; color:#64748b; width:96px; vertical-align:top;">${(0, emailTemplate_1.escapeEmailHtml)(label)}</td>
-              <td style="padding:5px 0; font-size:13px; color:#0f172a; font-weight:600; vertical-align:top;">${(0, emailTemplate_1.escapeEmailHtml)(val)}</td>
-            </tr>`)
-                .join("");
+                ["Ticket #", String(data.ticketNumber || "")],
+                ...(data.customerName
+                    ? [["Requester", String(data.customerName)]]
+                    : []),
+                ...(data.priority
+                    ? [["Priority", String(data.priority)]]
+                    : []),
+            ];
             const bodySectionsHtml = `
         <tr>
-          <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
-            <p style="margin:0 0 10px 0;">Hi ${(0, emailTemplate_1.escapeEmailHtml)(recipientName)},</p>
-            <p style="margin:0 0 14px 0;">${isNew
-                ? "A new support ticket has been created."
-                : "A support ticket has been assigned to you."}</p>
-            <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
-              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">
-                ${summaryRows}
-              </table>
-            </div>
-            ${baseUrl && data.ticketId
-                ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(`${baseUrl}/tickets/${data.ticketId}`)}" style="display:inline-block; background-color:#2563eb; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket</a>`
-                : ""}
+          <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:13px; line-height:1.5; color:#222222;">
+            <p style="margin:0 0 6px 0;">Hi ${(0, emailTemplate_1.escapeEmailHtml)(recipientName)},</p>
+            <p style="margin:0;">${isNew
+                ? `A new support ticket (#${(0, emailTemplate_1.escapeEmailHtml)(data.ticketNumber || "")}) has been created.`
+                : `Support ticket #${(0, emailTemplate_1.escapeEmailHtml)(data.ticketNumber || "")} has been assigned to you.`}</p>
           </td>
         </tr>`;
             return {
@@ -602,31 +540,20 @@ class NotificationService {
                 html: (0, emailTemplate_1.renderEmailDocument)({
                     title: `${isNew ? "New" : "Assigned"} Ticket #${data.ticketNumber}`,
                     emailType: "ticket-notification",
-                    accentColor: "#2563eb",
-                    ticketNumber: data.ticketNumber,
-                    subject: data.subject || "Support Ticket",
-                    headerBadge: {
-                        label: isNew ? "NEW TICKET" : "ASSIGNED",
-                        bg: "#dbeafe",
-                        color: "#1d4ed8",
-                        border: "#bfdbfe",
-                    },
                     bodySectionsHtml,
+                    cardFooterHtml: baseUrl && data.ticketId
+                        ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(`${baseUrl}/tickets/${data.ticketId}`)}" style="color:#1a73e8; text-decoration:underline;">View ticket</a>`
+                        : "",
+                    belowCardHtml: (0, emailTemplate_1.renderMetadataTable)(summaryRows),
                 }),
             };
         }
         if (type === "sla_warning") {
             const bodySectionsHtml = `
         <tr>
-          <td class="dcc-card-body" style="padding:20px 22px; background-color:#fffdf5; font-size:14px; line-height:1.6; color:#1e293b;">
-            <p style="margin:0 0 10px 0;">Hi ${(0, emailTemplate_1.escapeEmailHtml)(recipientName)},</p>
-            <p style="margin:0 0 12px 0;"><strong>Ticket #${(0, emailTemplate_1.escapeEmailHtml)(data.ticketNumber)}</strong> is approaching its SLA threshold.</p>
-            <div style="margin:0 0 14px 0; padding:12px 14px; background-color:#fef3c7; border:1px solid #fde68a; border-radius:8px; font-size:13px; color:#92400e;">
-              <strong>Action Required:</strong> Please review and respond as soon as possible.
-            </div>
-            ${baseUrl && data.ticketId
-                ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(`${baseUrl}/tickets/${data.ticketId}`)}" style="display:inline-block; background-color:#d97706; color:#ffffff; padding:10px 18px; border-radius:8px; text-decoration:none; font-size:13px; font-weight:600;">View Ticket Now</a>`
-                : ""}
+          <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:13px; line-height:1.5; color:#222222;">
+            <p style="margin:0 0 6px 0;">Hi ${(0, emailTemplate_1.escapeEmailHtml)(recipientName)},</p>
+            <p style="margin:0;">Ticket <strong>#${(0, emailTemplate_1.escapeEmailHtml)(data.ticketNumber)}</strong> is approaching its SLA threshold. Please review and respond.</p>
           </td>
         </tr>`;
             return {
@@ -634,16 +561,10 @@ class NotificationService {
                 html: (0, emailTemplate_1.renderEmailDocument)({
                     title: `SLA Warning - Ticket #${data.ticketNumber}`,
                     emailType: "ticket-sla-warning",
-                    accentColor: "#d97706",
-                    ticketNumber: data.ticketNumber,
-                    subject: data.subject || "Support Ticket",
-                    headerBadge: {
-                        label: "SLA WARNING",
-                        bg: "#fef3c7",
-                        color: "#b45309",
-                        border: "#fde68a",
-                    },
                     bodySectionsHtml,
+                    cardFooterHtml: baseUrl && data.ticketId
+                        ? `<a href="${(0, emailTemplate_1.escapeEmailHtml)(`${baseUrl}/tickets/${data.ticketId}`)}" style="color:#1a73e8; text-decoration:underline;">View ticket</a>`
+                        : "",
                 }),
             };
         }

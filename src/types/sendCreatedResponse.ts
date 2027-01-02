@@ -2,6 +2,12 @@ import nodemailer from "nodemailer";
 import { PrismaClient } from "@prisma/client";
 import { filterAllowedEmails, isEmailAllowed } from "../utils/emailWhitelist";
 import {
+  getOfficialReplyToEmail,
+  getOfficialSupportEmail,
+  sanitizeCustomerFacingEmailContent,
+  stripInternalMailboxEmails,
+} from "../utils/supportEmail";
+import {
   formatCompanyFooterHtml,
   formatUserSignatureHtml,
   getCompanyFooter,
@@ -67,10 +73,14 @@ async function refreshMailerConfig(): Promise<{
           : 587;
   const user = dbConfig?.username || process.env.SMTP_USERNAME || "";
   const pass = dbConfig?.password || process.env.SMTP_PASSWORD || "";
-  const envFromEmail = (process.env.SMTP_FROM_EMAIL || "").trim();
-  const envReplyTo = (process.env.SMTP_REPLY_TO || "").trim();
-  const fromEmail = envFromEmail || dbConfig?.from_email || user;
-  const replyTo = envReplyTo || fromEmail;
+  const fromEmail = getOfficialSupportEmail({
+    dbFromEmail: dbConfig?.from_email,
+    dbUsername: user,
+  });
+  const replyTo = getOfficialReplyToEmail({
+    fromEmail,
+    dbUsername: user,
+  });
   const fromName = dbConfig?.from_name || "Doubleclick Consulting Limited";
 
   const transportKey = `${host}:${port}:${user}:${pass}`;
@@ -275,7 +285,7 @@ export const sendTicketCreatedEmail = async ({
       return null;
     }
 
-    const allowedCc = cc ? filterAllowedEmails(cc) : [];
+    const allowedCc = cc ? stripInternalMailboxEmails(filterAllowedEmails(cc)) : [];
 
     const [
       { transporter, fromEmail, fromName, replyTo, autoReplyMessage },
@@ -302,11 +312,8 @@ export const sendTicketCreatedEmail = async ({
     const formattedDescriptionHtml = formatEmailFragmentHtml(description);
     const descriptionBlock = formattedDescriptionHtml
       ? `
-        <div style="margin:14px 0; padding:12px 14px; background-color:#f8fafc; border:1px solid #e2e8f0; border-radius:8px;">
-          <div style="margin:0 0 6px 0; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:#64748b;">
-            Request Summary
-          </div>
-          <div class="dcc-prose" style="font-size:13px; color:#334155; line-height:1.55; word-break:break-word;">
+        <div style="margin:10px 0; padding-top:10px; border-top:1px solid #e5e7eb;">
+          <div class="dcc-prose" style="font-size:13px; color:#333333; line-height:1.45; word-break:break-word;">
             ${formattedDescriptionHtml}
           </div>
         </div>`
@@ -317,35 +324,28 @@ export const sendTicketCreatedEmail = async ({
 
     const bodySectionsHtml = `
       <tr>
-        <td class="dcc-card-body" style="padding:20px 22px; background-color:#ffffff; font-size:14px; line-height:1.6; color:#1e293b;">
-          <p style="margin:0 0 10px 0;">Hi ${escapeEmailHtml(requesterName || "Customer")},</p>
+        <td class="dcc-card-body" style="padding:0 0 12px 0; background-color:#ffffff; font-size:14px; line-height:1.5; color:#222222;">
+          <p style="margin:0 0 6px 0;">Hi ${escapeEmailHtml(requesterName || "Customer")},</p>
           ${customReplyBlock}
-          <p style="margin:0 0 10px 0;">Your request has been logged as <strong>Ticket #${escapeEmailHtml(
+          <p style="margin:0 0 6px 0;">Your request has been logged as <strong>Ticket #${escapeEmailHtml(
             ticketNumber,
           )}</strong>. Our team will review it and respond shortly.</p>
           ${descriptionBlock}
-          <p style="margin:0; color:#475569;">Simply <strong style="color:#1e293b;">reply directly to this email</strong> to add comments or attachments to this ticket.</p>
+          <p style="margin:0; color:#444444;">Reply directly to this email to add comments or attachments.</p>
           ${companySignatureHtml}
         </td>
       </tr>`;
 
-    const htmlContent = renderEmailDocument({
-      title: `Ticket #${ticketNumber} - ${subject}`,
-      emailType: "ticket-created-reply",
-      accentColor: "#2563eb",
-      ticketNumber,
-      subject,
-      headerBadge: {
-        label: "RECEIVED",
-        bg: "#dbeafe",
-        color: "#1d4ed8",
-        border: "#bfdbfe",
-      },
-      bodySectionsHtml,
-      cardFooterHtml: `Please keep the ticket reference <strong style="color:#334155;">[#${escapeEmailHtml(
-        ticketNumber,
-      )}]</strong> in the subject line when replying.${companyFooterHtml}`,
-    });
+    const htmlContent = sanitizeCustomerFacingEmailContent(
+      renderEmailDocument({
+        title: `Ticket #${ticketNumber} - ${subject}`,
+        emailType: "ticket-created-reply",
+        bodySectionsHtml,
+        cardFooterHtml: `Please keep [#${escapeEmailHtml(
+          ticketNumber,
+        )}] in the subject line when replying.${companyFooterHtml}`,
+      }),
+    );
 
     const cleanSub = subject.replace(/^(Re:|RE:)\s*/i, "").trim();
     const threadedSubject = cleanSub.includes(`[#${ticketNumber}]`)

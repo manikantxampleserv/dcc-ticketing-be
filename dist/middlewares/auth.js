@@ -12,7 +12,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.requireDeletedTicketsAccess = void 0;
+exports.requireDeletedTicketsAccess = exports.requireSuspendedTicketsAccess = void 0;
 exports.authenticateToken = authenticateToken;
 exports.authorizeRoles = authorizeRoles;
 exports.authorizeDepartment = authorizeDepartment;
@@ -162,6 +162,7 @@ function authorizeSectionOrAdmin(sectionKey) {
         }
     });
 }
+exports.requireSuspendedTicketsAccess = authorizeSectionOrAdmin("suspended-tickets");
 exports.requireDeletedTicketsAccess = authorizeSectionOrAdmin("deleted-tickets");
 function requireManagerOrAdmin(req, res, next) {
     return __awaiter(this, void 0, void 0, function* () {
